@@ -49,6 +49,31 @@ def ask(local,request):
           'invalid_decision')
     return reply['allow'] and directory(local).is_dir()
 
+def owner_report(answer,cwd):
+    # Normalize sibling checkouts of this same repository, never arbitrary directories.
+    import subprocess
+    text=answer.strip()
+    if '/Users/' in text or str(Path.home()) in text:
+        try:
+            entries=subprocess.check_output(['/usr/bin/git','worktree','list','--porcelain','-z'],
+                cwd=cwd,stderr=subprocess.DEVNULL,timeout=5).decode().split('\0')
+            paths={entry[9:] for entry in entries if entry.startswith('worktree /')}
+            if str(cwd) in paths:
+                for path in sorted(paths,key=len,reverse=True):
+                    if path.startswith(str(Path.home())+'/') and not any(ord(ch)<32 for ch in path):
+                        text=text.replace('file://'+path+'/', './').replace(path+'/', './')
+        except (OSError,UnicodeError,subprocess.SubprocessError):
+            pass
+    # Block multiline credentials as a unit before handling isolated sensitive lines.
+    text=re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*PRIVATE KEY-----|\Z)',
+                '[已隐藏密钥]',text,flags=re.S|re.I)
+    if SENSITIVE.search(text) or str(Path.home()) in text:
+        text=SENSITIVE.sub(lambda m:'[已隐藏敏感信息]' if len(m[0].splitlines())>1 else m[0],text)
+        text='\n'.join('[该行含本机路径或敏感信息，已隐藏]' if SENSITIVE.search(line) or str(Path.home()) in line
+                       else line for line in text.splitlines())
+    return shareable(text,cwd)
+
+
 def shareable(answer,cwd):
     # Native clients often emit absolute Markdown links. Only normalize
     # this verified project prefix, then apply the existing response gate.
@@ -146,7 +171,7 @@ def main(q):
             new,answer=run(cwd,prompt,choice,sid,event,permission=permission,**options)
         check(str(uuid.UUID(new))==new and (not sid or new==sid),'wrong_session')
         check(directory(local)==cwd,'changed')
-        text=shareable(answer,cwd)
+        text=owner_report(answer,cwd) if local.get("ownerTools") is True else shareable(answer,cwd)
         exported=True
         try:write_handoff(ROOT,cwd,role,new,local['alias'],local['prompt'],text,q['thread'],events=counts,**({'desktop_bound':True} if desktop else {}))
         except Exception:exported=False
