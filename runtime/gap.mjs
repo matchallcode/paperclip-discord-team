@@ -5,10 +5,7 @@ import {Routes} from 'discord-api-types/v10'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
 import {parse} from './intent.mjs'
 
-export function inRecoveryWindow(createdMs,afterMs,readyMs){
-  return [createdMs,afterMs,readyMs].every(x=>Number.isSafeInteger(x)&&x>=0)
-    && afterMs<createdMs && createdMs<=readyMs && readyMs-afterMs<=300000
-}
+import {inRecoveryWindow} from './recovery-window.mjs'
 
 const controls=/^(?:[!/]|(?:停止|叫停|停止讨论|停止本串|停止全部|全部停止|stop|approve|reject|批准|同意|确认|拒绝|开工|合并|模型设置|设置模型|继续|续聊|调整|改为|重试发布|本机项目|项目列表)(?:$|[\s!！。:：]))/iu
 
