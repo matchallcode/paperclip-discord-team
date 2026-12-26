@@ -164,9 +164,9 @@ def project(q,root):
         return dict(ok=True,digest=digest,hashes=state['hashes'],reviews=state['reviews'],
                     sessions=state.get('sessions',{}))
     check(q['candidate']==digest,'wrong_candidate')
-    if op in ('suite','evidence'):
+    if op in ('suite','evidence','supplement'):
         from full_suite import verify,SuiteFailure
-        if op=='evidence':
+        if op in ('evidence','supplement'):
             # An evidence refresh can never start (or repeat) a test command.
             check(state.get('suites'),'suite_required')
         else:
@@ -182,7 +182,18 @@ def project(q,root):
                 check(live.public and all(live.identity[k]==meta.get(k)
                       for k in ('repoId','base','baseSha')),'visibility_changed')
             before=json.loads((folder/'base.json').read_text())
-            evidence=build(cwd,tree,q['baseSha'],before,state,reviewers,share)
+            extra={}
+            if op=='supplement':
+                from focused_suite import verify as focused
+                check(share and len(names)<=4 and all(n not in before for n in names),'supplement_scope')
+                tests=[n for n in names if n.endswith('.test.ts') or n.startswith('runtime/test_')]
+                results=focused(tree,tests,repo=q['repo'],visibility=q['visibility'])
+                check(fingerprint(tracked(tree))==digest and all(x['passed'] and not x['failed']
+                      and not x['skipped'] for x in results),'focused_failed')
+                extra=dict(expanded=True)
+            evidence=build(cwd,tree,q['baseSha'],before,state,reviewers,share,**extra)
+            if extra:
+                evidence['focused']=results
             return dict(ok=True,suites=state['suites'],digest=digest,
                         counts=state.get('counts',[]),evidence=evidence)
         if state.get('suites'):

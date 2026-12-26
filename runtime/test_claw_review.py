@@ -9,7 +9,7 @@ import claw
 class Review(unittest.TestCase):
     def test_only_explicit_bounded_review(self,_settings):
         with patch.object(claw.subprocess,'Popen') as start:
-            for review in [None,1,{},[],False,""," ","a\0b","a"*10001]:
+            for review in [None,1,{},[],False,""," ","a\0b","a"*18001]:
                 self.assertEqual(claw.run(dict(text="test",publicReview=review)),dict(error="invalid_request"))
             start.assert_not_called()
 

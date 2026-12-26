@@ -77,10 +77,49 @@ def _summary(role, files, counts, scenarios):
     return '\n'.join(lines)
 
 
-def build(cwd, tree, base, before, state, reviewers, share):
+EXPANDED_LIMIT = 18000
+
+
+def _units(text):
+    # project-team checks JavaScript String.length, including surrogate pairs.
+    return len(text.encode('utf-16-le')) // 2
+
+
+def _expanded(summary, changes):
+    intro = summary+'\nUntrusted Git changes. Omitted counts include filtered and budgeted lines.\n'
+    # Reserve every header first. Prefer entire short files to partial long
+    # files, allowing unused implementation space to flow to the tests.
+    blocks = []
+    budget = EXPANDED_LIMIT - _units(intro)
+    for kind, status, label, added, removed, rows in changes:
+        total = added + removed
+        header = f'{kind} {status} {label} +{added}/-{removed} omitted '
+        budget -= _units(header)+len(str(total))+1
+        blocks.append((sum(_units(line) for line in rows),header,total,rows))
+    if budget <= 0:
+        return None
+    result = [intro]
+    shown = 0
+    for _, header, total, rows in sorted(blocks,key=lambda block:block[0]):
+        body = []
+        for line in rows:
+            size = _units(line)
+            if size > budget:
+                break
+            body.append(line)
+            budget -= size
+        shown += len(body)
+        result.append(header+str(total-len(body))+'\n')
+        result.extend(body)
+    return public_text(''.join(result),EXPANDED_LIMIT,True) if shown else None
+
+
+def build(cwd, tree, base, before, state, reviewers, share, expanded=False):
     files = Counter()
     counts = {kind:{'+':Counter(),'-':Counter()} for kind in ('implementation','test')}
     excerpts = []
+    changes = []
+    added_files = 0
     scenarios = set()
     for filename, expected in sorted(state['hashes'].items()):
         name = source_path(filename)
@@ -103,6 +142,10 @@ def build(cwd, tree, base, before, state, reviewers, share):
             except Refused:
                 show = False
         rows = []
+        added = removed = 0
+        last_hunk = None
+        gap = False
+        used = 0
         # Zero-context hunks avoid sending unrelated lines from existing files.
         diff = unified_diff(old.splitlines(),new.splitlines(),n=0,lineterm='')
         next(diff,None)
@@ -113,6 +156,10 @@ def build(cwd, tree, base, before, state, reviewers, share):
                 continue
             if not row or row[0] not in '+-':
                 continue
+            if row[0]=='+':
+                added += 1
+            else:
+                removed += 1
             indicators = counts[kind][row[0]]
             indicators['lines'] += 1
             for key,pattern in PATTERNS.items():
@@ -120,13 +167,40 @@ def build(cwd, tree, base, before, state, reviewers, share):
                     indicators[key] += 1
             if share and kind=='test' and row[0]=='+':
                 scenarios.update(key for key,expr in SCENARIOS.items() if expr.search(row[1:]))
-            if show and len(rows)<40 and row[1:].strip() and len(row)<=200 and not HIDE.search(row):
+            if expanded and show and used < EXPANDED_LIMIT:
+                if len(row)>200 or HIDE.search(row):
+                    gap = True
+                    continue
+                prefix = hunk+'\n' if hunk!=last_hunk else ''
+                if gap:
+                    prefix += '[filtered]\n'
+                line = prefix + row + '\n'
+                rows.append(line)
+                used += len(line)
+                last_hunk = hunk
+                gap = False
+            elif not expanded and show and len(rows)<40 and row[1:].strip() and len(row)<=200 and not HIDE.search(row):
                 rows.append((hunk,row))
-        if rows:
+        if expanded:
+            created = name not in before
+            added_files += int(created)
+            changes.append((kind,'added' if created else 'modified',name if show else '[withheld]',added,removed,rows))
+        elif rows:
             excerpts.append((name,rows))
     by_role = {r:_summary(r,files,counts,scenarios) for r in sorted(reviewers)}
     mode = 'metadata'
-    if excerpts:
+    if expanded:
+        total = len(changes)
+        scope = (f'Changed files {total}: added {added_files}, modified {total-added_files}. '
+                 f'Within four-file limit: {"yes" if total<=4 else "no"}.')
+        for role in by_role:
+            by_role[role] += '\n'+scope
+        if share and 'claw' in by_role:
+            patch = _expanded(by_role['claw'],changes)
+            if patch:
+                by_role['claw'] = patch
+                mode = 'public-diff'
+    elif excerpts:
         summary = by_role['claw']+'\nSelected untrusted Git changes. Other lines omitted.\n'
         patch = ''
         for name,rows in excerpts[:8]:

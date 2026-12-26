@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,explain,suite,wait,refresh}={}){
+function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -44,14 +44,14 @@ function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,ex
    decisions.push({role,prompt,proof})
    const expected=prompt.match(/一行 PASS ([a-f0-9]{12}) /)?.[1]
    const pass=expected?'PASS '+expected+' 已确认空输入验证':'PASS'
-   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':pass)
+   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject&&!(supplement&&prompt.includes('补证复审'))?'FIX 缺少异常验证':pass)
   }
   return {answer,confirmed:choice}
  }
  async function ops(q){
   operations.push(structuredClone(q))
   switch(q.op){
-   case 'inspect':return {ok:true,repo:github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
+   case 'inspect':return {ok:true,repo:supplement?'matchallcode/paperclip-discord-team':github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
     commands:[['pnpm','verify']],native:native?[['pnpm','test:mac']]:[],...(github?{repoId:123}:{})}
    case 'modules':return {ok:true,digest,hashes,reviews:{codex:'PASS 通过',antigravity:'PASS 通过'}}
    case 'repair':return {ok:true,digest:'e'.repeat(64),hashes,reviews:{codex:'PASS OK',antigravity:'PASS OK'}}
@@ -59,6 +59,7 @@ function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,ex
     if(repair&&q.candidate===digest)return {ok:false,digest,repairable:true,error:'suite_1_failed'}
     if(wait)await wait
     return {ok:true,digest:q.candidate,suites:native?2:1,evidence:{digest:q.candidate,mode:'metadata',byRole},...suite}
+   case 'supplement':return {ok:true,digest:q.candidate,suites:1,evidence:{...evidence,focused:[{framework:'vitest',passed:2,failed:0,skipped:0}]},...refresh}
    case 'evidence':return {ok:true,digest:q.candidate,suites:native?2:1,evidence,...refresh}
    case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest:q.candidate}:{})}
    case 'integrate':return {ok:true,mergeSha:'d'.repeat(40)}
@@ -375,4 +376,26 @@ test('an interrupted PASS receipt can trigger a fresh vote but never supplies th
  assert.equal(f.decisions.length,5)
  assert.equal(f.decisions.at(-1).role,'dot')
  assert.equal(f.sequence().at(-1),'deliver')
+})
+
+for(const revoked of [true,false])test('supplement requires separate owner request, new evidence and original reviewer, revoked='+revoked,async t=>{
+ const f=fixture(t,{suite:{evidence},supplement:true,reject:'claw',refresh:revoked?{ok:false}:{}})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.data(m).moduleReview.decisions.claw,'FIX')
+ await f.send('重试发布',m)
+ await f.send('补证复审 000000000000 完整脱敏差异',m)
+ assert.equal(f.decisions.length,4)
+ await f.send('补证复审 '+digest.slice(0,12)+' 完整脱敏差异',m)
+ assert.equal(f.operations.filter(q=>q.op==='supplement').length,1)
+ assert.equal(f.operations.filter(q=>q.op==='suite').length,1)
+ if(revoked){
+  assert.equal(f.data(m).moduleReview.decisions.claw,'FIX')
+  assert.equal(f.row(m).state,'attention')
+ }else{
+  assert.equal(f.decisions.length,5)
+  assert.equal(f.decisions.at(-1).role,'claw')
+  assert.match(f.data(m).moduleReview.supplement.vetoes.claw,/^FIX/)
+  assert.equal(f.sequence().at(-1),'deliver')
+ }
 })

@@ -564,7 +564,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   const steer=old&&text.match(/^(?:!steer|调整|改为)[\s:：]+([\s\S]+)/i)
   const again=old&&/^(?:!continue|继续|继续讨论)$/i.test(text)
-  if(old&&/^(?:重试发布|!retry publish)$/i.test(text)){
+  const supplement=text.match(/^补证复审 ([a-f0-9]{12}) 完整脱敏差异$/)
+  if(old&&(supplement||/^(?:重试发布|!retry publish)$/i.test(text))){
    if(e.receivedByBot!=='paperclip')return noop
    const failed=db.prepare(`select * from team_discussion where thread=? and state='attention'
     and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.development.status')='resumable'
@@ -573,6 +574,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     const d=JSON.parse(failed.payload),g=d.development
     if(!d.merge&&d.repo&&g.approvedBy===m.author.id&&Date.now()<g.expires&&g.hash===hashPlan(failed.message,failed.thread,d)&&
        unanimous(d)&&!superseded(failed.message,failed.thread)&&numeric(m.id)&&BigInt(m.id)>BigInt(g.retryMessage||failed.message)){
+     if(supplement){
+      const r=d.moduleReview
+      if(old.message!==failed.message||!d.repo.multi||d.repo.repo!=='matchallcode/paperclip-discord-team'||
+         d.repo.visibility!=='public'||d.repo.reviewEvidence!=='public-diff-v1'||!r?.suite||
+         r.candidate?.digest?.slice(0,12)!==supplement[1]||r.supplement||r.requested||
+         !Object.values(r.decisions).includes('FIX'))return noop
+      r.requested={message:m.id,digest:r.candidate.digest}
+     }
      g.retryMessage=m.id;g.status='resuming'
      if(db.prepare("update team_discussion set state='running',payload=? where message=? and state='attention' and payload=?")
        .run(JSON.stringify(d),failed.message,failed.payload).changes){schedule({...failed,state:'running',data:d});return noop}

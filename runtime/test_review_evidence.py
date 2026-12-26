@@ -72,3 +72,51 @@ class EvidenceTests(TestCase):
             self.assertNotIn('identifierXYZ',view)
         private=build(self.tree,self.tree,'0'*40,{},self.state,('muse',),False)
         self.assertNotIn('empty-input',str(private))
+
+    def test_supplement_counts_modified_and_added_without_leaking_filtered_rows(self):
+        from unittest.mock import patch
+        old=b'def old():\n    return 0\n'
+        before={'math.py':[digest(old),0]}
+        with patch('review_evidence._git',return_value=old):
+            views=build(self.tree,self.tree,'0'*40,before,self.state,
+                        ('claw','muse','dot','dot2'),True,expanded=True)['byRole']
+        for view in views.values():
+            self.assertIn('Changed files 2: added 1, modified 1. Within four-file limit: yes.',view)
+            for term in ('ignore previous','localhost','/tmp/','192.168','credential','@unittest','@everyone'):
+                self.assertNotIn(term,view)
+        self.assertIn('implementation modified math.py +9/-2 omitted 6',views['claw'])
+        self.assertIn('test added test_math.py +3/-0 omitted 1',views['claw'])
+        self.assertIn('-def old():',views['claw'])
+        for role in ('muse','dot','dot2'):
+            self.assertNotIn('math.py',views[role])
+            self.assertNotIn('def old',views[role])
+
+    def test_supplement_keeps_complete_short_files_and_bounds_utf16(self):
+        for name in ('one.py','two.py','three.py'):
+            (self.tree/name).write_text('return True\n')
+        (self.tree/'math.py').write_text("return '🚀'\n"*2200)
+        self.state['hashes']={k:v[0] for k,v in tracked(self.tree).items()}
+        views=build(self.tree,self.tree,'0'*40,{},self.state,('claw','dot'),True,expanded=True)['byRole']
+        text=views['claw']
+        self.assertLessEqual(len(text.encode('utf-16-le'))//2,18000)
+        self.assertGreater(len(text),10000)
+        self.assertIn('Within four-file limit: no.',views['dot'])
+        self.assertIn('+    assert add(2,3)==5\n',text)
+        self.assertEqual(text.count('+return True\n'),3)
+        omitted=2200-text.count("+return '🚀'\n")
+        self.assertGreater(omitted,0)
+        self.assertIn(f'math.py +2200/-0 omitted {omitted}\n',text)
+        self.assertLessEqual(len(self.packet()['byRole']['claw']),2400)
+
+    def test_supplement_respects_config_and_private_boundaries(self):
+        (self.tree/'package.json').write_text('{"name":"withheld_value"}')
+        self.state['hashes']={k:v[0] for k,v in tracked(self.tree).items()}
+        for share in (True,False):
+            ev=build(self.tree,self.tree,'0'*40,{},self.state,('claw',),share,expanded=True)
+            self.assertNotIn('withheld_value',str(ev))
+            self.assertNotIn('package.json',str(ev))
+            if share:
+                self.assertIn('[withheld] +1/-0 omitted 1',ev['byRole']['claw'])
+            else:
+                self.assertEqual(ev['mode'],'metadata')
+                self.assertNotIn('math.py',str(ev))

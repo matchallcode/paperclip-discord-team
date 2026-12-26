@@ -178,7 +178,7 @@ def run(value, notify=None):
     proof=None
     if "publicReview" in value:
         review=value["publicReview"]
-        if not isinstance(review,str) or not review.strip() or len(review)>10000 or "\0" in review:
+        if not isinstance(review,str) or not review.strip() or len(review)>18000 or "\0" in review:
             return {"error":"invalid_request"}
         proof="PROOF "+secrets.token_hex(16)
         prompt=("你是 OpenClaw 公开代码审查员。必须先用 read 工具读取 review.diff，"
