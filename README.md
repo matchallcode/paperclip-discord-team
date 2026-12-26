@@ -138,6 +138,10 @@ reserves merges for the owner. Enforce that with repository branch protection if
 a hard boundary is needed. Delete the file to disable future direct turns and
 stop any active turn separately. Review output still passes Discord redaction.
 
+### Discord 原生回复
+
+在已配置的主频道或团队讨论串里，直接使用 Discord 的「回复」即可继续联系原消息的 AI，关闭「提及对方」也生效。正文明确 @ 其他成员时以正文为准。只有能核对同频道原消息和已启用 Bot 身份的回复才会自动选人。回复不会将被引用的内容当成新命令，也不会代替审批按钮。原有项目权限、停止指令、附件和会话规则照常生效。离线期间的隐式回复不补执行。
+
 ### Qwen4 通用助手（可选）
 
 在私有主频道点名 `@MatchAll Qwen4` 可进行日常问答。后续消息共用一个助手串，不挂载仓库。指定 `@MatchAll Qwen4 本机 项目名 需求` 会回到绑定项目。原项目串支持以下用法。

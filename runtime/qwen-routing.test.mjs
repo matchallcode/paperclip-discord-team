@@ -150,3 +150,21 @@ test('only explicit owner mentions with local opt-in can operate the desktop',as
  await h.send('查看桌面',['qwen'])
  assert.deepEqual(h.calls.map(c=>c.desktop),[true,false,false,false])
 })
+
+test('native reply to Qwen without a typed mention works with ping off or on, once through Paperclip',async t=>{
+ for(const ping of [false,true]){
+  const h=fixture(t)
+  const first=await h.send('你好',['qwen'],{channelId:h.runtime.config.discord.parentChannelId})
+  const author=h.bots.qwen.botUserId
+  const reply={channelId:first.thread,type:19,verifiedReplyAuthorId:author,referencedMessage:{id:h.id(),author:{id:author,bot:true}},
+   mentions:ping?[{id:author}]:[]}
+  const next=await h.send('这条消息能收到吗',[],reply)
+  assert.equal(next.state,'done')
+  assert.equal(h.calls.length,2)
+  assert.equal(h.calls[1].prompt,'这条消息能收到吗')
+  assert.equal(JSON.parse(next.payload).qwen.sender,'qwen')
+  for(const extra of [{verifiedReplyAuthorId:undefined},{editedTimestamp:'later'},{webhookId:h.id()},{author:{id:h.other}},{author:{id:h.owner,bot:true}}])
+   assert.equal(await h.send('无效引用',[],{...reply,...extra}),undefined)
+  assert.equal(h.calls.length,2)
+ }
+})

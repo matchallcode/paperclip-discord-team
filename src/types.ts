@@ -582,6 +582,8 @@ export interface DiscordMessage {
   mentions?: DiscordUser[];
   mentionRoles?: string[];
   mentionEveryone?: boolean;
+  /** Wire-verified in-channel bot reply target. Not a mention or an authorization. */
+  verifiedReplyAuthorId?: string;
   referencedMessage?: {
     id: string;
     author?: DiscordUser | null;

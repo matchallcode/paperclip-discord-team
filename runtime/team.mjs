@@ -839,6 +839,16 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(!root&&!old&&!store.getThreadBindingByThreadId(m.channelId))return noop
   if(get(m.id)||steeringQueue.seen(m.id)||superseded(m.id,root?m.id:m.channelId))return noop
   let {roles,text,fixedRoles}=parse(m,config.bots)
+  // A Discord reply ping is optional and isn't a typed mention. Only the
+  // content-enabled coordinator consumes implicit replies from the Gateway.
+  // Explicit addresses keep their normal receiver and take precedence.
+  const replyRole=m.type===19&&m.verifiedReplyAuthorId&&!m.editedTimestamp&&!m.edited_timestamp&&
+   Object.keys(active).find(r=>config.bots[r].botUserId===m.verifiedReplyAuthorId)
+  const implicit=!!replyRole&&!roles.length&&!/<@!?[0-9]+>/.test(m.content||'')
+  if(implicit){
+   if(e.receivedByBot!=='paperclip'||(!root&&!old))return noop
+   roles=[replyRole]
+  }
   if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
   // Dedicated mentions and the installation-independent text shortcut
@@ -851,7 +861,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   const shortcut=!roles.length&&!m.mentions?.length&&/^qwen4[ ：:]+/i.test(text)
   if(roles.length===1&&roles[0]==='qwen'||shortcut){
-   if(e.receivedByBot!==(shortcut?'paperclip':'qwen')||root&&shortcut||!root&&!old||
+   if(e.receivedByBot!==((shortcut||implicit)?'paperclip':'qwen')||root&&shortcut||!root&&!old||
       m.editedTimestamp||m.edited_timestamp||!numeric(m.id)||old&&(!numeric(old.message)||BigInt(m.id)<=BigInt(old.message)))return noop
    if(db.prepare('select 1 from team_control where message=?').get(m.id))return noop
    const previous=old&&JSON.parse(old.payload),scope={guild:guildId,parent,initiator:m.author.id}
@@ -922,7 +932,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    return noop
   }
-  if(await questions.reply(m,e.receivedByBot))return noop
+  if(!replyRole&&await questions.reply(m,e.receivedByBot))return noop
   if(old&&!m.editedTimestamp&&!m.edited_timestamp&&/^(?:暂停合并|停止自动合并|先别合并|不要合并)[！!。]?$/u.test(text)){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'hold:'+m.author.id,'hold',Date.now()).changes)
     await send('paperclip',m.channelId,runtime.holdMerge(m.channelId,m.author.id,old.message))
