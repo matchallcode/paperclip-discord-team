@@ -12,23 +12,37 @@ REVIEWERS={'muse','claw','dot','dot2'}
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
-def config(alias):
+def _profile(alias):
     with os.fdopen(os.open(HERE/'team-projects.json',os.O_RDONLY|os.O_NOFOLLOW)) as f:
         st=os.fstat(f.fileno())
         check(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid() and not st.st_mode&0o077,'unsafe_profile')
-        p=json.load(f)[alias]
+        return json.load(f).get(alias)
+
+
+def config(alias,cwd=None):
+    try:
+        p=_profile(alias)
+    except FileNotFoundError:
+        p=None
+    if p is None:
+        from project_profiles import discover
+        p=discover(cwd)
+        check(p.get('commands') and not p.get('repo') and not p.get('native'),'missing_suite')
     commands,native=p['commands'],p.get('native',[])
     check(isinstance(commands,list) and commands and isinstance(native,list),'missing_suite')
     for cmd in commands+native:
         check(isinstance(cmd,list) and cmd and all(isinstance(arg,str) and re.fullmatch(r'[\w./:=+-]+',arg)
-              and not arg.startswith('/') and '..' not in arg for arg in cmd)
+              and not arg.startswith('/') and '..' not in arg.split('/') for arg in cmd)
               and not SENSITIVE.search(' '.join(cmd)),'unsafe_command')
     return dict(commands=commands,native=native,repo=p.get('repo') or alias,github=bool(p.get('repo')))
 
 def project(q,root):
     import local_snapshot
+    if q['op']=='inventory':
+        from project_profiles import inventory
+        return dict(ok=True, inventory=inventory())
     cwd=directory(q)
-    conf=config(q['alias'])
+    conf=config(q['alias'],cwd)
     local=local_snapshot.inspect(cwd)
     if q['op']=='inspect':
         result=dict(ok=True,visibility='local',**local,**conf)
@@ -37,6 +51,9 @@ def project(q,root):
             remote=main(dict(repo=conf['repo'],op='inspect'))
             check(remote['baseSha']==local['baseSha'],'local_head_differs')
             result.update(remote)
+        if q.get('brief') and not q.get('paths'):
+            from exploration import explore
+            result['outline']=explore(cwd,local['baseSha'],q['brief'])['outline']
         return result
     check(all(q[k]==v for k,v in conf.items()) and local['baseSha']==q['baseSha'],'project_changed')
     session=q['session']
@@ -52,40 +69,100 @@ def project(q,root):
     check(set(paths)==set(AUTHORS) and all(isinstance(x,list) and x for x in paths.values()),'assignment')
     names=[source_path(f) for files in paths.values() for f in files]
     check(len(set(f.lower() for f in names))==len(names),'overlapping_files')
-    check(set(q['criteria'])==REVIEWERS,'criteria')
+    reviewers=set(q.get('reviewers',REVIEWERS))
+    check(reviewers and reviewers<=REVIEWERS and set(q['criteria'])==reviewers,'criteria')
     key=fingerprint({k:v for k,v in q.items() if k not in ('op','candidate','decisions','nativeApproved','delivery')})
-    if q['op']=='modules' and not record.exists():
-        from multiauthor import develop
+    folder=root/'.authors'/session
+    for directory_path in (folder.parent,folder):
+        directory_path.mkdir(exist_ok=True,mode=0o700)
+        st=directory_path.lstat()
+        check(stat.S_ISDIR(st.st_mode) and st.st_uid==os.getuid() and not st.st_mode&0o077,'unsafe_checkpoint')
+    # Persist the starting manifest before invoking either CLI. A resumed
+    # author may only finish a previously reviewed partial integration.
+    if not record.exists():
+        check(q['op']=='modules','no_review')
+        check(not tree.exists(),'orphan_workspace_replan')
+        local_snapshot.check_scope(cwd,q['baseSha'],names)
         if conf['github']:
             job=Job(dict(meta,action='prepare',root=str(root)))
             check(job.public==(q['visibility']=='public'),'visibility_changed')
             job.prepare_local(cwd)
         else:
             local_snapshot.prepare(cwd,tree,q['baseSha'])
-        before=tracked(tree)
-        info=develop(tree,paths,q['proposal'],q['models'],q['criteria'])
+        save(folder/'base.json',tracked(tree))
+        save(record,dict(key=key,building=True,round=0,failures=[]))
+    check(record.is_file() and not record.is_symlink() and not tree.is_symlink(),'no_review')
+    state=json.loads(record.read_text())
+    check(state['key']==key,'snapshot_changed')
+    op=q['op']
+    if op=='repair' and state.get('previous')!=q.get('candidate'):
+        check(q.get('candidate')==state.get('tree') and state.get('diagnostic') and
+              not state.get('suites') and state['round']<2,'repair_denied')
+        if not state.get('building'):
+            check(fingerprint(tracked(tree))==state['tree'],'snapshot_changed')
+            state['building']=True
+            save(record,state)
+    if state.get('building'):
+        from multiauthor import develop
+        from exploration import explore
+        from team_native import sessions
+        check(op==('repair' if state.get('tree') else 'modules'),'pending_authors')
+        if op=='repair':
+            check(q.get('candidate')==state['tree'],'wrong_candidate')
+        before=json.loads((folder/'base.json').read_text())
+        current=tracked(tree)
+        check(all(before.get(n)==current.get(n) for n in before.keys()|current.keys() if n not in names),'snapshot_changed')
+        phase=folder/'.authors'/fingerprint(state.get('diagnostic'))
+        if (phase/'reviewed.json').exists():
+            check((phase/'input.json').is_file(),'snapshot_changed')
+        else:
+            check(fingerprint(current)==state['tree'] if op=='repair' else current==before,'snapshot_changed')
+        context=folder/'context.json'
+        if not context.exists():
+            save(context,explore(cwd,q['baseSha'],q['proposal'])['context'])
+        info=develop(tree,paths,q['proposal'],q['models'],q['criteria'],folder=folder,
+                     context=json.loads(context.read_text()),repair=state.get('diagnostic'))
         after=tracked(tree)
         check({f for f in before.keys()|after.keys() if before.get(f)!=after.get(f)}==set(names),'scope_changed')
         check(info['hashes']=={n:after[n][0] for n in names},'hash_changed')
-        check(set(info['reviews'])==set(AUTHORS) and all(s.startswith('PASS') for s in info['reviews'].values()),'review')
-        state=dict(key=key,tree=fingerprint(after),hashes=info['hashes'],reviews=info['reviews'])
+        check(set(info['reviews'])==set(AUTHORS) and all(s.startswith('PASS ') for s in info['reviews'].values()),'review')
+        if op=='repair':
+            check(fingerprint(after)!=state['tree'],'unchanged_repair')
+            state['round']+=1
+            state['previous']=state['tree']
+            state.pop('diagnostic')
+        state.update(building=False,tree=fingerprint(after),hashes=info['hashes'],
+                     reviews=info['reviews'],sessions=sessions(folder))
         save(record,state)
-    check(record.is_file() and not record.is_symlink() and not tree.is_symlink(),'no_review')
-    state=json.loads(record.read_text())
-    check(state['key']==key and state['tree']==fingerprint(tracked(tree)),'snapshot_changed')
+    check(state['tree']==fingerprint(tracked(tree)),'snapshot_changed')
     digest=state['tree']
-    if q['op']=='modules':
-        return dict(ok=True,digest=digest,hashes=state['hashes'],reviews=state['reviews'])
+    if op in ('modules','repair'):
+        return dict(ok=True,digest=digest,hashes=state['hashes'],reviews=state['reviews'],
+                    sessions=state.get('sessions',{}))
     check(q['candidate']==digest,'wrong_candidate')
     if q['op']=='suite':
-        from full_suite import verify
+        from full_suite import verify,SuiteFailure
         check(not conf['native'] or q.get('nativeApproved') is True,'native_denied')
-        result=verify(tree,conf['commands'],native=conf['native'])
+        if state.get('suites'):
+            return dict(ok=True,suites=state['suites'],digest=digest,counts=state.get('counts',[]))
+        try:
+            result=verify(tree,conf['commands'],native=conf['native'])
+        except SuiteFailure as exc:
+            check(fingerprint(tracked(tree))==digest,'snapshot_changed')
+            signature=fingerprint(exc.diagnostic)
+            retry=exc.repairable and state.get('round',0)<2 and signature not in state.get('failures',[])
+            if retry:
+                state['diagnostic']=exc.diagnostic
+                state['failures'].append(signature)
+                save(record,state)
+            return dict(ok=False,error=str(exc),digest=digest,repairable=retry)
         check(result['ok'] and result['suites']==len(conf['commands']+conf['native']) and fingerprint(tracked(tree))==digest,'suite_failed')
         state['suites']=result['suites']
+        state['counts']=result.get('counts',[])
+        state.pop('diagnostic',None)
         save(record,state)
         return dict(ok=True,suites=state['suites'],digest=digest,counts=result.get('counts',[]))
-    check(state.get('suites') and set(q['decisions'])==REVIEWERS and all(x=='PASS' for x in q['decisions'].values()),'review_incomplete')
+    check(state.get('suites') and set(q['decisions'])==reviewers and all(x=='PASS' for x in q['decisions'].values()),'review_incomplete')
     if q['op']=='deliver':
         if not conf['github']:
             return dict(ok=True,**local_snapshot.deliver(cwd,tree,q['baseSha'],session,paths,state['hashes']))
@@ -94,7 +171,7 @@ def project(q,root):
         snapshot=json.loads((root/'.gitops'/session/'snapshot.json').read_text())
         request=dict(meta,branch=snapshot['identity']['branch'],files=[dict(role=r,paths=paths[r]) for r in AUTHORS],
             hashes=state['hashes'],title='feat: integrate parallel project modules and regression tests',
-            body='Parallel module development and cross-review by Codex and Antigravity. Four independent acceptance reviews passed. Full project checks passed: '+str(state['suites'])+'.\n\nFiles:\n'+'\n'.join('- '+n for n in names))
+            body='Parallel module development and cross-review by Codex and Antigravity. '+str(len(reviewers))+' independent acceptance reviews passed. Full project checks passed: '+str(state['suites'])+'.\n\nFiles:\n'+'\n'.join('- '+n for n in names))
         result=publish(dict(request=request,tests=state['suites'],reviews=state['reviews'],digest=digest),required,workflow)
         if result['ok']:
             result['ciSummary']='合并前再次核对 GitHub CI。'
@@ -105,4 +182,7 @@ def project(q,root):
     from repoexec import git
     result=state['published']
     check(result==q['delivery'],'publication_changed')
-    return git('merge',dict(meta,**{k:result[k] for k in ('branch','head','number','hashes','url')}))
+    merged=git('merge',dict(meta,**{k:result[k] for k in ('branch','head','number','hashes','url')}))
+    if merged.get('ok') and merged.get('merged'):
+        merged['follow']=local_snapshot.follow(cwd,q['base'],q['baseSha'],merged['mergeSha'],q['repo'])
+    return merged

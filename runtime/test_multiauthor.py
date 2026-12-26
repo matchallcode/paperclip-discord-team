@@ -149,3 +149,126 @@ class MultiAuthorTest(unittest.TestCase):
             reviewed = ''.join(diffs)
             for name in files:
                 self.assertIn('draft '+role+' '+name,reviewed)
+
+    def persistent(self, fake, **options):
+        from types import SimpleNamespace
+        if not hasattr(self,'session'):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.session = Path(tmp.name).resolve()
+        def native(role,prompt,choice,folder):
+            self.assertEqual(self.session,folder)
+            return fake(role,prompt,choice)
+        with patch.dict('sys.modules',team_native=SimpleNamespace(ask=native)), \
+             patch.object(multi,'emit',side_effect=lambda **d:self.notes.append(d)):
+            return multi.develop(self.tree,self.assignments,'source changes',self.models,
+                                 self.checks,folder=self.session,**options)
+
+    def test_resume_after_one_author_loses_connection(self):
+        self.assignments['codex'] += ['src/m'+str(i)+'.ts' for i in range(5)]
+        self.checks={'claw':'check imports'}
+        context={'imports':['src/util.ts']}
+        def disconnect(role,prompt,choice):
+            payload = json.loads(prompt.split('\n',1)[1])
+            self.assertEqual(payload['context'],context)
+            if 'src/m4.ts' in payload.get('batch',{}):
+                raise Stop('disconnected')
+            return self.task(role,prompt,choice)
+        with self.assertRaisesRegex(Stop,'disconnected'):
+            self.persistent(disconnect,context=context)
+        self.assertFalse(list(self.tree.iterdir()))
+        self.assertEqual(len(self.calls),2)
+        with self.assertRaises(Stop):
+            self.persistent(self.task,context={'imports':['changed.ts']})
+        first=self.persistent(self.task,context=context)
+        self.assertEqual(len(self.calls),5)
+        self.assertEqual(self.persistent(self.task,context=context),first)
+        self.assertEqual(len(self.calls),5)
+        self.assertTrue(all(not (p.stat().st_mode & 0o077) for p in self.session.rglob('*')))
+
+    def test_repair_partial_replacement_and_review_both_sides(self):
+        self.persistent(self.task)
+        self.calls.clear()
+        before=(self.tree/'lib/b.py').stat().st_ino
+        def fix(role,prompt,choice):
+            self.task(role,prompt,choice)
+            payload=json.loads(prompt.split('\n',1)[1])
+            self.assertEqual(payload['repair'],'type error in a.ts')
+            if 'batch' in payload:
+                return json.dumps({'src/a.ts':'fixed'} if role=='codex' else {})
+            self.assertIn('fixed',payload['peerDiff']+payload['ownDiff'])
+            return 'PASS repaired'
+        info=self.persistent(fix,repair='type error in a.ts')
+        self.assertEqual(len(info['hashes']),4)
+        self.assertEqual((self.tree/'src/a.ts').read_text(),'fixed\n')
+        self.assertEqual(before,(self.tree/'lib/b.py').stat().st_ino)
+        self.assertEqual(len(self.calls),4)
+        self.assertEqual(self.persistent(fix,repair='type error in a.ts'),info)
+        self.assertEqual(len(self.calls),4)
+        with self.assertRaisesRegex(Stop,'unchanged_repair'):
+            self.persistent(lambda *args:'{}',repair='no progress')
+        with self.assertRaisesRegex(Stop,'wrong_assignment'):
+            self.persistent(lambda *args:'{"forbidden.ts":"bad"}',repair='wrong scope')
+
+    def test_cannot_resume_with_mutated_inputs_or_false_criteria(self):
+        def disconnect(role,prompt,choice):
+            if role=='codex' and 'peerDiff' in prompt:
+                raise Stop('disconnected')
+            return self.task(role,prompt,choice)
+        with self.assertRaisesRegex(Stop,'disconnected'):
+            self.persistent(disconnect)
+        self.assertEqual(len(self.calls),3)
+        (self.tree/'src').mkdir()
+        (self.tree/'src/a.ts').write_text('manually changed')
+        with self.assertRaises(Stop):
+            self.persistent(self.task)
+        self.assertEqual(len(self.calls),3)
+        (self.tree/'src/a.ts').unlink()
+        self.persistent(self.task)
+        self.assertEqual(len(self.calls),4)
+        for criteria in ({},{'codex':'approve myself'}):
+            self.checks=criteria
+            with self.assertRaisesRegex(Stop,'criteria'):
+                self.persistent(self.task)
+
+    def test_partial_integration_reuses_both_reviews(self):
+        replace=multi.os.replace
+        def interrupt(old,new):
+            if Path(new)==self.tree/'tests/a.test.ts':
+                raise OSError('interrupted')
+            return replace(old,new)
+        with patch.object(multi.os,'replace',side_effect=interrupt):
+            with self.assertRaises(Stop):
+                self.persistent(self.task)
+        self.assertTrue((self.tree/'src/a.ts').is_file())
+        self.assertEqual(len(self.calls),4)
+        result=self.persistent(self.task)
+        self.assertEqual(len(self.calls),4)
+        self.assertEqual(len(result['hashes']),4)
+        self.assertEqual(set(p.relative_to(self.tree).as_posix() for p in self.tree.rglob('*')
+                            if p.is_file()),set(result['hashes']))
+
+    def test_unsafe_hints_and_changed_approval_refused(self):
+        with self.assertRaisesRegex(Stop,'unsafe_public_text'):
+            self.persistent(self.task,context='password='+'forbidden')
+        self.assertFalse(self.calls)
+        self.persistent(self.task)
+        self.models['codex']['effort']='changed'
+        with self.assertRaisesRegex(Stop,'changed_approval'):
+            self.persistent(self.task)
+        self.assertEqual(len(self.calls),4)
+
+    def test_checkpoint_rejects_permission_drift_and_corruption(self):
+        self.persistent(self.task)
+        file=self.tree/'src/a.ts'
+        file.chmod(0o700)
+        with self.assertRaisesRegex(Stop,'changed_mode'):
+            self.persistent(self.task)
+        file.chmod(0o600)
+        manifest=next(self.session.glob('.authors/*/reviewed.json'))
+        value=json.loads(manifest.read_text())
+        value['data']['files']['src/a.ts']='stale'
+        manifest.write_text(json.dumps(value))
+        with self.assertRaisesRegex(Stop,'corrupt_checkpoint'):
+            self.persistent(self.task)
+        self.assertEqual(len(self.calls),4)

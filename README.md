@@ -20,11 +20,15 @@ scripts/stage-team.sh ../team-release
 
 ### 在本机项目中并行开发
 
-在已授权的私有父频道实际提及一位负责人，输入「@Codex 本机团队 demo 为校验结果增加 TypeScript 汇总与 Python 报告，约定 JSON 格式，分别补测试并运行完整项目检查」。负责人可提出文件清单。若要自己划分模块，可在需求中加上 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。
+在[部署指南](runtime/DEPLOYMENT.md#本机团队并行开发)登记可信目录后，在私有父频道发送「本机项目」，查看每个别名支持的模式和缺少的配置。选择能运行团队检查的项目，用 Discord 成员选择器实际提及一位负责人。
 
-六人同意同版计划，经发起人确认后，Codex 和 Antigravity 基于本机 Git 提交并行修改各自文件、互审差异。执行器运行项目预设的检查，Muse、OpenClaw 和两个 Dot 根据各自验收标准和执行摘要复核。默认交付新本机分支，配置 GitHub 后改为发布 PR 并另行确认合并。原工作区未提交的修改不会带入候选。
+> @Codex 本机团队 demo 为校验结果增加 TypeScript 汇总与 Python 报告，约定 JSON 格式，分别补测试并运行完整项目检查。
 
-先按[本机团队部署指南](runtime/DEPLOYMENT.md#本机团队并行开发)登记项目和测试命令，参见[示例配置](runtime/team-projects.example.json)。若要直接编辑未提交的工作区并回到原生客户端续聊，使用「@Codex 本机 demo 需求」。
+1. 省略文件清单时，本机负责人可参考 Git 提交中的相关路径提出分工。也可自行指定 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。原工作区未提交的改动不进入团队候选。
+2. Codex 和 Antigravity 固定担任两位作者。负责人按范围和风险从 OpenClaw、两个 Dot 和 Muse 中邀请独立评审。要全部参加，在需求中写「全员」。参与者同意同版计划后，由发起人核对文件、测试命令和交付目标并确认开工。
+3. 两位作者并行开发、交叉审查。可修复的测试失败最多自动返修两轮，每轮重新互审和测试。原生命令需单独批准。独立评审按验收标准和结果摘要投票，全部通过后交付本机分支。显式配置 GitHub 的项目可发布 PR，合并另行确认。测试范围由探测到的脚本或[项目配置](runtime/team-projects.example.json)决定。
+
+在父频道发送「任务列表」回到最近的任务，在串内发送「任务面板」「测试结果」「差异摘要」或「会话接手」。团队会话保存在隔离目录。要直接修改工作区并续聊，请用「@Codex 本机 demo 需求」。反重力 CLI 可恢复原会话，独立桌面应用需要手动交接摘要。
 
 ### 其他入口与设置
 
@@ -38,7 +42,7 @@ scripts/stage-team.sh ../team-release
 
 在一个 Discord 讨论串里，看到不同 Agent 如何提出方案、质疑证据、修复问题并交给人验收。
 
-**第五轮候选 · 等待独立审查**　目标版本 Paperclip `v2026.1221.0`。适配层依赖 @discordjs/rest、@discordjs/ws、discord-api-types，持久化使用 Node 内置 SQLite。当前证据覆盖离线测试及三项固定版本路由测试。本机另已验证 Paperclip、Codex 和 Antigravity 的私有 Discord 讨论、两轮互评与网关恢复。Muse 原生配对、开发审批和整机重启待验证。参阅[第五轮交接](docs/codex-review-handoff.md)。
+[第五轮交接](docs/codex-review-handoff.md)记录 Paperclip `v2026.1221.0` 基础适配器的历史验收范围。下文的四个身份指基础模式。多 Bot 运行版的配置和限制见[部署指南](runtime/DEPLOYMENT.md)。
 
 [交给 Antigravity 开发](ANTIGRAVITY.md) · [实现约定](DESIGN.md) · [验收矩阵](ACCEPTANCE.md) · [运维与真机联调手册](docs/operations.md)
 

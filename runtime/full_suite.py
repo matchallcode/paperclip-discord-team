@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 
 from execute import check, Stop
 
@@ -24,7 +25,7 @@ def _profile(root):
 (allow file-read-metadata (literal "/")(literal "/private")(literal "/private/tmp")(literal "/etc")(literal "/tmp")(literal "/var")
     (literal "/opt")(literal "/opt/homebrew")(literal "/usr")(literal "/Applications"))
 (allow file-read* (literal "/dev/null")(literal "/dev/urandom")(literal "/dev/random")
-                  (literal "/private/etc/localtime")(literal "/private/etc/hosts")(literal "/private/var/select/sh"))
+                  (literal "/private/etc/localtime")(literal "/private/etc/hosts")(literal "/private/etc/ssl/openssl.cnf")(literal "/private/var/select/sh"))
 (allow file-write* (literal "/dev/null")(subpath %s))
 (allow file-read* file-map-executable process-exec %s)
 ''' % (json.dumps(str(root)), ' '.join('(subpath '+json.dumps(p)+')' for p in paths))
@@ -41,25 +42,73 @@ def _copy(tree, target):
     shutil.copytree(tree,target,ignore=inspect)
 
 
-def _environment(root,pnpm,*,cache=True):
+def _cache_copy(source, target):
+    # APFS file cloning shares blocks until the first write. Do not hard-link
+    # the owner's files into a tree where a project can modify them.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == 'darwin':
+        cp=subprocess.run(['/bin/cp','-cR',source,target], timeout=300,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+        if cp.returncode:
+            raise SuiteFailure('suite_cache_failed')
+    else:
+        shutil.copytree(source,target,symlinks=True)
+
+
+SUITE_PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/python@3.13/libexec/bin:/opt/homebrew/bin:/usr/bin:/bin'
+
+
+def rust_toolchain():
+    triple=os.uname().machine.replace('arm64','aarch64')+'-apple-darwin'
+    return Path.home()/'.rustup/toolchains'/('stable-'+triple)
+
+
+def _environment(root,pnpm,*,cache=True,tools=()):
     home=root/'home'
     home.mkdir()
     temp=root/'tmp'
     temp.mkdir()
-    path='/opt/homebrew/opt/node@24/bin:/opt/homebrew/opt/python@3.13/libexec/bin:/opt/homebrew/bin:/usr/bin:/bin'
+    path=SUITE_PATH
+    extra={}
     if pnpm:
         # Copy the package manager and store. The repository has no access
         # to the original package cache or the owner's configuration files.
         binary=Path.home()/'.local/lib/node_modules/pnpm'
         if binary.is_dir():
-            shutil.copytree(binary,root/'pnpm',symlinks=True)
+            _cache_copy(binary,root/'pnpm')
             path=str(root/'pnpm/bin')+':'+path
             (root/'pnpm/bin/pnpm').symlink_to('pnpm.cjs')
         store=Path.home()/'Library/pnpm/store/v10'
         if cache and store.is_dir():
-            shutil.copytree(store,home/'Library/pnpm/store/v10',symlinks=True)
-    return dict(PATH=path,HOME=str(home),TMPDIR=str(temp),LANG='en_US.UTF-8',
-                CI='true',GIT_CONFIG_NOSYSTEM='1',GIT_TERMINAL_PROMPT='0',
+            # Exclude pnpm's other-project metadata from the isolated store.
+            for name in ('files','index'):
+                child=store/name
+                if child.is_dir() and not child.is_symlink():
+                    _cache_copy(child,home/'Library/pnpm/store/v10'/name)
+    if cache and 'npm' in tools:
+        registry=Path.home()/'.npm/_cacache'
+        if registry.is_dir() and not registry.is_symlink():
+            _cache_copy(registry,home/'.npm/_cacache')
+    if 'cargo' in tools:
+        developer=Path('/Library/Developer/CommandLineTools')
+        if (developer/'usr/bin/cc').is_file() and (developer/'SDKs/MacOSX.sdk').is_dir():
+            path=str(developer/'usr/bin')+':'+path
+            extra['SDKROOT']=str(developer/'SDKs/MacOSX.sdk')
+        toolchain=rust_toolchain()
+        if toolchain.is_dir() and not toolchain.is_symlink():
+            # Direct toolchain binaries, with no rustup proxies or credentials.
+            for part in ('bin','lib'):
+                _cache_copy(toolchain/part,root/'rust'/part)
+            path=str(root/'rust/bin')+':'+path
+        if cache:
+            for kind in ('cache','index'):
+                folder=Path.home()/'.cargo/registry'/kind
+                for child in folder.glob('index.crates.io-*'):
+                    if child.is_dir() and not child.is_symlink():
+                        _cache_copy(child,home/'.cargo/registry'/kind/child.name)
+    return dict(**extra,PATH=path,HOME=str(home),TMPDIR=str(temp),LANG='en_US.UTF-8',
+                CI='true',GOTOOLCHAIN='local',GOPROXY='off',CARGO_NET_OFFLINE='true',GIT_CONFIG_NOSYSTEM='1',GIT_TERMINAL_PROMPT='0',
                 npm_config_offline='true',npm_config_ignore_pnpmfile='true',npm_config_store_dir=str(home/'Library/pnpm/store'),
                 npm_config_manage_package_manager_versions='false',NODE_OPTIONS='--openssl-config=/dev/null')
 
@@ -90,9 +139,80 @@ def _counts(data):
     return counts
 
 
-def _run(wd, argv, env, index, *, sealed=True):
+class SuiteFailure(Stop):
+    """Only the short code is printable. Diagnostic stays with local authors."""
+    def __init__(self, code, diagnostic=None, repairable=False):
+        super().__init__(code)
+        self.diagnostic=diagnostic or code
+        self.repairable=repairable
+
+
+DEFAULT_TIMEOUT=1800
+_ENV_FAILURE=re.compile(
+    r'ENOSPC|EACCES|EPERM|ECONN|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EADDRINUSE|'
+    r'Xcode license|linking with |ERR_PNPM_|MODULE_NOT_FOUND|ModuleNotFoundError|cannot find (?:module|package)|'
+    r'permission denied|operation not permitted|no space left|command not found|'
+    r'no such file or directory|out of memory|could not resolve host|sandbox_init',
+    re.I)
+_CODE_FAILURE=re.compile(
+    r'\b(?:AssertionError|SyntaxError|IndentationError|TypeError|ValueError|NameError|'
+    r'AttributeError|ReferenceError|IndexError|KeyError|RangeError|ERR_ASSERTION|'
+    r'TS[0-9]{4,5}|E[0-9]{4})\b|^FAIL(?:ED)?\b|^--- FAIL:|^error\[|^error:|panicked at',
+    re.M)
+_LOCATION=re.compile(
+    r'''(?:^|[\s"'(])(?:\./)?([a-zA-Z0-9_./-]{1,260})(?:\(|:|", line )(\d{1,7})\b''')
+
+
+def _failure(wd, index, code, data, files, install):
+    # Never copy runner text, exception messages or snippets into model
+    # context. Only fixed labels, numeric fields and known safe source paths.
+    text=re.sub(rb'\x1b\[[0-9;]*m',b'',data).decode(errors='replace')
+    error=f'suite_{index}_failed'
+    if install or code<0 or _ENV_FAILURE.search(text):
+        return SuiteFailure(error, f'{error}: environment or dependency failure')
+    tags=list(dict.fromkeys(_CODE_FAILURE.findall(text)))[:8]
+    locations=[]
+    for path,line in _LOCATION.findall(text):
+        path=path.removeprefix(str(wd)+'/')
+        if path in files:
+            loc=f'{path}:{line}'
+            if loc not in locations:
+                locations.append(loc)
+            if len(locations)>=8:
+                break
+    if not tags and locations and re.search(r'undefined: |cannot use |syntax error: ',text):
+        tags=['compile']
+    if not tags or (tags==['error:'] and not locations):
+        return SuiteFailure(error, f'{error}: unclassified')
+    summary=f'{error} exit {code}: '+', '.join(tags)
+    if locations:
+        summary+='; '+', '.join(locations)
+    return SuiteFailure(error,summary[:1200],True)
+
+
+def _preflight(tree):
+    from gitops import source_path, public_text, Refused
+    files=set()
+    size=0
+    for parent,dirs,names in os.walk(tree):
+        for name in names:
+            path=Path(parent)/name
+            size+=path.lstat().st_size
+            try:
+                files.add(public_text(source_path(path.relative_to(tree).as_posix()),220))
+            except Refused:
+                pass
+    # The two phases never coexist. Leave room for the source copy, its
+    # generated files and at least 512 MiB beyond those on the temp volume.
+    if shutil.disk_usage('/private/tmp').free < size*2+(512<<20):
+        raise SuiteFailure('suite_disk_low')
+    return files
+
+
+def _run(wd, argv, env, index, *, sealed=True, files=(), timeout=DEFAULT_TIMEOUT):
     exe=shutil.which(argv[0],path=env['PATH'])
-    check(exe,'suite_tool_missing')
+    if not exe:
+        raise SuiteFailure('suite_tool_missing')
     cmd=[exe,*argv[1:]]
     if sealed:
         cmd=['/usr/bin/sandbox-exec','-p',_profile(wd.parent),*cmd]
@@ -100,7 +220,7 @@ def _run(wd, argv, env, index, *, sealed=True):
         # Never pipe test output to the supervisor's JSON stream or Discord.
         with tempfile.TemporaryFile(dir=wd.parent) as log:
             proc=subprocess.run(cmd,cwd=wd,env=env,stdin=subprocess.DEVNULL,
-                                timeout=600,stdout=log,stderr=subprocess.STDOUT)
+                                timeout=timeout,stdout=log,stderr=subprocess.STDOUT)
             if not proc.returncode:
                 log.seek(max(0,log.tell()-2**20))
                 return {'tests':'N/A'} if argv==INSTALL else _counts(log.read(2**20))
@@ -109,32 +229,37 @@ def _run(wd, argv, env, index, *, sealed=True):
                 log.seek(max(0,log.tell()-65536))
                 with tempfile.NamedTemporaryFile(prefix='team-suite-failed-',suffix='.log',
                                                  dir='/private/tmp',delete=False) as local:
-                    local.write(log.read(65536))
+                    data=log.read(65536)
+                    local.write(data)
+                raise _failure(wd,index,proc.returncode,data,files,argv==INSTALL)
     except (OSError,subprocess.TimeoutExpired):
-        raise Stop(f'suite_{index}_unavailable') from None
-    check(proc.returncode==0,f'suite_{index}_failed')
+        raise SuiteFailure(f'suite_{index}_unavailable') from None
 
 
-def _phase(tree,commands,counts,*,offset=0,repeat=False):
+def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False):
     with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+        files=_preflight(tree)
         wd=Path(tmp)/'project'
         _copy(tree,wd)
         pnpm=any(cmd[0]=='pnpm' for cmd in commands)
         if not offset:
-            env=_environment(wd.parent,pnpm)
+            tools={cmd[0] for cmd in commands}
+            cache=bool(tools & {'cargo','npm'} or any(cmd[0]=='pnpm' and
+                       len(cmd)>1 and cmd[1] in ('install','i','fetch') for cmd in commands))
+            env=_environment(wd.parent,pnpm,cache=cache,tools=tools)
             for index,argv in enumerate(commands,1):
-                counts.append(_run(wd,argv,env,index))
+                counts.append(_run(wd,argv,env,index,files=files,timeout=timeout))
             return
         if repeat:
-            _run(wd,INSTALL,_environment(wd.parent,True),'install')
+            _run(wd,INSTALL,_environment(wd.parent,True),'install',timeout=timeout)
         # No package-manager binary, home, temp or PATH from a previous phase.
         with tempfile.TemporaryDirectory(dir='/private/tmp') as native_home:
             env=_environment(Path(native_home),pnpm,cache=False)
             for index,argv in enumerate(commands,offset+1):
-                counts.append(_run(wd,argv,env,index,sealed=False))
+                counts.append(_run(wd,argv,env,index,sealed=False,files=files,timeout=timeout))
 
 
-def verify(tree,commands,native=()):
+def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT):
     """Call only after verifying the pinned local plan and separate native consent.
 
     Seatbelt cannot be nested on macOS. For projects exercising Seatbelt itself
@@ -142,6 +267,7 @@ def verify(tree,commands,native=()):
     files generated by earlier tests. Repeat only the approved offline frozen
     install in Seatbelt against a fresh copy before the native commands.
     """
+    check(type(timeout) is int and 1<=timeout<=7200,'invalid_suite_timeout')
     check(isinstance(commands,list) and commands and isinstance(native,(list,tuple)),'invalid_suite')
     for argv in [*commands,*native]:
         check(isinstance(argv,list) and argv and all(
@@ -149,11 +275,11 @@ def verify(tree,commands,native=()):
             for s in argv) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*',argv[0]),'invalid_suite')
     try:
         counts=[]
-        _phase(Path(tree),commands,counts)
+        _phase(Path(tree),commands,counts,timeout)
         if native:
-            _phase(Path(tree),native,counts,offset=len(commands),repeat=commands[0]==INSTALL)
-    except OSError:
-        raise Stop('suite_io_failed') from None
+            _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=commands[0]==INSTALL)
+    except (OSError,subprocess.TimeoutExpired):
+        raise SuiteFailure('suite_io_failed') from None
     result=dict(ok=True,suites=len(commands)+len(native))
     if any(isinstance(c,dict) and c for c in counts):
         result['counts']=counts

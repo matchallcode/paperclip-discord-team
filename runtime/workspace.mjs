@@ -25,7 +25,8 @@ export function workspaceRequest(text,roles,previous,path=file){
  if(!match&&!previous)return
  const body=(match?match[1]:text).trim()
  const first=body.split(/[\s：:]+/)[0]
- const explicit=match&&(!previous||Object.hasOwn(projects(path),first))
+ if(previous&&/^本机团队(?:[\s：:]|$)/u.test(text))throw Error('mode_change')
+ const explicit=!!match
  const alias=explicit?first:previous?.alias
  const prompt=(explicit?body.slice(first.length).replace(/^[\s:：]+/,''):body).trim()
  const role=roles[0]||previous?.role

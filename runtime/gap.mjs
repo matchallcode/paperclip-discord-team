@@ -1,5 +1,5 @@
 // Gateway RESUME owns normal reconnects. A process restart has no Discord
-// session to resume, so inspect just the newest page of the configured parent.
+// session to resume. Read the configured parent and eligible discussions.
 import {RequestMethod} from '@discordjs/rest'
 import {Routes} from 'discord-api-types/v10'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
@@ -9,7 +9,15 @@ import {inRecoveryWindow} from './recovery-window.mjs'
 
 const controls=/^(?:[!/]|(?:停止|叫停|停止讨论|停止本串|停止全部|全部停止|stop|approve|reject|批准|同意|确认|拒绝|开工|合并|模型设置|设置模型|继续|续聊|调整|改为|重试发布|本机项目|项目列表)(?:$|[\s!！。:：]))/iu
 
-export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false){
+function plain(raw,afterMs,readyMs){
+  return raw.type===0&&raw.edited_timestamp===null&&!raw.thread&&!raw.message_reference&&!raw.referenced_message&&
+    !raw.application_id&&!raw.poll&&!raw.sticker_items?.length&&!raw.components?.length&&
+    Array.isArray(raw.attachments)&&!raw.attachments.length&&!raw.mention_everyone&&!raw.mention_roles?.length&&
+    Array.isArray(raw.mentions)&&typeof raw.content==='string'&&typeof raw.timestamp==='string'&&
+    inRecoveryWindow(Date.parse(raw.timestamp),afterMs,readyMs)
+}
+
+export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,routeStop=false){
   const {config,discord,coordinator,store:{db}}=runtime
   const {guildId,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
   const role='paperclip'
@@ -32,21 +40,120 @@ export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false){
     const {roles,text}=parse(message,config.bots)
     // A later stop also supersedes work the live router never saw.
     if(/^(?:!stop\s+all|全部停止|停止全部)[！!。]?$/i.test(text)&&BigInt(raw.id)>stop)stop=BigInt(raw.id)
-    if(raw.type!==0||raw.edited_timestamp!==null||raw.thread||raw.message_reference||raw.referenced_message||
-       raw.application_id||raw.poll||raw.sticker_items?.length||raw.components?.length||
-       !Array.isArray(raw.attachments)||raw.attachments.length||raw.mention_everyone||raw.mention_roles?.length||
-       typeof raw.timestamp!=='string'||!inRecoveryWindow(Date.parse(raw.timestamp),afterMs,readyMs)||
-       !roles.length||!text||/<[@#]/.test(text)||controls.test(text.replace(/^[\[【][^\]】]+[\]】]\s*/,'').normalize('NFKC')))continue
+    if(!plain(raw,afterMs,readyMs))continue
+    if(routeStop&&!raw.mentions.length&&BigInt(raw.id)===stop){
+      pending.push(message)
+      continue
+    }
+    if(!roles.length||!text||/<[@#]/.test(text)||controls.test(text.replace(/^[\[【][^\]】]+[\]】]\s*/,'').normalize('NFKC')))continue
     pending.push(message)
   }
   const seen=db.prepare('SELECT 1 FROM team_discussion WHERE message=? UNION ALL SELECT 1 FROM team_control WHERE message=?')
   let count=0
   for(const message of pending.sort((a,b)=>Number(BigInt(a.id)-BigInt(b.id)))){
     if(closed())break
-    if(BigInt(message.id)<=stop||seen.get(message.id,message.id))continue
+    if(BigInt(message.id)<stop||seen.get(message.id,message.id))continue
     await coordinator.handleInboundMessage({receivedByBot:role,receiverHasMessageContentIntent:true,message})
     if(seen.get(message.id,message.id))count++
   }
+  return count
+}
+
+// Only existing discussions can receive missed controls. Never interpret
+// messages as component clicks or invent a new authenticated event source.
+const snowflake=value=>typeof value==='string'&&/^\d{17,20}$/.test(value)
+const threadStop=/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i
+function recoverable(row,d,now){
+  if(row.state==='running')return true
+  if(row.state==='done')return d.adaptive?.status==='paused'&&now-row.at<86400000
+  if(row.state==='pending')return (d.merge||d.development)?.expires>now
+  return row.state==='attention'&&d.repo&&!d.merge&&
+    d.development?.status==='resumable'&&d.development.approvedBy===d.initiator&&d.development.expires>now
+}
+function threadRows(runtime){
+  const db=runtime.store.db
+  return db.prepare(`select * from team_discussion d where d.thread is not null
+    and (state in ('running','pending','attention') or (state='done' and at>? and json_extract(payload,'$.adaptive.status')='paused'))
+    and d.rowid=(select rowid from team_discussion where thread=d.thread order by at desc,rowid desc limit 1)
+    order by at desc`).all(Date.now()-86400000)
+}
+
+async function recentThreadPage(discord,t,afterMs,closed){
+  // Busy team threads can emit more than 100 progress events during startup.
+  // Walk backwards; never dispatch a retry from a partial read of the window.
+  const messages=[]
+  let before
+  for(let page=0;page<5&&!closed();page++){
+    const query=new URLSearchParams({limit:'100'})
+    if(before)query.set('before',before)
+    const rows=await discord.request('paperclip',RequestMethod.Get,Routes.channelMessages(t),{query})
+    if(!Array.isArray(rows)||rows.length>100)throw Error('gap_thread_page')
+    messages.push(...rows)
+    if(rows.length<100||Date.parse(rows.at(-1).timestamp)<=afterMs)return messages
+    const next=rows.at(-1)?.id
+    if(!snowflake(next)||before&&BigInt(next)>=BigInt(before))break
+    before=next
+  }
+  if(closed())return []
+  throw Error('gap_thread_limit')
+}
+
+export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,rows=threadRows(runtime)){
+  const {config,discord,coordinator,store:{db}}=runtime
+  const {guildId,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
+  const role='paperclip'
+  if(!config.bots[role].hasMessageContentIntent||!inRecoveryWindow(readyMs,afterMs,readyMs))return 0
+  const current=db.prepare('select message,state,payload from team_discussion where thread=? order by at desc,rowid desc limit 1')
+  const seen=db.prepare('select 1 from team_discussion where message=? union all select 1 from team_control where message=?')
+  let count=0
+  let failures=0
+  for(const row of rows){
+    if(closed())break
+    const t=row.thread,d=JSON.parse(row.payload)
+    if(!snowflake(t)||!snowflake(row.message)||d.guild!==guildId||d.parent!==parent||
+       !owners.includes(d.initiator)||!recoverable(row,d,Date.now()))continue
+    let page
+    try{
+      const channel=await discord.request(role,RequestMethod.Get,Routes.channel(t))
+      if(channel.id!==t||channel.guild_id!==guildId||channel.parent_id!==parent||
+         ![11,12].includes(channel.type)||channel.thread_metadata?.archived!==false||channel.thread_metadata.locked)continue
+      page=await recentThreadPage(discord,t,afterMs,closed)
+    }catch(err){
+      // Removed channels must not prevent recovery of another conversation.
+      if(![403,404].includes(err?.status))failures++
+      continue
+    }
+    // An owner correction or edit supersedes an earlier retry, even if the
+    // correction isn't itself eligible for recovery. A stop always wins.
+    let latest,stop
+    for(const raw of page){
+      if(!snowflake(raw?.id)||raw.channel_id!==t||raw.guild_id!=null&&raw.guild_id!==guildId||
+         raw.author?.id!==d.initiator||raw.author.bot||raw.author.system||raw.webhook_id||
+         BigInt(raw.id)<=BigInt(row.message))continue
+      if(!latest||BigInt(raw.id)>BigInt(latest.id))latest=raw
+      if(plain(raw,afterMs,readyMs)&&raw.mentions.length===0&&threadStop.test(raw.content.trim())&&
+         (!stop||BigInt(raw.id)>BigInt(stop.id)))stop=raw
+    }
+    const raw=stop||latest
+    if(!raw||!plain(raw,Math.max(afterMs,Date.now()-300000),readyMs)||raw.mentions.length||closed()||
+       Date.parse(raw.timestamp)<row.at||seen.get(raw.id,raw.id))continue
+    const live=current.get(t)
+    if(live?.message!==row.message||live.state!==row.state||live.payload!==row.payload||!recoverable(row,d,Date.now()))continue
+    const text=raw.content.trim(),g=d.development
+    if(!stop){
+      if(row.state==='attention'){
+        if(!/^(?:重试发布|!retry publish)$/i.test(text)||!(Date.parse(raw.timestamp)>=g.approvedAt)||
+           g.retryMessage&&(!snowflake(g.retryMessage)||BigInt(raw.id)<=BigInt(g.retryMessage)))continue
+      }else if(row.state==='pending'){
+        if(d.merge||g?.status!=='pending'||!/^(?:!steer|调整|改为)[\s:：]+\S/i.test(text)||
+           g.card&&(!snowflake(g.card)||BigInt(raw.id)<=BigInt(g.card)))continue
+      }else if(row.state!=='done'||!/^(?:!continue|继续|继续讨论)$/i.test(text))continue
+    }
+    const message=normalizeWireDiscordMessage({...raw,guild_id:guildId})
+    await coordinator.handleInboundMessage({receivedByBot:role,receiverHasMessageContentIntent:true,message})
+    count++
+  }
+  if(failures)throw Error('gap_thread_unavailable')
   return count
 }
 
@@ -57,7 +164,17 @@ export function startupGap(runtime,bootMs){
   db.prepare("INSERT OR IGNORE INTO team_control VALUES(?,'startup','checkpoint',?)").run(key,bootMs)
   const last=db.prepare('SELECT at FROM team_control WHERE message=?').get(key).at
   const mark=db.prepare('UPDATE team_control SET at=? WHERE message=?')
+  // Snapshot before runCliStart connects. Never reschedule live arrivals.
+  const running=new Map(db.prepare("select message,payload from team_discussion where state='running'").all()
+    .map(row=>[row.message,row.payload]))
+  const rows=threadRows(runtime)
   let closed=false,timer,complete=false,attempts=0
+  function resume(){
+    complete=true
+    rows.length=0
+    runtime.resumeTeam?.(running)
+    running.clear()
+  }
   async function tick(supervisor){
     try{
       const session=supervisor.getSession('paperclip')
@@ -66,15 +183,18 @@ export function startupGap(runtime,bootMs){
         if(!(await session.waitForReady(60000)).ok||closed||session!==supervisor.getSession('paperclip'))return
         const ready=Date.now()
         const after=Math.max(ready-300000,Number.isSafeInteger(last)&&last>=0&&last<=bootMs?last:bootMs)
-        const count=await recoverParent(runtime,after,ready,()=>closed)
-        if(closed)return
-        complete=true
-        console.log('startup_parent_gap recovered='+count)
+        const interrupted=()=>closed||session!==supervisor.getSession('paperclip')
+        const count=await recoverParent(runtime,after,ready,interrupted,true)
+        if(interrupted())return
+        const threads=await recoverThreads(runtime,after,ready,interrupted,rows)
+        if(interrupted())return
+        resume()
+        console.log('startup_parent_gap recovered='+count+' thread_controls='+threads)
         mark.run(ready,key)
       }else mark.run(Date.now(),key)
     }catch{
       if(!closed){
-        if(++attempts>=3)complete=true
+        if(!complete&&++attempts>=3)resume()
         console.warn('startup_parent_gap unavailable')
       }
     }finally{

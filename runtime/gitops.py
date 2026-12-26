@@ -83,16 +83,26 @@ def api(route, body=None, method='GET', failure='github_read_failed'):
 def digest(b):
     return hashlib.sha256(b).hexdigest()
 
+# Keep newly supported project manifests narrow. Arbitrary JSON, TOML, YAML
+# and properties files often contain deployment credentials or local settings.
+MANIFEST = re.compile(r'(?:package\.json|(?:ts|js)config(?:\.[\w-]+)?\.json|'
+                      r'Cargo\.toml|pyproject\.toml|pubspec\.yaml|analysis_options\.yaml|'
+                      r'pnpm-workspace\.yaml|turbo\.json|nx\.json|pom\.xml|AndroidManifest\.xml)')
+CONFIG_SUFFIXES={'.json','.toml','.yml','.yaml','.xml'}
+CONFIG_SECRET = re.compile(r"""(?ix)(?<![\w.-])["'][\w.-]{0,48}(?:password|token|secret|api[_-]?key|private[_-]?key|access[_-]?key)["']\s*[:=]\s*["']?[^\s"',}{]{6,}""")
+
+
 def source_path(name):
     require(isinstance(name,str) and len(name)<=220 and
-            re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:[cm]?[jt]sx?|pyi?|rs|go|java|kt|kts|swift|m|mm|h|hpp|c|cc|cpp|cs|dart|rb|php|scala|vue|svelte|html|scss|css|sql|graphql|proto|mdx?|rst)',name)
-            and not re.search(r'(?i)(?:^|/)(?:node_modules|vendor|dist|build|secrets?|credentials?|keys?|private|\.github)(?:/|\.|$)',name)
+            re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:[cm]?[jt]sx?|pyi?|rs|go|java|kt|kts|swift|m|mm|h|hpp|c|cc|cpp|cs|dart|rb|php|scala|vue|svelte|html|scss|css|sql|graphql|proto|mdx?|rst|toml|json|yaml|yml|less|sass|xml|gradle|cmake|zig|lua|arb|exs?|clj|fs|fsx|hxx|cxx|cu|glsl)',name)
+            and not re.search(r'(?i)(?:^|/)(?:node_modules|vendor|dist|build(?=/|$)|secrets?|credentials?|keys?|private|\.github)(?:/|\.|$)',name)
+            and (Path(name).suffix not in CONFIG_SUFFIXES or MANIFEST.fullmatch(Path(name).name))
             and not any(x.endswith('.') for x in name.split('/')), 'unsafe_source_path')
     return name
 
 def public_text(s,limit,metadata=False):
     require(isinstance(s,str) and 0<len(s)<=limit and '\0' not in s and
-            not SENSITIVE.search(s) and (not metadata or not re.search(r'@[\w-]|<@|discord\.gg/',s,re.I)),
+            not SENSITIVE.search(s) and not CONFIG_SECRET.search(s) and (not metadata or not re.search(r'@[\w-]|<@|discord\.gg/',s,re.I)),
             'unsafe_public_text')
     return s
 
@@ -199,15 +209,20 @@ class Job:
         self.git('update-ref','refs/heads/'+self.branch,self.baseSha,objects=objects)
         self.git('repack','-a',objects=objects)
         require(local_ref('--verify','HEAD')==self.baseSha,'base_changed')
-        return self._checkout()
+        return self._checkout(cwd)
 
-    def _checkout(self):
+    def _checkout(self,cwd=None):
         self.git('symbolic-ref','HEAD','refs/heads/'+self.branch)
         self.git('read-tree',self.baseSha)
         modes=self.git('ls-tree','-r','--format=%(objectmode)',self.baseSha).splitlines()
-        require(set(modes)<={'100644','100755'},'unsupported_symlink_or_submodule')
-        self.git('checkout-index','--all')
-        save(self.record,dict(identity=self.identity,files=tracked(self.tree)))
+        links=[]
+        if cwd is not None and '160000' in modes:
+            from local_snapshot import materialize
+            links=materialize(cwd,self.tree,self.baseSha)
+        else:
+            require(set(modes)<={'100644','100755'},'unsupported_symlink_or_submodule')
+            self.git('checkout-index','--all')
+        save(self.record,dict(identity=self.identity,files=tracked(self.tree),links=links))
         return dict(**self.identity,path=str(self.tree))
 
     def publish(self):
@@ -228,6 +243,9 @@ class Job:
                 {f.get('role') for f in files}=={'codex','antigravity'},'missing_dual_assignment')
         names=[source_path(n) for f in files for n in f['paths']]
         require(len(set(n.lower() for n in names))==len(names) and set(names)==set(q['hashes']),'invalid_paths')
+        if snap.get('links'):
+            from local_snapshot import protect_links
+            protect_links(snap['links'],names)
         before=snap['files']
         after=tracked(self.tree)
         require({n for n in before.keys()|after.keys() if before.get(n)!=after.get(n)}==set(names) and

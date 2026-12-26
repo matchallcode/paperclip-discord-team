@@ -16,7 +16,7 @@ def _uuid(value):
         raise ValueError('codex_bad_session')
     return value
 
-def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None):
+def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False):
     """Caller binds UUID and workspace to one initiator and serializes turns."""
     root=cwd.resolve(strict=True)
     if not root.is_dir() or not prompt.strip():
@@ -37,8 +37,13 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
     args+=['-']
     env={k:os.environ[k] for k in ('HOME','LANG','PATH','USER','TMPDIR','CODEX_HOME') if k in os.environ}
     sid,answer,done=None,None,False
+    if read_only:
+        permission=lambda _:False
     if permission is not None:
         args=[str(binary),'app-server']
+        if read_only:
+            for feature in ('hooks','plugins','apps','shell_tool','unified_exec','memories','multi_agent'):
+                args+=['--disable',feature]
     with subprocess.Popen(args,cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         timer=threading.Timer(1800,proc.kill)
@@ -46,7 +51,7 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         timer.start()
         try:
             if permission is not None:
-                return _server(proc,root,prompt,model,effort,session,event,permission)
+                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only)
             proc.stdin.write(prompt.encode('utf-8'))
             proc.stdin.close()
             for line in proc.stdout:
@@ -126,7 +131,7 @@ def _review(root, method, params, changes, permission):
             and '/Users/' not in detail and permission({'kind':kind,'detail':detail}) is True)
 
 
-def _server(proc, root, prompt, model, effort, session, event, permission):
+def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False):
     # One official stdio connection per turn. Never grant a persistent policy amendment.
     def send(**msg):
         proc.stdin.write((json.dumps(dict(jsonrpc='2.0',**msg))+'\n').encode())
@@ -149,14 +154,19 @@ def _server(proc, root, prompt, model, effort, session, event, permission):
     send(method='initialized',params={})
     options = dict(cwd=str(root),model=model,approvalPolicy='untrusted',approvalsReviewer='user',
                    sandbox='workspace-write',config={'web_search':'disabled'})
+    if read_only:
+        options.update(approvalPolicy='never',sandbox='read-only',
+                       config={'web_search':'disabled','mcp_servers':{}},
+                       developerInstructions='Use only the supplied text. No tools, files, network or commands.')
     if session:
         options.update(threadId=session,excludeTurns=True)
     info = call(2,'thread/resume' if session else 'thread/start',options)
     sid = _uuid(info['thread']['id'])
     sandbox = info['sandbox']
     if ((session and session != sid) or info['cwd'] != str(root)
-            or info['approvalPolicy'] != 'untrusted' or info['approvalsReviewer'] != 'user'
-            or sandbox['type'] != 'workspaceWrite' or sandbox['networkAccess'] is not False
+            or info['approvalPolicy'] != options['approvalPolicy'] or info['approvalsReviewer'] != 'user'
+            or (read_only and info.get('model') != model)
+            or sandbox['type'] != ('readOnly' if read_only else 'workspaceWrite') or sandbox['networkAccess'] is not False
             or any(Path(x).resolve()!=root for x in sandbox.get('writableRoots',[]))):
         raise RuntimeError('codex_scope_mismatch')
     tid = call(3,'turn/start',dict(threadId=sid,effort=effort,model=model,
@@ -181,6 +191,8 @@ def _server(proc, root, prompt, model, effort, session, event, permission):
         if p.get('threadId') != sid:
             continue
         if method == 'turn/completed' and p['turn']['id'] == tid:
+            if read_only and cancelled:
+                raise RuntimeError('codex_tool_denied')
             if cancelled and p['turn']['status'] in ('interrupted','completed'):
                 return sid,'本轮权限未获批准，已取消后续操作。此前已执行的操作不会自动回滚。'
             if p['turn']['status'] == 'completed' and isinstance(answer,str) and answer.strip():

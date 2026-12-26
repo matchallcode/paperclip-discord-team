@@ -189,12 +189,15 @@ class _ACP:
         self.sid = actual
         return info
 
-    def turn(self, target, prompt):
+    def turn(self, target, prompt, *, read_only=False):
         info = self.load()
         actual = self.sid
         if target not in {x['modelId'] for x in info['models']['availableModels']}:
             raise AgyError('antigravity_model_mismatch')
-        self.rpc(3, 'session/set_mode', sessionId=actual, modeId='default')
+        mode='plan' if read_only else 'default'
+        if read_only and mode not in {x['id'] for x in info['modes']['availableModes']}:
+            raise AgyError('agy_mode_unavailable', actual)
+        self.rpc(3, 'session/set_mode', sessionId=actual, modeId=mode)
         self.rpc(4, 'session/set_model', sessionId=actual, modelId=target)
         result = self.rpc(5, 'session/prompt', sessionId=actual, prompt=[{'type': 'text', 'text': prompt}])
         if self.denied:
@@ -208,7 +211,7 @@ class _ACP:
 
 
 def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
-        allowed_commands=(), permission=None):
+        allowed_commands=(), permission=None, read_only=False):
     # The legacy keyword is accepted for compatibility. It confers no permission.
     del allowed_commands
     cwd = Path(cwd).resolve(strict=True)
@@ -219,8 +222,8 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
             'none', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
-    with _client(cwd, session, event, permission) as client:
-        return client.turn(target, prompt)
+    with _client(cwd, session, event, None if read_only else permission, read_only=read_only) as client:
+        return client.turn(target, prompt, read_only=read_only)
 
 
 def replay_project(cwd, session, binary, visible=None):
@@ -262,11 +265,14 @@ def history(cwd, session, *, binary=None):
 
 
 @contextmanager
-def _client(cwd, session, event, permission, binary=None):
+def _client(cwd, session, event, permission, binary=None, *, read_only=False):
     env = dict(HOME=str(Path.home()), USER=os.getenv('USER', ''), LANG='en_US.UTF-8',
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
                AGY_CLI_DISABLE_AUTO_UPDATE='1')
-    with subprocess.Popen([binary or _binary(), 'acp', '--sandbox', '--stdio'], cwd=cwd, env=env,
+    cmd=[binary or _binary(), 'acp', '--sandbox', '--stdio']
+    if read_only:
+        cmd.append('--include-default-customizations=false')
+    with subprocess.Popen(cmd, cwd=cwd, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(2500 if event else 25, child.kill)
         timer.daemon = True
