@@ -103,6 +103,14 @@ if(process.env.PDT_PI_HARNESS){
   assert.deepEqual(events.map(x=>x.checkpoint?.phase||x.tool),['busy','bash','ready'])
   assert.doesNotMatch(JSON.stringify(events),/printf/)
  })
+ test('prior commands are only available through explicit thread recall',async t=>{
+  const input=sdk(t),requests=[]
+  const context='[{"request":"write old.txt","answer":"done"}]'
+  const transport=fakeModel([['recall',{}]],requests)
+  assert.deepEqual(await execute({...input,context,alias:null,pin:null,mode:'chat',desktop:true},()=>{},{transport}),{answer:'ok'})
+  assert.doesNotMatch(JSON.stringify(requests[0].messages),/old.txt/)
+  assert.match(JSON.stringify(requests[1].messages),/old.txt/)
+ })
  test('Pi cancellation ends the shell and its active command',async t=>{
   const input=sdk(t),stop=new AbortController()
   const transport=fakeModel([['bash',{command:'echo $$ > child.pid; exec sleep 10'}]],[])
@@ -127,4 +135,10 @@ test('only the most recent tool image is sent back',()=>{
  const result=compact([{role:'toolResult',content:[img]},{role:'toolResult',content:[img]}],'')
  assert.equal(result[0].content[0].type,'text')
  assert.equal(result[1].content[0],img)
+})
+
+test('a new screen does not evict the evidence of a completed write',()=>{
+ const msgs=[{role:'user'},{role:'assistant'},{role:'toolResult',content:[{type:'text',text:'written'}]},
+  {role:'assistant'},{role:'toolResult',content:[{type:'image',data:'x'.repeat(120000)}]},{role:'assistant'},{role:'toolResult',content:[]}]
+ assert.deepEqual(compact(msgs,'write done'),msgs)
 })
