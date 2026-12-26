@@ -83,7 +83,7 @@ async function main() {
   delete process.env.MUSE_TRIAL_BOARD_TOKEN;
   const env=process.env;
   validateConfig(base,{env});
-  for(const role of ["claw","dot","dot2","grok"]) {
+  for(const role of ["claw","dot","dot2","grok","qwen"]) {
     if(base.bots[role]) check(getEnabledBots(base).some(b=>b.role===role),"native_bot_config_support");
   }
   let config,trial;

@@ -6,15 +6,15 @@ import {promisify} from 'node:util'
 import {projects} from './workspace.mjs'
 import {createProvider} from './coordinator-api.mjs'
 const run=promisify(execFile)
-const wiredEndpoint=local=>typeof local.baseUrl==='string'&&/^http:\/\/10\.10\.10\.2:\d{1,5}\/v1$/.test(local.baseUrl)
-async function secret(name){
+export const wiredEndpoint=local=>typeof local.baseUrl==='string'&&/^http:\/\/10\.10\.10\.2:\d{1,5}\/v1$/.test(local.baseUrl)
+export async function secret(name){
  const {stdout}=await run('/usr/bin/security',['find-generic-password','-a','coordinator',
   '-s','local.matchall.discordlab.'+name,'-w'],{timeout:4000,maxBuffer:2048})
  return stdout.trim()
 }
 
 // Never send prompts through a system proxy or fall back to Wi-Fi.
-function wiredFetch(url,opts){
+export function wiredFetch(url,opts){
  if(!url.startsWith('http://10.10.10.2:'))return fetch(url,opts)
  return new Promise((resolve,reject)=>{
   const req=httpRequest(url,{localAddress:'10.10.10.1',headers:opts.headers,

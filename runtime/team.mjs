@@ -7,7 +7,7 @@ import {stageAttachments,attachmentPrompt} from './attachments.mjs'
 import {questionCards} from './questions.mjs'
 import {watchRemote} from './remote-stop.mjs'
 import {coordinatorFor,mergeControl} from './coordinator.mjs'
-import {holdMerge,localOnly,discussionOnly} from './task-policy.mjs'
+import {skipWired,holdMerge,localOnly,discussionOnly} from './task-policy.mjs'
 import {projectCards} from './project-card.mjs'
 import {rememberProject,locate,peerContext,withSharedContext} from './project-context.mjs'
 import {agentApproval,policyFor,authorized,supervise,report} from './autonomy.mjs'
@@ -34,7 +34,7 @@ import {existsSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {redactText,chunkDiscordMessage} from './build/redaction.js'
 import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
-const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2',grok:'Grok'}
+const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2',grok:'Grok',qwen:'Qwen4'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
 function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false,stopped,notify,issueId,onIssue){
@@ -223,7 +223,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  async function work(row){
   const d=row.data,stopped=()=>!isRunning(row.message)
   if(stopped())return
-  if(d.roles.some(r=>!enabled(r)))throw Error('missing_sender')
+  if(!d.qwen&&d.roles.some(r=>!enabled(r)))throw Error('missing_sender')
   if(!row.thread){
    const project=d.target?.alias||d.local?.alias
    const th=await discord.createThread(parent,project?'项目 · '+project:'讨论 · '+safeBody(d.text).slice(0,60),{startMessageId:row.message})
@@ -260,9 +260,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const validConsult=()=>!d.projectConsult||(
    !d.build&&!d.repo&&!d.gitTarget&&!d.local&&!d.development&&(d.roles.includes('grok')||d.projectConsult.teamReview)&&
    d.target?.multi&&nativeOwner(d,'codex',runtime.ownerFile)&&bind(d.target.alias,runtime.projectFile)===d.target.pin)
-  const history=d.projectConsult?'':db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
+  const history=d.projectConsult||d.qwen?'':db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
    const h=JSON.parse(x.payload)
-   if(h.local||h.projectConsult?.lookup)return ''
+   if(h.local||h.qwen||h.projectConsult?.lookup)return ''
    return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
   }).join('\n').slice(-1500)
   const session=key=>id(row.message+':'+key)
@@ -290,7 +290,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    d.linkAttempted=true;save(row)
    await send('paperclip',parent,'项目续接 · https://discord.com/channels/'+guildId+'/'+t+'/'+Object.values(d.notices)[0]).catch(()=>{})
   }
-  if(!d.ack&&!d.local&&!d.parallelRead&&!d.projectConsult?.teamReview){
+  if(!d.ack&&!d.qwen&&!d.local&&!d.parallelRead&&!d.projectConsult?.teamReview){
    d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
    save(row)
   }
@@ -342,10 +342,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   async function post(role,key,body,targets=[]){
    if(stopped()||d.sent[key])return
-   if(!enabled(role)||typeof body!=='string'||!body.trim()||redactText(body).redacted)throw Error('invalid_body')
+   if(!(enabled(role)||d.qwen&&role==='paperclip')||typeof body!=='string'||!body.trim()||redactText(body).redacted)throw Error('invalid_body')
    const to=[...new Set(targets)].filter(r=>enabled(r)&&r!==role)
    const tags=to.map(r=>'<@'+config.bots[r].botUserId+'>').join(' ')
-   const parts=chunkDiscordMessage({headerPrefix:'**'+active[role]+'**',body:safeBody(body),issueId:session(key),commentId:key,threadId:t,revision:1,maxLength:1999-tags.length})
+   const parts=chunkDiscordMessage({headerPrefix:'**'+(d.qwen?'Qwen4':active[role])+'**',body:safeBody(body),issueId:session(key),commentId:key,threadId:t,revision:1,maxLength:1999-tags.length})
    d.mentions??={};d.mentions[key]=to
    d.pendingParts??={}
    for(const part of parts){
@@ -371,6 +371,49 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(/^parallel:(codex|antigravity)$/.test(key))(d.parallelDelivery??={})[key]={bot:config.bots[role].botUserId,digest:id(body)}
    d.sent[key]=true;save(row)
    await refresh(d.development?(d.moduleReview?.suite?'独立复核':'开发与测试'):'讨论与表决')
+  }
+  if(d.qwen){
+   const {alias,pin}=d.target,role=d.qwen.sender,key='1:qwen'
+   const valid=()=>!stopped()&&owners.includes(d.initiator)&&nativeOwner(d,'codex',runtime.ownerFile)&&
+    bind(alias,runtime.projectFile)===pin&&d.guild===guildId&&d.parent===parent&&
+    ['qwen','paperclip'].includes(role)&&d.qwen.bot===config.bots[role]?.botUserId
+   if(!valid())throw Error('qwen_scope')
+   if(!d.answers[key]){
+    if(row.recovering){
+     row.state='attention';save(row)
+     await send(role,t,'Qwen4 上轮执行状态不确定，未重放。请检查工作区后再发新任务。')
+     return
+    }
+    const progress=timeline(discord,role,t,'Qwen4',stopped)
+    const result=await enqueue('agent:qwen',async()=>{
+     if(!valid())return
+     await progress('正在读取项目上下文')
+     const prior=await peerContext({db,discord,config,names:active,id,thread:t,d,stopped,wired:true})
+     const context=JSON.stringify(JSON.parse(prior?.text||'[]').slice(-6).map(turn=>({
+      role:turn.role,request:turn.request?.slice(0,400),answer:turn.answer.slice(0,1450)
+     })))
+     if(!valid())return
+     const run=runtime.runQwen??(await import('./qwen-pi.mjs')).runQwen
+     if(!valid())return
+     return run({alias,pin,thread:t,prompt:d.text,context,stopped,progress})
+    })
+    if(stopped())return
+    if(!valid())throw Error('qwen_scope')
+    if(typeof result?.answer!=='string'||!result.answer.trim()||redactText(result.answer).redacted){
+     const msg=({qwen_offline:'有线模型离线',qwen_timeout:'本轮超时',qwen_setup:'请检查 Pi 和有线模型配置'})[result?.error]||'未取得可安全发送的结果'
+     await progress(msg+'，未自动重试或转发云端',true)
+     if(!stopped()){d.fail[key]='unavailable';row.state='attention';save(row)}
+     return
+    }
+    d.answers[key]=safeBody(result.answer.trim())
+    d.qwen.digest=id(d.answers[key]);save(row)
+    await progress('已收到本地回复',true)
+   }
+   if(stopped())return
+   if(!valid())throw Error('qwen_scope')
+   await post(role,key,d.answers[key])
+   if(!stopped()){row.state='done';save(row)}
+   return
   }
   const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   // An explicit project consultation uses only committed structural hints or
@@ -739,7 +782,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }else if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
    return noop
   }
- const cards=projectCards(runtime,names,stopProject)
+ const cards=projectCards(runtime,enabled('qwen')?names:Object.fromEntries(Object.entries(names).filter(([r])=>r!=='qwen')),stopProject)
  runtime.refreshCards=cards.refresh
  const original=coordinator.handleInteraction?.bind(coordinator)
  coordinator.handleInteraction=async ix=>{
@@ -782,6 +825,37 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   let {roles,text,fixedRoles}=parse(m,config.bots)
   if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
+  // Dedicated mentions and the installation-independent text shortcut
+  // have exactly one receiver each. Neither grants team or merge authority.
+  const shortcut=!roles.length&&!m.mentions?.length&&/^qwen4[ ：:]+/i.test(text)
+  if(roles.includes('qwen')||shortcut){
+   if(e.receivedByBot!==(shortcut?'paperclip':'qwen')||!old||roles.length>1||
+      m.editedTimestamp||m.edited_timestamp||!numeric(m.id)||!numeric(old.message)||BigInt(m.id)<=BigInt(old.message))return noop
+   if(db.prepare('select 1 from team_control where message=?').get(m.id))return noop
+   const previous=JSON.parse(old.payload),scope={guild:guildId,parent,initiator:m.author.id}
+   if(!nativeOwner(scope,'codex',runtime.ownerFile)||previous.initiator!==scope.initiator||
+      previous.guild!==guildId||previous.parent!==parent)return noop
+   const sender=enabled('qwen')?'qwen':'paperclip'
+   const prompt=(shortcut?text.replace(/^qwen4[ ：:]+/i,''):text).trim()
+   if(!prompt||/<[@#]/.test(prompt)||redactText(prompt).redacted)return noop
+   if(/^(?:!?stop|停止|叫停|停止本串)[！!。]?$/i.test(prompt))return stopProject(m,false)
+   const prior=previous.local||previous.target||previous.repo
+   if(!prior?.alias||!prior.pin)return noop
+   const target={alias:prior.alias,pin:prior.pin,multi:true}
+   const home=locate(db,scope,target)
+   if(home?.thread!==m.channelId)return noop
+   if(home.busy||m.attachments?.length||skipWired(prompt)){
+    const reason=home.busy?'当前项目仍有任务，请稍后再试。':m.attachments?.length?'请将附件交给 Codex 或反重力。':'本轮要求仅限本机，未调用有线模型。'
+    if(db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'qwen:'+m.author.id,'decline',Date.now()).changes)
+     await send(sender,m.channelId,reason)
+    return noop
+   }
+   try{if(bind(target.alias,runtime.projectFile)!==target.pin)return noop}catch{return noop}
+   const data={...scope,target,qwen:{sender,bot:config.bots[sender].botUserId},roles:['qwen'],text:prompt,answers:{},sent:{},receipts:{},fail:{}}
+   const row={message:m.id,thread:m.channelId,at:Date.now(),state:'running',data}
+   if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
+   return noop
+  }
   if(await questions.reply(m,e.receivedByBot))return noop
   if(old&&!m.editedTimestamp&&!m.edited_timestamp&&/^(?:暂停合并|停止自动合并|先别合并|不要合并)[！!。]?$/u.test(text)){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'hold:'+m.author.id,'hold',Date.now()).changes)
@@ -909,7 +983,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const replace=steer&&pending(m.channelId,m.author.id)
   const h=(again||steer)&&JSON.parse((replace||old).payload)
   if(again||steer){
-   if(h.initiator!==m.author.id)return noop
+   if(h.initiator!==m.author.id||h.qwen)return noop
    if(again&&h.projectConsult?.teamReview){
     if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'review:'+m.author.id,'continue',Date.now()).changes)
      await send('paperclip',m.channelId,'上轮独立审查保存在本串。请 @Codex 或 @反重力 说明要复核的问题，或重新点名审查成员并发送「审查 PR #'+(h.projectConsult.snapshot?.number??h.projectConsult.lookup.number??'编号')+'」。不会自动重发私有材料。')

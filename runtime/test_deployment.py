@@ -53,9 +53,32 @@ class DeploymentTests(unittest.TestCase):
         self.assertFalse(grok['hasMessageContentIntent'])
         self.assertNotIn('paperclipAgentId', grok)
 
+    def test_qwen_independent_identity_and_preflight(self):
+        path = self.config.with_name('team-bots.json')
+        qwen_id = '5'*18
+        for extra in ({}, {'grok':'4'*18}, {'claw':'1'*18, 'dot':'2'*18, 'dot2':'3'*18, 'grok':'4'*18}):
+            path.write_text(json.dumps(dict(extra, qwen=qwen_id)))
+            path.chmod(0o600)
+            bots = deployment.team_bots({})
+            self.assertEqual(set(bots), set(extra) | {'qwen'})
+            self.assertEqual(bots['qwen'], dict(role='qwen', applicationId=qwen_id,
+                botUserId=qwen_id, enabled=True, displayName='Qwen4',
+                tokenEnv='DISCORD_BOT_TOKEN_QWEN', hasMessageContentIntent=False))
+        bot = bots['qwen']
+        me = {'id':qwen_id, 'bot':True}
+        room = {'id':'parent', 'guild_id':'scope'}
+        dc = Mock(side_effect=[me, room])
+        deployment.check_discord_identity('qwen', bot, 'k', 'scope', 'parent', dc)
+        self.assertEqual(dc.call_count, 2)
+        for user, channel, token in ((me, room, None), (dict(me, id='4'*18), room, 'k'),
+                                    (me, dict(room, guild_id='other'), 'k')):
+            with self.assertRaisesRegex(SystemExit, '^qwen '):
+                deployment.check_discord_identity('qwen', bot, token, 'scope', 'parent',
+                                                  Mock(side_effect=[user,channel]))
+
     def test_team_bots_reject_alias_or_malformed_pins(self):
         path = self.config.with_name('team-bots.json')
-        for pins in ({'grok':'1'*18}, {'claw':'2'*18,'dot':'3'*18,'grok':'2'*18},
+        for pins in ({'qwen':'1'*18}, {'qwen':'4'*18,'grok':'4'*18}, {'grok':'1'*18}, {'claw':'2'*18,'dot':'3'*18,'grok':'2'*18},
                      {'grok':'１'*18}, {'grok':42}, {'fake':'4'*18}, {'dot2':'4'*18}):
             path.write_text(json.dumps(pins))
             path.chmod(0o600)

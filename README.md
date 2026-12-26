@@ -137,3 +137,13 @@ the network. Protect the Discord account like a remote terminal. The native prom
 reserves merges for the owner. Enforce that with repository branch protection if
 a hard boundary is needed. Delete the file to disable future direct turns and
 stop any active turn separately. Review output still passes Discord redaction.
+
+### 可选的 Qwen4 项目助手
+
+在已绑定的项目串中，项目所有者可以发送 `@MatchAll Qwen4 查看 apps 下有哪些项目`，或用 `Qwen4：` 开头。用 `@MatchAll Qwen4 停止` 取消。它复用现有 Gateway、项目对话和回执，按需启动 [Pi Agent Core](https://pi.dev/)。直接点名只使用有线模型，失败不转云端。协调器的备用策略保持独立。
+
+在部署目录下创建独立的 `pi-harness/package.json`（初始内容为 `{"private":true}`），进入该目录执行
+`npm install --prefix "$PWD" --ignore-scripts --save-exact @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-ai@1.12.0`。
+复用私有 `coordinator.json` 的 local 配置和 Windows 钥匙串凭据。将独立 Bot ID 写入私有 `team-bots.json` 的 qwen 字段，Token 由既有钥匙串读取器以 DISCORD_BOT_TOKEN_QWEN 获取。授权查看频道、阅读历史和在子区内发言。用 `python3 bridge-team.py muse-check` 检查身份及频道后重启现有桥接进程。
+
+本入口支持文字和最近六段可共享项目记录。每次调用固定本地 Git HEAD，可列目录、搜索文本和按行读文件，不读取未提交修改、不运行模型指定命令、不承担合并或投票。隐藏路径、常见凭据文件和符号链接不参与读取。内容过滤无法保证识别所有私密数据，请只在信任 Windows 对端的项目中使用。每次最多 12 次工具调用，限时 180 秒。中断后未确认的结果不会自动重放。

@@ -1,6 +1,6 @@
 // Only structured Discord mentions can bind a role. Text names are display
 // context, never authority. Preserve the order the owner actually typed.
-const members = new Set(['codex','antigravity','muse','claw','dot','dot2','grok'])
+const members = new Set(['codex','antigravity','muse','claw','dot','dot2','grok','qwen'])
 const coders = new Set(['codex','antigravity'])
 
 export function parse(msg,bots) {
@@ -15,6 +15,7 @@ export function parse(msg,bots) {
     if (role==='paperclip') return ' '
     if (!members.has(role) || !bot.enabled) return token
     roles.add(role)
+    if(role==='qwen')return ' '
     const tail = input.slice(offset+token.length).trimStart()
     // A bare "开发一个..." addresses a lead and leaves recruitment open.
     const job = tail.match(/^(?:[：:]\s*)?(?:请\s*)?(?:你\s*)?(?:负责|来做|负责做|来|主导|承担|做)\s*(编写测试|写测试|单元测试|单测|测试|验证|实现|开发|编码|编程|写代码|代码实现)/)

@@ -1,6 +1,6 @@
 """Start one shared Discord gateway using the installed upstream SDK."""
 import json, os, sys, urllib.request as ur
-from deployment import ROOT as root, deployment, read, team_bots, check_grok
+from deployment import ROOT as root, deployment, read, team_bots, check_grok, check_discord_identity
 
 class NoRedirect(ur.HTTPRedirectHandler):
  def redirect_request(self,*args): return None
@@ -53,6 +53,9 @@ require(owner and all(env.get(cfg['bots'][r]['tokenEnv']) for r in ('paperclip',
 # Optional external identities are still verified by the shared BotSupervisor.
 for role,bot in team_bots(apps).items():
  token=read(bot['tokenEnv'])
+ if role=='qwen' and command=='muse-check':
+  check_discord_identity(role,bot,token,guild,channel,dc)
+  print('Qwen4 identity and channel verified.')
  if role=='grok' and command=='muse-check':
   check_grok(bot,token,guild,channel,dc)
   print('Grok identity, channel and binding verified.')

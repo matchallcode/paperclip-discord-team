@@ -23,6 +23,7 @@ _EXTERNAL = {
     'dot': ('OpenAI Dot', 'DOT'),
     'dot2': ('OpenAI Dot 2', 'DOT2'),
     'grok': ('Grok', 'GROK'),
+    'qwen': ('Qwen4', 'QWEN'),
 }
 
 
@@ -31,7 +32,7 @@ def team_bots(apps):
         pins = metadata('team-bots.json')
     except FileNotFoundError:
         return {}
-    if not isinstance(pins, dict) or not pins or set(pins) - {'grok'} not in (
+    if not isinstance(pins, dict) or not pins or set(pins) - {'grok', 'qwen'} not in (
         set(), {'claw', 'dot'}, {'claw', 'dot', 'dot2'}
     ):
         raise ValueError('invalid team bots')
@@ -51,16 +52,20 @@ def team_bots(apps):
     return bots
 
 
-def check_grok(bot, token, guild, channel, dc):
-    # Reuse the same read-only binding checks that run before each dispatch.
+def check_discord_identity(role, bot, token, guild, channel, dc):
     if not token:
-        raise SystemExit('grok missing Discord credential')
+        raise SystemExit(role + ' missing Discord credential')
     me = dc('users/@me', token)
     if me.get('id') != bot['botUserId'] or me.get('bot') is not True:
-        raise SystemExit('grok identity mismatch')
+        raise SystemExit(role + ' identity mismatch')
     room = dc('channels/' + channel, token)
     if room.get('id') != channel or room.get('guild_id') != guild:
-        raise SystemExit('grok channel mismatch')
+        raise SystemExit(role + ' channel mismatch')
+
+
+def check_grok(bot, token, guild, channel, dc):
+    # Reuse the same read-only binding checks that run before each dispatch.
+    check_discord_identity('grok', bot, token, guild, channel, dc)
     try:
         from grok import Grok
         Grok().verify()

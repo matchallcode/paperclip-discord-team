@@ -77,11 +77,20 @@ async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,mes
  if(parts.every(Boolean))return clean(parts.join('\n'))
 }
 
-export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=false,stopped=()=>false}){
+function qwenAnswer(h,config,id){
+ const key='1:qwen',answer=h.answers?.[key],bot=config.bots[h.qwen.sender]
+ if(['qwen','paperclip'].includes(h.qwen.sender)&&bot&&bot.botUserId===h.qwen.bot&&
+    h.sent?.[key]===true&&snowflake(h.receipts?.[key+':0'])&&
+    typeof answer==='string'&&typeof id==='function'&&id(answer)===h.qwen.digest)return clean(answer)
+}
+
+export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=false,wired=false,stopped=()=>false}){
  const {guild,parent,initiator}=d
- const local=teamOnly?d.target:d.local
+ const local=teamOnly||wired?d.target:d.local
  if(!snowflake(thread)||!local)return
- if(teamOnly){
+ if(wired){
+  if(teamOnly||!d.qwen||!local.multi||d.roles?.[0]!=='qwen')return
+ }else if(teamOnly){
   if(!d.projectConsult||!d.roles.includes('grok')||!local.multi)return
  }else if(local.ownerTools!==true||!['codex','antigravity'].includes(local.role))return
  // Fetch only keys first. Preserve the original brief and latest peer's
@@ -145,11 +154,17 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
   if(!payload)continue
   const h=JSON.parse(payload)
   if(h.guild!==guild||h.parent!==parent||h.initiator!==initiator)continue
+  if(wired&&skipWired([h.text,...(additions.get(message)||[])].join(' ')))continue
   if(!h.local){
    // Only share public, attributed replies on the same binding. Never
    // copy internal candidate evidence, instructions, tool logs or ballots.
    const bound=x=>x?.multi===true&&x.alias===local.alias&&x.pin===local.pin
    if(!snowflake(message)||!bound(h.target)||typeof h.text!=='string')continue
+   if(h.qwen){
+    const answer=!teamOnly&&qwenAnswer(h,config,id)
+    if(answer)turns.push({message,role:'qwen',request:clean(h.text),answer})
+    continue
+   }
    // Joint review reports are only for this owner's local sessions. No
    // project review materials are relayed through the cloud consultation path.
    const joint=!teamOnly&&h.projectConsult?.teamReview===true&&!h.repo&&!h.development
@@ -266,7 +281,10 @@ export async function rememberProject({db,advisor,row,config,id}){
  const scope=memoryKey(row.thread,d,l)
  const parts=[]
  const delivered=key=>d.sent?.[key]===true&&snowflake(d.receipts?.[key+':0'])
- if(d.local){
+ if(d.qwen&&l.multi){
+  const answer=qwenAnswer(d,config,id)
+  if(answer)parts.push(['Qwen4',answer])
+ }else if(d.local){
   const bot=config.bots[l.role],result=g?.result
   if(!['codex','antigravity'].includes(l.role)||!bot||bot.enabled===false||l.ownerTools!==true||
    l.githubReview||l.prompt!==d.text||g?.authorization!=='owner-native'||g.status!=='completed'||
