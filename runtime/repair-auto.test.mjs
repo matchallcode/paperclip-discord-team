@@ -56,3 +56,20 @@ test('repeated vetoes exhaust the existing repair budget without publication',as
  assert.equal(calls.some(q=>q.op==='deliver'),false)
  assert.equal(d.moduleReview.vetoes.dot,'FIX missing test 2')
 })
+
+test('one native retry uses the same task, never retries scope mismatches or publication',async()=>{
+ for(const error of ['antigravity_native_failed','snapshot_changed']){
+  const {opts,d}=job(0)
+  const actual=opts.ops
+  const seen=[]
+  const result=await modules({...opts,sleep:async()=>{},ops:async q=>{
+   if(q.op==='modules'){
+    seen.push(q)
+    if(seen.length===1)return {ok:false,error}
+   }
+   return actual(q)
+  }})
+  if(error==='snapshot_changed'){assert.equal(seen.length,1);assert.equal(result,undefined)}
+  else{assert.equal(result.ok,true);assert.deepEqual(seen[0],seen[1]);assert.equal(d.moduleReview.authorRetries['modules:0'],error)}
+ }
+})

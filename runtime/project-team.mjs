@@ -229,7 +229,18 @@ export async function modules(options){
  if(!await collect(false))return pause('缺少独立标准')
  if(stopped())return
  const input=request(d,message)
- const run=(op,extra={})=>ops({...input,op,...extra},{stopped,post:(r,k,text)=>post(r,op+':'+(state.repairs||0)+':'+k,text)})
+ const run=async(op,extra={})=>{
+  const execute=()=>ops({...input,op,...extra},{stopped,post:(r,k,text)=>post(r,op+':'+(state.repairs||0)+':'+k,text)})
+  const result=await execute()
+  if(!auto||stopped()||!['modules','repair'].includes(op)||result.ok||
+     !/^(codex_native_failed|antigravity_native_failed|author_busy)$/.test(result.error))return result
+  const key=op+':'+(state.repairs||0)
+  if((state.authorRetries??={})[key])return result
+  state.authorRetries[key]=result.error;save()
+  await notify('本机作者中断 · '+result.error+'，保留已完成批次并从原生会话重试一次。')
+  await (options.sleep??(ms=>new Promise(resolve=>setTimeout(resolve,ms))))(15000)
+  return stopped()?result:execute()
+ }
  g.status='executing';save()
  if(!state.candidate){
   if(resume&&state.started)await notify('正在核对已保存的作者批次，基线和范围不变时续作。')
