@@ -403,7 +403,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      if(!valid())return
      const input={alias,pin,thread:t,prompt:d.text+(d.qwen.guidance?'\n用户恢复时补充：'+d.qwen.guidance:''),context,stopped,progress,mode}
      if(alias)Object.assign(input,await qwenInput({...input,attachments:d.qwen.uploads,message:row.message,attachmentRoot:runtime.attachmentRoot,projectFile:runtime.projectFile}))
-     return assist({q:d.qwen,input,run,prepare:runtime.prepareWork??prepareWork,finish:runtime.finishWork??finishWork,valid,save:()=>save(row),message:row.message})
+     if(input.answer)return {answer:input.answer}
+     if(input.evidence)input.context='[]'
+     const reply=await assist({q:d.qwen,input,run,prepare:runtime.prepareWork??prepareWork,finish:runtime.finishWork??finishWork,valid,save:()=>save(row),message:row.message})
+     return reply?.answer&&input.evidence?{answer:input.evidence+'\n\n'+reply.answer}:reply
     }).catch(e=>({error:e.message}))
     if(stopped())return
     if(!valid())throw Error('qwen_scope')
@@ -898,6 +901,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    const ref=target&&reviewRef(prompt,[target.alias],target.alias)
    if(ref&&(!enabled('qwen')||m.attachments?.length))return decline('请单独点名 Qwen4 审查 PR，附件另发。')
    const qwen={sender,bot:config.bots[sender].botUserId,mode:target?assistantMode(prompt):'chat',general:!target}
+   if(!enabled('qwen')&&qwen.mode==='develop')return decline('请先启用独立 Qwen4 Bot，再执行开发任务。')
    if(m.attachments?.length){
     try{qwen.uploads=await stageAttachments(m,{...target,ownerTools:true,role:'codex'},scope,{ownerFile:runtime.ownerFile,projectFile:runtime.projectFile,root:runtime.attachmentRoot,fetchImpl:runtime.attachmentFetch})}
     catch{return decline('附件无法安全读取，请检查文件类型、大小及链接。')}

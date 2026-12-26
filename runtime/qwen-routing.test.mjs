@@ -131,3 +131,8 @@ test('owner resumes a stopped checkpoint in the same worktree with new guidance'
  assert.equal(h.calls[1].cwd,h.calls[0].cwd)
  assert.equal(h.row(task.message).state,'done')
 })
+test('text fallback cannot launch development without an enabled Qwen identity',async t=>{
+ const h=fixture(t,{bot:false})
+ assert.equal(await h.send('Qwen4：执行命令 ls'),undefined)
+ assert.equal(h.calls.length,0)
+})
