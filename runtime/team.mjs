@@ -236,7 +236,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return posted
   }
   const configLine=d.models?'\n模型设置 · '+describe(d.models):''
-  if(d.projectContext)await notify('**项目续接 · '+(d.target?.alias||d.local?.alias)+'**\n'+safeBody(d.text).slice(0,950)+'\n来源 https://discord.com/channels/'+guildId+'/'+d.sourceChannel+'/'+row.message)
+  if(d.projectContext&&(!d.local?.ownerTools||d.sourceChannel!==t))await notify('**项目续接 · '+(d.target?.alias||d.local?.alias)+'**\n'+safeBody(d.text).slice(0,950)+'\n来源 https://discord.com/channels/'+guildId+'/'+d.sourceChannel+'/'+row.message)
   if(!stopped()&&d.projectContext&&d.sourceChannel===parent&&!d.linkAttempted){
    d.linkAttempted=true;save(row)
    await send('paperclip',parent,'项目续接 · https://discord.com/channels/'+guildId+'/'+t+'/'+Object.values(d.notices)[0]).catch(()=>{})
@@ -405,7 +405,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(!result.ok||!result.session||!result.answer)return fail(result.error==='busy'?'该项目正在执行其他任务':'原生工具未完整返回 '+String(result.error||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,48))
    g.status='completed';g.result={session:result.session,events:result.events,handoff:result.handoff};save(row)
    await post(l.role,'native:'+l.role,safeBody(result.answer))
-   await notify('本轮结束 · '+l.alias+' · '+active[l.role]+'。在本串发送「继续 新要求」沿用原会话。'+(result.handoff?' 在 Mac 的交接目录打开 '+t+'。':''))
+   if(!direct)await notify('本轮结束 · '+l.alias+' · '+active[l.role]+'。在本串发送「继续 新要求」沿用原会话。'+(result.handoff?' 在 Mac 的交接目录打开 '+t+'。':''))
    row.state='done';save(row);return
   }
   if(d.gitTarget&&!d.repo){
@@ -743,7 +743,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(current&&priorLocal?.local&&roles[0]!==priorLocal.local.role&&nativeOwner(scope,roles[0],runtime.ownerFile))priorLocal=null
    const inProject=current&&nativeOwner(scope,roles[0],runtime.ownerFile)&&!priorLocal?.local&&
     !/^(?:本机|本地项目|团队|讨论|继续开发)/u.test(text)
-   const alias=lookup?.alias||(root&&projectMention(text,aliases))||(inProject&&current.alias)
+   const links=root&&nativeOwner(scope,roles[0],runtime.ownerFile)
+    ?[...text.matchAll(/https:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/[1-9]\d*\b/gi)]:[]
+   const linked=!/^(?:本机|本地项目|团队|讨论)/u.test(text)&&links.length===1&&aliases.find(k=>k===links[0][1])
+   const alias=lookup?.alias||(root&&projectMention(text,aliases))||linked||(inProject&&current.alias)
    if(alias)text='本机 '+alias+' '+text
   }
   if(/^(?:本机项目|项目列表)$/.test(text)){
