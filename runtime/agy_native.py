@@ -97,6 +97,7 @@ class _ACP:
         self.denied = False
         self.messages = {}
         self.actions = []
+        self.visible = None  # Only the explicit local transcript reader opts in.
 
     def send(self, **data):
         self.child.stdin.write(json.dumps(dict(jsonrpc='2.0', **data)).encode() + b'\n')
@@ -159,6 +160,10 @@ class _ACP:
                 self.update(data['update'])
             elif obj['method'] == 'session/update' and method == 'session/load':
                 item = data['update']
+                if self.visible and item['sessionUpdate'] in ('user_message_chunk','agent_message_chunk'):
+                    content = item.get('content', {})
+                    if content.get('type') == 'text' and isinstance(content.get('text'), str):
+                        self.visible(item['sessionUpdate'], item.get('messageId'), content['text'])
                 if item['sessionUpdate'] in ('tool_call', 'tool_call_update') and item.get('status') == 'completed':
                     self.actions.append(dict(sessionUpdate=item['sessionUpdate'], kind=item.get('kind'),
                                              status='completed', locations=[
@@ -216,6 +221,34 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
     target = model if effort == 'auto' else model + '-' + effort
     with _client(cwd, session, event, permission) as client:
         return client.turn(target, prompt)
+
+
+def replay_project(cwd, session, binary, visible=None):
+    """Read only an exact CLI conversation in this project. No model requests."""
+    cwd = Path(cwd).resolve(strict=True)
+    if not _valid_id(session) or not Path(binary).is_absolute():
+        raise AgyError('invalid_request')
+    with _client(cwd, session, None, None, binary) as client:
+        init = client.rpc(1, 'initialize', protocolVersion=1, clientCapabilities={},
+                          clientInfo={'name': 'paperclip-discord-team', 'version': '1'})
+        if init.get('protocolVersion') != 1 or not init['agentCapabilities'].get('loadSession'):
+            raise AgyError('session_unavailable')
+        args = {'cwd': str(cwd)}
+        for i in range(1, 101):
+            result = client.rpc(i+1, 'session/list', **args)
+            if any(row.get('sessionId') == session and row.get('cwd') == str(cwd)
+                   for row in result['sessions']):
+                break
+            if not result.get('nextCursor'):
+                raise AgyError('session_not_in_project')
+            args['cursor'] = result['nextCursor']
+        else:
+            raise AgyError('session_list_too_large')
+        client.visible = visible
+        info = client.rpc(i+2, 'session/load', sessionId=session, cwd=str(cwd), mcpServers=[])
+        if info.get('sessionId', session) != session:
+            raise AgyError('session_mismatch')
+        return client.actions
 
 
 def history(cwd, session, *, binary=None):

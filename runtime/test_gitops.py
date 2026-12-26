@@ -1,5 +1,7 @@
 """Offline acceptance with a temporary Git remote and in-memory GitHub service."""
 import tempfile
+import subprocess
+import sys
 import json
 import repoexec as supervisor
 from execute import Stop
@@ -62,7 +64,7 @@ class TestGit(TestCase):
         if r=='user': return actor
         p=r.removeprefix('repos/'+self.repo)
         if not p:return dict(owner=actor,id=77,full_name=self.repo,permissions=dict(push=True),archived=False,
-                             disabled=False,default_branch='main',allow_merge_commit=True)
+                             visibility='public',private=getattr(self,'private',False),disabled=False,default_branch='main',allow_merge_commit=True)
         if '/git/ref/heads/' in p:
             ref=p.split('/heads/')[1]
             return dict(object=dict(type='commit',sha=self.setup_git('rev-parse','refs/heads/'+ref)))
@@ -91,6 +93,73 @@ class TestGit(TestCase):
                 if self.lose_reply:
                     raise g.Refused('pr_creation_unknown')
             return result
+
+    def trusted_echo_fixture(self):
+        source='src/echo.mjs'
+        text='export function echo(x){return x}'
+        if sys.platform!='darwin':
+            # CI runs only this fixed fixture. Production keeps its macOS sandbox.
+            def run_fixture(name,suite,src,body):
+                self.assertEqual((name,suite,src),(source,'.acceptance.test.mjs',text.encode()))
+                with tempfile.TemporaryDirectory() as folder:
+                    base=Path(folder)
+                    (base/'src').mkdir()
+                    (base/source).write_bytes(src)
+                    (base/suite).write_bytes(body)
+                    result=subprocess.run(['node','--test','--test-reporter=tap',suite],
+                                          cwd=base,capture_output=True,timeout=15)
+                    return dict(ok=result.returncode==0 and b'# pass 4' in result.stdout,tests=4)
+            runner=patch('duo.checked_run',side_effect=run_fixture)
+            runner.start()
+            self.addCleanup(runner.stop)
+
+    def test_public_acceptance(self):
+        root=Path(self.q['root'])
+        tree=Path(self.q['path'])
+        source='src/echo.mjs'
+        test='tests/echo.test.mjs'
+        for file,new in zip(self.q['files'],(source,test)):
+            (tree/file['paths'][0]).rename(tree/new)
+            file['paths']=[new]
+        text='export function echo(x){return x}'
+        (tree/source).write_text(text)
+        digest,self.q['hashes']=supervisor.digest(tree,source,test)
+        pr=g.dispatch(dict(self.q,action='publish'))
+        store=root/'.gitops'/self.q['session']
+        g.save(store/'reviewed.json',dict(digest=digest,request=self.q))
+        cases={role:dict(args=[arg],expected=arg) for role,arg in
+               zip(('muse','claw','dot','dot2'),(True,0,None,"'); throw Error(); //"))}
+        q={**self.q,**pr}
+        q.update(op='evidence',source=source,test=test,digest=digest,visibility='public')
+        self.trusted_echo_fixture()
+        with patch.object(supervisor,'ROOT',root):
+            self.assertEqual(supervisor.main(q),dict(ok=True,sourceText=text))
+            q.update(op='cases',cases=cases,exportName='echo')
+            self.assertEqual(supervisor.main(q),dict(ok=True,tests=4))
+            with self.assertRaisesRegex(Stop,'acceptance_failed'):
+                supervisor.main(dict(q,cases=dict(cases,muse=dict(args=[0],expected=True))))
+            with self.assertRaisesRegex(Stop,'invalid_case'):
+                supervisor.main(dict(q,cases=dict(cases,muse=dict(args=[{}],expected=True))))
+            with self.assertRaisesRegex(Stop,'invalid_export'):
+                supervisor.main(dict(q,exportName="echo']; //"))
+            with patch('duo.checked_run',return_value=dict(ok=True,tests=5)), self.assertRaisesRegex(Stop,'acceptance_failed'):
+                supervisor.main(q)
+            q.update(op='evidence')
+            self.private=True
+            with self.assertRaisesRegex(Stop,'public_candidate_required'):
+                supervisor.main(q)
+            self.private=False
+            self.changed=True
+            with self.assertRaisesRegex(g.Refused,'pr_changed_or_closed'):
+                supervisor.main(q)
+            self.changed=False
+            with self.assertRaisesRegex(Stop,'publication_changed'):
+                supervisor.main(dict(q,head='f'*40))
+            with self.assertRaisesRegex(Stop,'changed_files'):
+                supervisor.main(dict(q,hashes={}))
+            (tree/test).write_text('changed')
+            with self.assertRaisesRegex(Stop,'changed_files'):
+                supervisor.main(q)
 
     def test_recover_pushed_and_lost_pr_response(self):
         self.lose_reply=True
@@ -136,6 +205,36 @@ class TestGit(TestCase):
         self.assertEqual(g.dispatch(request)['workflows'],1)
         with self.assertRaisesRegex(g.Refused,'repository_not_allowed'):
             g.policy('example/other')
+
+    def test_preflight_before_publish_and_resume(self):
+        tree=Path(self.q['path'])
+        source,test='src/echo.mjs','tests/echo.test.mjs'
+        text='export function echo(x){return x}'
+        (tree/source).write_text(text)
+        (tree/test).write_text('export {}')
+        cases={role:dict(args=[i],expected=i) for i,role in enumerate(('muse','claw','dot','dot2'))}
+        query=dict(op='build',repo=self.repo,session=self.q['session'],base='main',baseSha=self.base,repoId=77,
+                   developer='codex',tester='antigravity',source=source,test=test,proposal='add',
+                   preflight=dict(exportName='echo',cases=cases))
+        pair=supervisor.digest(tree,source,test)[0]
+        result=dict(ok=True,digest=pair,tests=2,reviews=dict(codex='PASS',antigravity='PASS'))
+        self.trusted_echo_fixture()
+        with patch.object(supervisor,'ROOT',Path(self.q['root'])),patch.object(supervisor,'git',return_value=self.q), \
+             patch('duo.develop',return_value=result) as dev,patch.object(supervisor,'publish',side_effect=lambda *a:dict(ok=True)) as pub:
+            with patch('duo.checked_run',return_value=dict(ok=False,tests=0)),self.assertRaisesRegex(Stop,'acceptance_failed'):
+                supervisor.main(query)
+            pub.assert_not_called()
+            self.assertEqual(supervisor.main(query)['preflightTests'],4)
+            query['op']='resume'
+            for change in (None,dict(exportName='other',cases=cases)):
+                with self.assertRaisesRegex(Stop,'approval_changed'):
+                    supervisor.main(dict(query,preflight=change))
+            with patch('duo.checked_run',return_value=dict(ok=False,tests=0)),self.assertRaisesRegex(Stop,'acceptance_failed'):
+                supervisor.main(query)
+            pub.assert_called_once()
+            self.assertEqual(supervisor.main(query)['preflightTests'],4)
+            self.assertEqual(pub.call_count,2)
+            dev.assert_called_once()
 
     def test_resume_reviewed_without_models(self):
         query=dict(op='build',repo=self.repo,session=self.q['session'],base='main',baseSha=self.base,repoId=77,

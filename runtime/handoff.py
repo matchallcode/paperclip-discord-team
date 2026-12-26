@@ -78,10 +78,19 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
         # Keep the local URL (containing a secret) in the user's terminal only.
         hub = (checked + f"echo '原 CLI 会话 {session}，如未列出请用 resume 入口。'\n"
                "echo '请在本机打开下方私密链接，勿转发。图形界面使用上游权限设置，按 Ctrl+C 退出。'\n"
-               'exec "$bin" --hub')
+               'exec "$bin" --hub --add-dir "$PWD"')
         _write(target / 'antigravity-hub.command', before + hub)
+        for mode in ('transcript', 'bind'):
+            script = Path(__file__).resolve().with_name('sync_legacy.py')
+            cmd = shlex.join([sys.executable, '-I', '-B', str(script), mode, thread, session])
+            _write(target / ('antigravity-' + mode + '.command'), before + checked + 'exec ' + cmd + ' "$bin"')
     _write(target / (role + '-resume.command'), before + command)
     _write(target / (role + '-desktop.command'), before + desktop)
+
+
+def resolve_session(root, cwd, thread, original_sid):
+    from sync_legacy import resolve_session as resolve
+    return resolve(Path(root), Path(cwd), str(thread), original_sid)
 
 
 def _metadata(project, updates):

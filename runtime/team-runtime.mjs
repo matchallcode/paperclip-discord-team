@@ -1,3 +1,4 @@
+import {startupGap} from './gap.mjs';
 import {install} from './team.mjs';
 // Opt-in replacement launcher. Never run a second Gateway alongside bridge.py.
 import fs from "node:fs";
@@ -102,13 +103,16 @@ async function main() {
     runtime.coordinator=new TeamCoordinator({...runtime,museGate});
   }
   install(runtime);
+  const gap=startupGap(runtime,Date.now()-Math.floor(process.uptime()*1000));
   const running=await runCliStart(runtime);
+  void gap.start(running.supervisor);
   runtime.resumeTeam?.();
   console.log(config?"Discord bridge started with team discussion.":"Discord bridge started without Muse.");
   let closing=false;
   const shutdown=async()=>{
     if (closing) return;
     closing=true;
+    gap.stop();
     try {await running.stop();} finally {process.exit(0);}
   };
   process.once("SIGTERM",shutdown);

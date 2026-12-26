@@ -1,3 +1,4 @@
+import {accept} from './acceptance.mjs'
 import {timeline,commandCards,clawStream} from './live.mjs'
 import {workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
 import {preferences,describe} from './modelprefs.mjs'
@@ -19,13 +20,13 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice,progress){
+function run(role,text,session,choice,progress,publicReview){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
   const p=spawn('/opt/homebrew/bin/python3',['-B',path],{env:{PATH:process.env.PATH,HOME:process.env.HOME,LANG:'en_US.UTF-8',SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN},stdio:['pipe','pipe','ignore'],timeout:1250000})
   let out='',invalid=false
-  const stream=role==='claw'?clawStream(progress):null
+  const stream=['claw','muse','dot','dot2'].includes(role)?clawStream(progress,role):null
   p.stdout.setEncoding('utf8').on('data',chunk=>{
    try{
     if(invalid)return
@@ -39,7 +40,7 @@ function run(role,text,session,choice,progress){
    if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
    if(stream)return resolve(await stream.finish())
    resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
-  p.stdin.end(JSON.stringify({role,text,session,choice}))
+  p.stdin.end(JSON.stringify({role,text,session,choice,...(role==='claw'&&publicReview?{publicReview}:{})}))
  })
 }
 import {parse} from './intent.mjs'
@@ -63,7 +64,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
  const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
  const hashPlan=(m,t,d)=>d.local?id(JSON.stringify([m,t,guildId,parent,d.initiator,d.local,d.plan,d.models])):id(JSON.stringify([m,t,guildId,parent,d.initiator,d.text,d.plan,d.adaptive.participants,d.adaptive.ballots,...(d.repo?[d.repo]:[]),...(d.models?[d.models]:[])]))
- const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result]))
+ const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.acceptance?[d.preflight,d.acceptance]:[])]))
  const unanimous=d=>d.plan&&d.adaptive?.status==='consensus'&&d.plan.version===d.adaptive.version&&
    d.plan.proposal===d.adaptive.proposals.at(-1)?.text&&d.adaptive.participants.length>=2&&
    d.adaptive.participants.every(r=>enabled(r)&&d.adaptive.ballots.some(b=>b.role===r&&b.version===d.plan.version&&b.vote==='yes'))
@@ -196,7 +197,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    save(row)
   }
   const feeds=new Map()
-  const ask=async(r,text,sid)=>{
+  const ask=async(r,text,sid,publicReview)=>{
    if(stopped())return {error:'stopped'}
    if(!enabled(r)||!text||text.length>6000||redactText(text).redacted||
      (['muse','dot','dot2','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
@@ -204,8 +205,16 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
     await feeds.get(r)('正在请求成员回复')
    }
-   const res=await enqueue('agent:'+r,()=>stopped()||d.adaptive&&
-     (d.adaptive.status!=='running'||Date.now()-d.adaptive.startedAt>=45*60*1000)?{error:'stopped'}:invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label)))
+   const res=await enqueue('agent:'+r,()=>{
+    if(stopped())return {error:'stopped'}
+    if(d.adaptive){
+     const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
+     const review=d.plan?.exportName&&d.adaptive.status==='consensus'&&
+       ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
+     if(!discuss&&!review)return {error:'stopped'}
+    }
+    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview)
+   })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
    if(typeof res?.answer!=='string'||!res.answer.trim()||redactText(res.answer).redacted)
@@ -314,7 +323,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
-    const content=prefix+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
+    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认合并','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:merge:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.merge={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card)
@@ -339,19 +348,44 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(d.development){
    const g=d.development
-   const resume=d.repo&&['executing','resuming','passed'].includes(g.status)
+   const collectOnly=d.plan.exportName&&!d.preflight?.started
+   const resume=d.repo&&['executing','resuming','passed','collecting'].includes(g.status)
    if((!resume&&(row.recovering||g.status!=='approved'))||!unanimous(d)||hashPlan(row.message,t,d)!==g.hash||g.approvedBy!==d.initiator||
       d.guild!==guildId||d.parent!==parent||!owners.includes(d.initiator)||resume&&Date.now()>=g.expires)throw Error('gate')
+   async function pauseAcceptance(reason){
+    g.status='resumable'
+    try{await notify(reason)}finally{row.state='attention';save(row)}
+   }
+   if(row.recovering&&collectOnly)return pauseAcceptance('发布前用例收集中断。请发起人发送「重试发布」补齐，未自动开工。')
    g.status='executing';save(row)
    if(!resume)await notify('发起人已确认 P'+d.plan.version+' · '+g.hash.slice(0,12)+'。开始在独立目录实现和编写测试，随后交叉审查并运行测试。')
    if(stopped())return
    const {developer,tester,proposal}=d.plan
    if(d.repo){
-    const r=g.result=await ops({...d.repo,op:resume?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
+    let preflight
+    if(d.plan.exportName){
+     g.status='collecting';save(row)
+     if(!await accept({before:true,d,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
+      if(stopped())return
+      return pauseAcceptance('发布前验收用例不完整，已暂停。可发送「重试发布」补齐。')
+     }
+     preflight={exportName:d.plan.exportName,cases:d.preflight.cases}
+     d.preflight.started=true
+     g.status='executing';save(row)
+    }
+    const r=g.result=await ops({...d.repo,preflight,op:resume&&!collectOnly?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
     if(stopped())return
     g.status=r.ok?'passed':r.resumable?'resumable':'failed';save(row)
     if(!r.ok){await notify('⚠️ 仓库开发流程暂停，未执行合并。请核对最后的阶段和 GitHub 状态。原因 '+(r.error||'unknown')+(r.resumable?'。发起人可在原审批有效期内发送「重试发布」，仅核对并继续原提交。':''));row.state='attention';save(row);return}
     if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
+    if(d.plan.exportName){
+     if(r.preflightTests!==4)throw Error('preflight_missing')
+     await notify('发布前四项验收通过。已发布 '+r.url+'。正在核验公开候选并收集四组独立验收用例。')
+     if(!await accept({d,r,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
+      if(stopped())return
+      return pauseAcceptance('独立验收未通过，禁止合并。发送「重试发布」可复核同一提交并补齐缺失用例。')
+     }
+    }
     await mergeCard(r);return
    }
    g.result=await execute({session:row.message,models:d.models,developer,tester,proposal:'原始需求 '+d.text+'\n批准提案 '+proposal},{post,stopped})
@@ -519,7 +553,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     }else l=workspaceRequest(text,roles,null,runtime.projectFile)
     if(!l||!models[l.role])throw Error()
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
-   const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊':' · 新会话')+'\n'+l.prompt+
+   const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊'+(l.role==='antigravity'?'（如已在 Mac 确认导入，沿用该 CLI 副本）':''):' · 新会话')+'\n'+l.prompt+
     '\n工作区沙箱。原生工具请求文件或命令权限时单独确认，不自动提权。'
    const data={local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
    const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}

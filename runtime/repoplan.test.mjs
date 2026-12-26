@@ -68,3 +68,47 @@ test('unavailable coder or ambiguous files fail before dispatch',async()=>{
     assert.equal(d.plan,undefined)
   }
 })
+
+function sixPerson(){
+  const s=scenario()
+  s.d.text='六人验收 命名导出 foo'
+  Object.assign(s.d.repo,{visibility:'public',source:'src/foo.mjs',test:'tests/foo.test.mjs'})
+  Object.assign(s.roster.assignments,{muse:'正常输入',claw:'公开实现边界',dot2:'异常输入'})
+  return s
+}
+test('six-person acceptance freezes all six votes and the named export',async()=>{
+  const {opts,d,roster}=sixPerson()
+  assert.equal(await repoPlan(opts),'consensus')
+  assert.equal(d.plan.exportName,'foo')
+  assert.deepEqual(d.plan.assignments,roster.assignments)
+  assert.match(d.plan.proposal,/六人验收/)
+  assert.deepEqual(new Set(d.adaptive.participants),new Set(Object.keys(names)))
+  const votes=d.adaptive.ballots.filter(b=>b.version===d.plan.version&&b.vote==='yes')
+  assert.deepEqual(new Set(votes.map(b=>b.role)),new Set(Object.keys(names)))
+})
+test('six-person recruitment cannot silently drop any reviewer',async()=>{
+  for(const role of ['muse','dot','dot2','claw']){
+    const {opts,d,roster}=sixPerson()
+    delete roster.assignments[role]
+    assert.equal(await repoPlan(opts),'paused',role)
+    assert.equal(d.plan,undefined)
+  }
+})
+test('six-person acceptance requires an available team, public ESM files and a named export before dispatch',async()=>{
+  for(const mark of [o=>delete o.names.dot2,o=>o.d.repo.visibility='private',o=>o.d.repo.source='src/foo.ts',
+    o=>o.d.repo.test='tests/foo.test.ts',o=>o.d.text='六人验收']){
+    const {opts,d,calls}=sixPerson()
+    mark(opts)
+    assert.equal(await repoPlan(opts),'paused')
+    assert.equal(calls.length,0)
+    assert.equal(d.plan,undefined)
+  }
+})
+test('fixed author roles do not duplicate conflicting model-generated publication timing',async()=>{
+ const {opts,d,roster}=sixPerson()
+ roster.assignments.antigravity='验收通过后才能创建PR'
+ assert.equal(await repoPlan(opts),'consensus')
+ assert.doesNotMatch(d.plan.proposal,/验收通过后才能创建PR/)
+ assert.match(d.plan.proposal,/文件测试与互审通过后推送分支并创建 PR/)
+ assert.match(d.plan.proposal,/PR 发布后再独立复核/)
+})
