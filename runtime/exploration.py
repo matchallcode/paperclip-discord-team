@@ -211,8 +211,11 @@ def explore(cwd, baseSha, brief):
     brief = re.sub(r'^本机团队\s+\S+\s+', '', brief[:6000])
     direct = _terms(brief)
     terms = direct + [v for k,v in CJK.items() if k in brief and v not in direct]
+    # A named source file must survive the bounded candidate and hint lists
+    # even when common path segments occur throughout a large repository.
+    explicit={p for p in re.findall(r'[a-zA-Z0-9_./-]+',brief) if p in files}
     def rank(p):
-        return (-sum(1 for w in terms if w in p.lower()),len(p),p)
+        return (-sum(1 for w in terms if w in p.lower())-100*int(p in explicit),len(p),p)
     paths = sorted(files,key=rank)
     searchable = [p for p in paths if files[p][1]<=400_000]
     hits = _hits(cwd,baseSha,searchable,direct)
@@ -235,7 +238,7 @@ def explore(cwd, baseSha, brief):
     def code(p):
         return posixpath.basename(p) not in MANIFESTS|{'AGENTS.md'}
     def priority(p):
-        return (p not in hits,rank(p)[0],-min(rows[p][2],8),len(p),p)
+        return (p not in explicit,p not in hits,rank(p)[0],-min(rows[p][2],8),len(p),p)
 
     load(relevant,6_000_000)
     candidates = sorted((p for p in rows if code(p)),key=priority)

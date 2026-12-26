@@ -30,7 +30,7 @@ export function workspaceRequest(text,roles,previous,path=file){
  const alias=explicit?first:previous?.alias
  const prompt=(explicit?body.slice(first.length).replace(/^[\s:：]+/,''):body).trim()
  const role=roles[0]||previous?.role
- if(!alias||!prompt||prompt.length>1200||roles.length>1||!['codex','antigravity'].includes(role))throw Error('syntax')
+ if(!alias||!prompt||prompt.length>16384||roles.length>1||!['codex','antigravity'].includes(role))throw Error('syntax')
  const pin=bind(alias,path)
  if(previous&&(pin!==previous.pin||alias!==previous.alias||role!==previous.role))throw Error('changed')
  const commands=[...prompt.matchAll(/(?:命令|运行|执行)\s*[：:]?\s*`([^`\n]+)`/gu)].map(m=>m[1])

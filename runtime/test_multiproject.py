@@ -66,6 +66,16 @@ class MultiProjectTests(TestCase):
     def dispatch(self,op,**kwargs):
         return module.project(dict(self.q,op=op,**kwargs),self.root)
 
+    def test_parallel_read_uses_local_commit_without_staging_or_delivery(self):
+        with patch('multiproject.config',side_effect=AssertionError('unexpected delivery')):
+            result=self.dispatch('parallel-read',brief='inspect a.ts')
+        self.assertEqual(result['baseSha'],self.q['baseSha'])
+        self.assertIn('a.ts',result['outline'])
+        self.assertFalse(self.tree.exists())
+        self.assertEqual((self.repo/'a.ts').read_text(),'mine')
+        self.develop.assert_not_called()
+        self.verify.assert_not_called()
+
     def candidate(self):
         self.q['candidate']=self.dispatch('modules')['digest']
         return self.q['candidate']

@@ -132,15 +132,33 @@ def cursor(sid):
         raise AgyError('desktop_transcript_path',sid) from exc
 
 
-def wait_reply(sid, cursor, marker, model, event, timeout=1200):
+def _live_command(receipt):
+    # Only consider the command supervisor receipts of this exact GUI turn.
+    for file in receipt.parent.glob(receipt.stem+'.*.active'):
+        try:
+            st=file.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or
+                    st.st_mode&0o077 or st.st_size>512):
+                continue
+            pid=json.loads(file.read_bytes())['pid']
+            if type(pid) is int and pid>1 and file.name==f'{receipt.stem}.{pid}.active':
+                os.killpg(pid,0)
+                return True
+        except (OSError,ValueError,TypeError,KeyError):
+            continue
+    return False
+
+
+def wait_reply(sid, cursor, marker, model, event, timeout=None):
+    from native_activity import Budget
     bound, offset, anchor = cursor
     if sid != bound or not _valid_id(sid):
         raise AgyError('desktop_session')
     receipt = _receipt(sid,marker)
-    deadline = time.monotonic()+timeout
+    budget = Budget() if timeout is None else Budget(total=timeout)
     matched = False
     answer = None
-    while time.monotonic()<deadline:
+    while budget.live(lambda:_live_command(receipt)):
         try:
             stopped = receipt.exists()
             if stopped and json.loads(receipt.read_bytes()).get('ok') is not True:
@@ -156,6 +174,7 @@ def wait_reply(sid, cursor, marker, model, event, timeout=1200):
                         break
                     offset = f.tell()
                     row = json.loads(raw)
+                    budget.touch()
                     kind = row.get('type')
                     if kind == 'USER_INPUT':
                         if (matched or _first_line(row.get('content')) != marker or

@@ -89,6 +89,9 @@ def context(data):
     target = _directory(sync.ROOT, threads.pop())
     refs = []
     if matches:
+        delivery = sync._discord_snapshot(scope,matches[0],'antigravity')
+        if delivery:
+            refs.append(sync._reference(delivery,'Antigravity Discord'))
         history = target / (matches[0][4]+'-antigravity.jsonl')
         if history.exists():
             private(history,stat.S_ISREG)

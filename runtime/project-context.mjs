@@ -86,6 +86,10 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
    and json_extract(payload,'$.development.status')='completed'
    and json_extract(payload,'$.development.approvedBy')=?
    order by at,rowid`).all(thread,guild,parent,initiator,local.alias,local.pin,initiator)
+ const supplements=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_steer'").get()?
+  db.prepare(`SELECT json_extract(payload,'$.local.prompt') AS text FROM team_steer
+   WHERE thread=? AND origin=? AND state='sent' AND json_extract(payload,'$.initiator')=?
+    AND json_extract(payload,'$.local.pin')=? ORDER BY CAST(message AS INTEGER)`):null
  const turns=[],wire={codex:new Map(),antigravity:new Map()},offline=new Set()
  let missing=0,peerSession
  for(const {message,payload} of history){
@@ -113,7 +117,8 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
   }
   if(!answer){missing++;continue}
   if(role!==local.role)peerSession=r.session
-  turns.push({message,role,request:clean(h.text),answer:clean(answer)})
+  const additions=supplements?.all(thread,message,initiator,local.pin).map(x=>x.text)||[]
+  turns.push({message,role,request:clean([h.text,...additions].join('\n追加：')),answer:clean(answer)})
  }
  if(turns.length||missing)return {...(peerSession?{peerSession}:{}),through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
 }

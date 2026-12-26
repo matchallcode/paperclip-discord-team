@@ -558,7 +558,17 @@ export interface DiscordSlashCommandDefinition {
   options?: DiscordSlashCommandOption[];
 }
 
+export interface DiscordAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  /** Ephemeral Discord CDN URL. Never persist or log this field. */
+  url: string;
+}
+
 export interface DiscordMessage {
+  attachments?: DiscordAttachment[];
+  editedTimestamp?: string;
   id: string;
   channelId: string;
   guildId?: string;

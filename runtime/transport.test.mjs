@@ -18,7 +18,10 @@ async function fixture(t,role='antigravity',many=false){
  writeFileSync(file('handoff.py'),'def write_handoff(*args,events): assert events["tool"]==32\n')
  const adapter=`
 class AgyError(Exception):pass
-def run(cwd,prompt,choice,sid,event,*,permission):
+def run(cwd,prompt,choice,sid,event,*,permission,**kwargs):
+    if kwargs.get('owner_tools'):
+        result=event.question(dict(body='Pick a region',labels=['a','b'],free=True))
+        return 'bd1a302a-8a47-4142-8e9a-d86637eb3554',str(result)
     for i in range(32):event('tool:view_file')
     if ${many?'True':'False'}:
         decisions=[permission(dict(kind='command',detail='python3 -V')) for _ in range(45)]
@@ -35,6 +38,7 @@ def run(cwd,prompt,choice,sid,event,*,permission):
  const input={op:'workspace',thread:'123456789012345678',local,developer:role,models:{[role]:model}}
  const {launch}=await import(pathToFileURL(file('launch.mjs')))
  const run=options=>launch(input,{post(){},stopped:()=>false,...options})
+ run.enableOwner=()=>Object.assign(local,{network:true,ownerTools:true})
  run.rebind=()=>writeFileSync(file('projects.json'),JSON.stringify({demo:realpathSync(tmpdir())}))
  return run
 }
@@ -83,4 +87,23 @@ test('native command decisions continue beyond forty without reusing approval',a
  const result=await run({permission:()=>++decisions===45})
  assert.equal(decisions,45)
  assert.equal(result.answer,'1')
+})
+
+
+test('native owner answers use the user question pipe, never permission auto-approval',async t=>{
+ const run=await fixture(t,'codex')
+ run.enableOwner()
+ const result=await run({permission:()=>true,question:req=>req.labels.indexOf('a')})
+ assert.equal(result.answer,'0')
+ assert.equal((await run({permission:()=>true})).answer,'None')
+})
+
+test('stop cancels a pending native question even if the UI is stuck',{timeout:6000},async t=>{
+ const run=await fixture(t,'codex')
+ run.enableOwner()
+ let stopped=false
+ await assert.rejects(run({
+  stopped:()=>stopped,
+  question(){stopped=true;return new Promise(()=>{})}
+ }),/stopped/)
 })

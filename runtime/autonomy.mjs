@@ -6,7 +6,7 @@ export function policyFor(target,file=new URL('./team-projects.json',import.meta
  try{
   const profile=projects(file)[target.alias]
   if(!profile||profile.autonomy!=='until-merge'||!profile.repo)return
-  return {enabled:true,alias:target.alias,pin:target.pin,repo:profile.repo,commands:profile.commands,native:profile.native??[]}
+  return {enabled:true,alias:target.alias,pin:target.pin,repo:profile.repo,commands:profile.commands,native:profile.native??[],...(profile.agentMerge===true?{agentMerge:true}:{})}
  }catch{return}
 }
 export function authorized(d,file){
@@ -51,7 +51,7 @@ export async function supervise({d,message,run,save,valid,card,notify,check=chec
   await card('GitHub CI · '+status.status)
   if(status.status==='passed'){
    await report(d,message,notify)
-   await card('已交付 · 等待本人合并')
+   await card(d.autonomy?.agentMerge?'已交付 · 复核合并条件':'已交付 · 等待本人合并')
    return valid()?result:undefined
   }
   if(status.status==='failed'&&(g.ciRepairs||0)<2){
@@ -69,4 +69,18 @@ export async function supervise({d,message,run,save,valid,card,notify,check=chec
   }
   await sleep(25000)
  }
+}
+
+// The vote belongs to reviewers, never forge an owner interaction.
+export function agentApproval(d,file,now=Date.now()){
+ const {development:g,ci,moduleReview:review,plan,autonomy}=d
+ const result=g?.result, reviewers=plan?.reviewers
+ return !!(autonomy?.agentMerge===true&&authorized(d,file)&&
+   g?.authorization==='owner-project-policy'&&g.status==='passed'&&g.expires>now&&
+   g.approvedBy===d.initiator&&result?.ok&&/^[a-f0-9]{40}$/.test(result.head)&&
+   Number.isSafeInteger(result.number)&&result.number>0&&result.url==='https://github.com/'+d.repo.repo+'/pull/'+result.number&&
+   ci?.status==='passed'&&ci.head===result.head&&review?.suite&&review.candidate?.digest&&
+   Array.isArray(reviewers)&&reviewers.length&&reviewers.every(r=>['claw','muse','dot','dot2'].includes(r)&&
+   d.adaptive?.participants?.includes(r)&&review.decisions?.[r]==='PASS')&&
+   !/(?:不(?:要|许|得|能)?|禁止|暂缓|先别|暂不|不要自动|勿|别)\s*(?:自动)?合并|只(?:创建|提|发)\s*PR|(?:我|本人).{0,8}(?:确认|批准|合并)|do not merge|no merge/i.test(d.text))
 }

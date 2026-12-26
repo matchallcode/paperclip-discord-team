@@ -49,3 +49,25 @@ test('resolve a bare review only in one bound project',()=>{
  for(const text of ['review other PR 1','review PR #0','review PR 1 and merge','review PR 2\nstop'])
   assert.equal(contextualPR(text,'demo'),undefined)
 })
+
+import {agentApproval} from './autonomy.mjs'
+test('agent merge is opt-in, reviewer-bound, head-bound and revocable',()=>{
+ const dir=mkdtempSync(tmpdir()+'/review-'),file=dir+'/profiles'
+ try{
+  const profile={repo:'org/repo',commands:[['test']],native:[],autonomy:'until-merge',agentMerge:true}
+  writeFileSync(file,JSON.stringify({project:profile}),{mode:0o600})
+  const head='a'.repeat(40)
+  const d={repo:{...target,...profile,multi:true,github:true},autonomy:policyFor(target,file),initiator:'user',
+   text:'开发并测试',plan:{reviewers:['claw']},adaptive:{participants:['codex','antigravity','claw']},
+   moduleReview:{suite:{ok:true},decisions:{claw:'PASS'},candidate:{digest:head}},ci:{head,status:'passed'},
+   development:{authorization:'owner-project-policy',approvedBy:'user',expires:Date.now()+50000,status:'passed',
+    result:{ok:true,number:1,head,url:'https://github.com/org/repo/pull/1'}}}
+  assert.ok(agentApproval(d,file))
+  for(const change of [{ci:{head:'b'.repeat(40),status:'passed'}},{ci:{head,status:'pending'}},{initiator:'other'},
+    {text:'先不要合并'},{plan:{reviewers:[]}},{moduleReview:{...d.moduleReview,decisions:{claw:'FIX'}}}]){
+   assert.equal(agentApproval({...d,...change},file),false)
+  }
+  writeFileSync(file,'{}')
+  assert.equal(agentApproval(d,file),false)
+ }finally{rmSync(dir,{recursive:true})}
+})

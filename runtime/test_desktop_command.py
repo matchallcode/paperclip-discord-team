@@ -25,7 +25,7 @@ class DesktopCommand(TestCase):
         self.base = Path(temp.name).resolve()
         self.cwd = self.base/'project'
         self.cwd.mkdir()
-        for name in ['desktop_command','desktop_transcript','sync_legacy','handoff','agy_native']:
+        for name in ['dev_env','desktop_command','desktop_transcript','sync_legacy','handoff','agy_native']:
             shutil.copyfile(Path(dc.__file__).with_name(name+'.py'),self.base/(name+'.py'))
         patcher = patch.multiple(dc.dt,_DB=self.base/'discord.sqlite',_STOPS=self.base/'desktop-stops')
         patcher.start()

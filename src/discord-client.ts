@@ -1101,6 +1101,20 @@ export function normalizeWireDiscordMessage(raw: Record<string, unknown>): Disco
     channelId: String(raw.channel_id ?? raw.channelId ?? ""),
     guildId: raw.guild_id ? String(raw.guild_id) : raw.guildId ? String(raw.guildId) : undefined,
     content: typeof raw.content === "string" ? raw.content : "",
+    ...(raw.edited_timestamp ? { editedTimestamp: String(raw.edited_timestamp) } : {}),
+    ...(Array.isArray(raw.attachments) && raw.attachments.length
+      ? {
+          attachments: raw.attachments.map((value: unknown) => {
+            const item = (value ?? {}) as Record<string, unknown>;
+            return {
+              id: typeof item.id === "string" ? item.id : "",
+              filename: typeof item.filename === "string" ? item.filename : "",
+              size: typeof item.size === "number" ? item.size : -1,
+              url: typeof item.url === "string" ? item.url : ""
+            };
+          })
+        }
+      : {}),
     author: {
       id: String(authorRaw.id ?? ""),
       username: String(authorRaw.username ?? ""),

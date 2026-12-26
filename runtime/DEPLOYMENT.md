@@ -309,3 +309,35 @@ Codex 持锁时，已成功投递的临时分支报告经筛查后保存到项�
 空闲时重启网关及反重力 Sidecar。只有原生明确返回会话不存在且本机索引、会话库均确认不存在时，
 才备份旧绑定并重新发现或创建。离线、歧义和手工固定的会话不会擅自改绑。
 反重力命令的 shell 提前退出时仍跟踪本轮同组后台进程，完成后的服务、独立进程组和远程进程除外。
+
+### Desktop collaboration
+
+Keep the owner identity, guild, parent channel, local directory pin and team
+profile consistent. Run `python3 -B desktop-preflight.py` from the deployed
+runtime to check installed tools. Launch agents use installed tool locations
+and supported project version markers without sourcing interactive shell
+profiles. User-level filesystem access does not confer macOS privacy grants
+or administrator privileges. Never put credentials in Discord.
+
+* In a bound project thread, mention one local author for native tools.
+  Attach up to 10 supported files (32 MiB combined, 20 MiB each, text up to
+  8 MiB, subject to Discord limits). Private copies under
+  `handoffs/uploads/<pin>/<message>` persist locally. Do not auto-extract ZIPs.
+* Send `追加 …` during an eligible Codex turn for native steering. Use
+  `排队 …` for the next turn. Changing authors or adding files requires a
+  follow-up turn. Check delivery status before resending. Reply to a native
+  free-text question card with `回答 …`. An active client may hold the original
+  write lock. Check the status card for deferred synchronization.
+* Interactive native work has a 45-minute idle budget and a six-hour wall
+  limit. Team checks and remote providers have separate deadlines.
+* Mention both authors for parallel analysis of a committed structure index.
+  For actual changes use the team development route with isolated worktrees,
+  verification and independent review. Use a single native author to inspect
+  uncommitted files directly.
+* Profiles using `"autonomy":"until-merge"` still require owner merge approval
+  by default. Only add `"agentMerge":true` to explicitly delegated projects.
+  The team route checks reviewer decisions, the candidate, CI and PR head
+  before integration. This does not grant a direct chat a general merge
+  capability or change GitHub protections. Remove the flag to revoke automatic
+  integration. Existing administrator credentials remain powerful outside
+  this workflow.
