@@ -1,0 +1,8 @@
+{
+  "demo": {
+    "commands": [
+      ["pnpm", "install", "--offline", "--frozen-lockfile", "--ignore-scripts"],
+      ["pnpm", "verify"]
+    ]
+  }
+}

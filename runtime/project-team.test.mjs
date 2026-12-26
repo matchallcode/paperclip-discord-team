@@ -1,0 +1,181 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {mkdtempSync,realpathSync,rmSync,writeFileSync,mkdirSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {join} from 'node:path'
+import {harness} from './offline-fixture.mjs'
+import {install} from './team.mjs'
+import {bind} from './workspace.mjs'
+
+const paths={codex:['src/a.ts','tests/a.test.ts'],antigravity:['runtime/b.py','runtime/test_b.py']}
+const team={developer:'codex',tester:'antigravity',assignments:{codex:'实现甲',antigravity:'实现乙',muse:'接口',claw:'兼容',dot:'异常',dot2:'边界'}}
+const reviewers=['claw','dot','dot2','muse']
+const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runtime/b.py、runtime/test_b.py] 开发两个模块并测试'
+const digest='c'.repeat(64),head='b'.repeat(40)
+const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
+
+function fixture(t,{github=true,native=false,reject,suite,wait}={}){
+ const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
+ const projectFile=join(dir,'projects.json')
+ const register=name=>{
+  const path=join(dir,name)
+  mkdirSync(path)
+  writeFileSync(projectFile,JSON.stringify({demo:path}),{mode:0o600})
+ }
+ register('original')
+ const h=harness({projectFile})
+ const {db,id,bots,owner,tick,row,cards}=h
+ t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true})})
+ bots.dot2={role:'dot2',botUserId:id(),enabled:true}
+ const {guildId,parentChannelId}=h.runtime.config.discord
+ const operations=[],criteria=[],decisions=[]
+ const sequence=()=>operations.map(q=>q.op)
+ const data=m=>JSON.parse(row(m).payload)
+ async function invoke(role,prompt,sid,choice){
+  let answer='测试空输入。'
+  if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
+  else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
+  else if(prompt.includes('独立审查上述冻结提案'))answer='【同意 P1】'
+  else if(prompt.includes('请提出一项')){
+   criteria.push(role)
+   answer=role+' 检查空输入'
+  }else if(prompt.includes('独立判断')){
+   decisions.push({role,prompt})
+   answer=role===reject?'FIX 缺少异常验证':'PASS'
+  }
+  return {answer,confirmed:choice}
+ }
+ async function ops(q){
+  operations.push(structuredClone(q))
+  switch(q.op){
+   case 'inspect':return {ok:true,repo:github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
+    commands:[['pnpm','verify']],native:native?[['pnpm','test:mac']]:[],...(github?{repoId:123}:{})}
+   case 'modules':return {ok:true,digest,hashes,reviews:{codex:'PASS 通过',antigravity:'PASS 通过'}}
+   case 'suite':
+    if(wait)await wait
+    return {ok:true,digest,suites:native?2:1,...suite}
+   case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest}:{})}
+   case 'integrate':return {ok:true,mergeSha:'d'.repeat(40)}
+   default:assert.fail(q.op)
+  }
+ }
+ const coordinator={inboundRouter:{handleInboundMessage:async()=>{}}}
+ const runtime=install({...h.runtime,coordinator},invoke,assert.fail,ops)
+ async function send(text=task,thread){
+  const tag=bots.codex.botUserId
+  const message={id:id(),guildId,channelId:thread??parentChannelId,author:{id:owner,bot:false},
+   timestamp:new Date().toISOString(),mentions:thread?[]:[{id:tag}],content:thread?text:'<@'+tag+'> '+text}
+  await runtime.coordinator.inboundRouter.handleInboundMessage({receivedByBot:'paperclip',message})
+  await tick()
+  return message.id
+ }
+ async function click(m,index,button=0,userId=owner){
+  const card=cards(m)[index]
+  assert.ok(card,JSON.stringify(h.sent.map(p=>p.content)))
+  await runtime.coordinator.handleInteraction({kind:'component',interactionId:id(),interactionToken:'offline',receivedByBot:'paperclip',guildId,channelId:m,messageId:card.id,userId,customId:card.components[0].components[button].custom_id})
+  await tick()
+ }
+ return {...h,register,send,click,data,sequence,operations,criteria,decisions,projectFile,dir}
+}
+
+test('six members approve a four-file project, verify the exact candidate and gate both native tests and merge',async t=>{
+ const f=fixture(t,{native:true})
+ const m=await f.send()
+ assert.equal(f.row(m).state,'pending')
+ assert.equal(f.data(m).repo.pin,bind('demo',f.projectFile))
+ assert.deepEqual(f.data(m).plan.paths,paths)
+ assert.equal(f.data(m).adaptive.ballots.filter(b=>b.vote==='yes').length,6)
+ assert.ok(!JSON.stringify(f.sent).includes(f.dir))
+ await f.click(m,0,0,f.other)
+ assert.deepEqual(f.sequence(),['inspect'])
+ await f.click(m,0)
+ assert.deepEqual(f.sequence(),['inspect','modules'])
+ assert.deepEqual(f.criteria.sort(),reviewers)
+ assert.deepEqual(f.operations[1].paths,paths)
+ assert.deepEqual(Object.keys(f.operations[1].criteria).sort(),reviewers)
+ assert.ok(f.cards(m)[1].content.includes(digest.slice(0,16)))
+ await f.click(m,1,0,f.other)
+ assert.deepEqual(f.sequence(),['inspect','modules'])
+ await f.click(m,1)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','deliver'])
+ assert.equal(f.operations[2].nativeApproved,true)
+ assert.deepEqual(f.decisions.map(d=>d.role).sort(),reviewers)
+ assert.ok(f.decisions.every(d=>d.prompt.includes(digest.slice(0,12))&&d.prompt.includes('pnpm test:mac')))
+ assert.equal(f.row(m).state,'pending')
+ assert.match(f.cards(m)[2].content,/4 个文件/)
+ await f.click(m,2,0,f.other)
+ assert.equal(f.operations.length,4)
+ await Promise.all([f.click(m,2),f.click(m,2)])
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','deliver','integrate'])
+ assert.ok(f.operations.slice(2).every(x=>x.candidate===digest))
+ assert.equal(f.operations.at(-1).delivery.head,head)
+ assert.equal(f.row(m).state,'done')
+})
+
+test('local project delivers only a local branch without a GitHub merge card',async t=>{
+ const f=fixture(t,{github:false})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','deliver'])
+ assert.equal(f.operations[2].nativeApproved,false)
+ assert.equal(f.cards(m).length,1)
+ assert.equal(f.row(m).state,'done')
+ assert.ok(f.sent.some(p=>p.content.includes('team/'+m)))
+})
+
+test('stopping while a suite is running prevents late results from triggering delivery',async t=>{
+ const {promise,resolve}=Promise.withResolvers()
+ const f=fixture(t,{wait:promise})
+ const m=await f.send()
+ await f.click(m,0)
+ await f.send('停止',m)
+ resolve()
+ await f.tick()
+ assert.equal(f.row(m).state,'stopped')
+ assert.deepEqual(f.sequence(),['inspect','modules','suite'])
+ assert.equal(f.decisions.length,0)
+})
+
+for(const [reason,options] of Object.entries({veto:{reject:'dot'},failed:{suite:{ok:false}},stale:{suite:{digest:'0'.repeat(64)}}})){
+ test('project '+reason+' blocks publication',async t=>{
+  const f=fixture(t,options)
+  const m=await f.send()
+  await f.click(m,0)
+  assert.equal(f.row(m).state,'attention')
+  assert.deepEqual(f.sequence(),['inspect','modules','suite'])
+  assert.equal(f.cards(m).length,1)
+ })
+}
+
+test('native denial blocks the test subprocess even on a second click',async t=>{
+ const f=fixture(t,{native:true})
+ const m=await f.send()
+ await f.click(m,0)
+ await f.click(m,1,1)
+ await f.click(m,1)
+ assert.equal(f.row(m).state,'attention')
+ assert.deepEqual(f.sequence(),['inspect','modules'])
+})
+
+test('changed local binding after the vote never starts authors',async t=>{
+ const f=fixture(t)
+ const m=await f.send()
+ f.register('replacement')
+ await f.click(m,0)
+ assert.deepEqual(f.sequence(),['inspect'])
+ assert.equal(f.criteria.length,0)
+})
+
+test('retry after a transient suite failure verifies the same candidate without rerunning authors',async t=>{
+ const suite={ok:false}
+ const f=fixture(t,{suite})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.row(m).state,'attention')
+ suite.ok=true
+ await f.send('重试发布',m)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','suite','deliver'])
+ assert.ok(f.operations.slice(2).every(q=>q.candidate===digest))
+ assert.deepEqual(f.criteria.sort(),reviewers)
+ assert.equal(f.row(m).state,'pending')
+})

@@ -14,20 +14,23 @@ async function decide(permission,request,lifetime){
 }
 export async function launch(input,{post,stopped,permission}) {
  const local=input.op==='workspace'
+ // Multi-project jobs use the one-shot JSON protocol, but like native turns
+ // they can start test runners and Git children that outlive the supervisor.
+ const managed=local||input.multi===true
  const path=fileURLToPath(new URL(local?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
  if(stopped())throw Error('stopped')
  const timeout=input.models?2700000:1500000
- const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:local?0:timeout})
+ const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:managed?0:timeout})
  const lifetime=new AbortController()
  const exit=new Promise(resolve=>{child.on('error',()=>resolve(-1));child.on('close',resolve)})
  child.stdin.on('error',()=>{})
  const kill=()=>{
-  if(local&&lifetime.signal.aborted)return
+  if(managed&&lifetime.signal.aborted)return
   lifetime.abort()
-  if(child.pid)try{process.kill(-child.pid,local?'SIGKILL':'SIGTERM')}catch{}
+  if(child.pid)try{process.kill(-child.pid,managed?'SIGKILL':'SIGTERM')}catch{}
  }
- if(local)child.once('exit',kill)
- const limit=local?setTimeout(kill,timeout):null
+ if(managed)child.once('exit',kill)
+ const limit=managed?setTimeout(kill,timeout):null
  const timer=setInterval(()=>{if(stopped())kill()},500)
  let result,seq=0
  const seen=new Set()
@@ -59,6 +62,6 @@ export async function launch(input,{post,stopped,permission}) {
  }finally{
   clearInterval(timer)
   clearTimeout(limit)
-  if(child.exitCode===null||local)kill()
+  if(child.exitCode===null||managed)kill()
  }
 }

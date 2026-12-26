@@ -18,9 +18,19 @@ pnpm test:mac
 scripts/stage-team.sh ../team-release
 ```
 
+### 在本机项目中并行开发
+
+在已授权的私有父频道实际提及一位负责人，输入「@Codex 本机团队 demo 为校验结果增加 TypeScript 汇总与 Python 报告，约定 JSON 格式，分别补测试并运行完整项目检查」。负责人可提出文件清单。若要自己划分模块，可在需求中加上 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。
+
+六人同意同版计划，经发起人确认后，Codex 和 Antigravity 基于本机 Git 提交并行修改各自文件、互审差异。执行器运行项目预设的检查，Muse、OpenClaw 和两个 Dot 根据各自验收标准和执行摘要复核。默认交付新本机分支，配置 GitHub 后改为发布 PR 并另行确认合并。原工作区未提交的修改不会带入候选。
+
+先按[本机团队部署指南](runtime/DEPLOYMENT.md#本机团队并行开发)登记项目和测试命令，参见[示例配置](runtime/team-projects.example.json)。若要直接编辑未提交的工作区并回到原生客户端续聊，使用「@Codex 本机 demo 需求」。
+
+### 其他入口与设置
+
 - 直接点名可指定「@反重力 负责实现，@Codex 负责测试」。普通同串追问保留原审批。「调整 增加空输入测试」继承目标，新计划需重新确认。「无需委派」禁止自动派单。
 - [六人验收、Hub 续聊与重启恢复](runtime/DEPLOYMENT.md#单次点名与六人验收) 支持单独提及一位负责人。公开 ESM 纯函数可追加四位评审各自设计的可执行用例。
-- 远程仓库示例为「@Codex 请开发：owner/demo src/example.mjs tests/example.test.mjs …」。当前自动发布限定一对实现和测试文件。独立文件验证需至少两个测试能检出失效实现，项目 CI 由 GitHub Actions 另行检查。副作用型函数和依赖完整工程的变更应单独审查。
+- 远程仓库示例为「@Codex 请开发：owner/demo src/example.mjs tests/example.test.mjs …」。此远程入口限定一对实现和测试文件。跨模块项目请用「本机团队」。独立文件验证需至少两个测试能检出失效实现，项目 CI 由 GitHub Actions 另行检查。副作用型函数和依赖完整工程的变更应单独审查。
 - 参照 `runtime/github-policy.example.json` 配置私有 `github-policy.json`。用 `workflowPaths` 将仓库全名映射到 `.github/workflows/verify.yml` 可强制同提交检查。发布中断后在原串发送「重试发布」，只恢复已审查的原始提交。合并通知失败只重发通知。
 - 使用 `PDT_CODEX_BIN`、`PDT_AGY_BIN` 指定 CLI 绝对路径。模型面板按模型列出可用档位，NEON 的「极高」和「超高」都指 xhigh。
 

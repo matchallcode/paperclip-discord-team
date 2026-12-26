@@ -1,3 +1,4 @@
+import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
 import {accept} from './acceptance.mjs'
 import {timeline,commandCards,clawStream} from './live.mjs'
 import {workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
@@ -64,7 +65,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
  const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
  const hashPlan=(m,t,d)=>d.local?id(JSON.stringify([m,t,guildId,parent,d.initiator,d.local,d.plan,d.models])):id(JSON.stringify([m,t,guildId,parent,d.initiator,d.text,d.plan,d.adaptive.participants,d.adaptive.ballots,...(d.repo?[d.repo]:[]),...(d.models?[d.models]:[])]))
- const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.acceptance?[d.preflight,d.acceptance]:[])]))
+ const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.moduleReview?[d.moduleReview]:[]),...(d.acceptance?[d.preflight,d.acceptance]:[])]))
  const unanimous=d=>d.plan&&d.adaptive?.status==='consensus'&&d.plan.version===d.adaptive.version&&
    d.plan.proposal===d.adaptive.proposals.at(-1)?.text&&d.adaptive.participants.length>=2&&
    d.adaptive.participants.every(r=>enabled(r)&&d.adaptive.ballots.some(b=>b.role===r&&b.version===d.plan.version&&b.vote==='yes'))
@@ -209,7 +210,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(stopped())return {error:'stopped'}
     if(d.adaptive){
      const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
-     const review=d.plan?.exportName&&d.adaptive.status==='consensus'&&
+     const review=(d.plan?.exportName||d.repo?.multi)&&d.adaptive.status==='consensus'&&
        ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
@@ -258,7 +259,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const opts={d,invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
-    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+safeBody(d.plan.proposal)+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
+    let summary=safeBody(d.plan.proposal)
+    if(d.repo?.multi&&d.plan.proposal.length>1200){
+      // post() already paginated the exact version that received all votes.
+      const {key}=d.adaptive.proposals.at(-1)
+      const first=d.receipts[key+':0']
+      if(!d.sent[key]||!numeric(first))throw Error('missing_proposal_receipt')
+      summary='请核对前文 [完整提案及文件清单](https://discord.com/channels/'+guildId+'/'+t+'/'+first+') 的全部分页，再确认开发。\n提案全文 SHA-256 · '+id(d.plan.proposal)
+    }
+    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?'\n基于本机已提交版本，保留原工作区。'+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card);return
@@ -318,12 +327,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    const info=await ops({...target,op:'inspect'},{stopped})
    if(stopped())return
-   if(!info.ok){await notify('无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
-   d.repo={...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
+   if(!info.ok){await notify(target.multi?'本机团队配置或 Git 基线未通过校验 · '+(info.error||'unknown'):'无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
+   d.repo=target.multi?{...target,...info}:{...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
-    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
+    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+(d.repo.multi?'双方互审通过，四方同意，完整检查 '+r.tests+' 条。修改 '+Object.keys(r.hashes).length+' 个文件。':d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。')+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认合并','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:merge:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.merge={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card)
@@ -334,7 +343,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    g.status='executing';save(row)
    await notify('已收到发起人的合并确认，正在复核 PR、提交、基线、测试和 GitHub 检查。CI 最多等候 2 分钟，未通过可在新卡重新确认。')
    if(stopped())return
-   g.result=await ops({...d.repo,...r,session:row.message,op:'merge'},{stopped,post})
+   g.result=await ops(d.repo.multi?{...moduleRequest(d,row.message),op:'integrate',candidate:d.moduleReview.candidate.digest,decisions:d.moduleReview.decisions,delivery:r}:{...d.repo,...r,session:row.message,op:'merge'},{stopped,post})
    if(stopped())return
    if(g.result.ok){
     g.status='merged'
@@ -361,6 +370,23 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(!resume)await notify('发起人已确认 P'+d.plan.version+' · '+g.hash.slice(0,12)+'。开始在独立目录实现和编写测试，随后交叉审查并运行测试。')
    if(stopped())return
    const {developer,tester,proposal}=d.plan
+   if(d.repo?.multi){
+    if(row.recovering){g.status='resumable';await notify('项目任务中断，需发起人发送「重试发布」检查已有结果。');row.state='attention';save(row);return}
+    const valid=()=>!stopped()&&g.expires>Date.now()&&bind(d.repo.alias,runtime.projectFile)===d.repo.pin&&hashPlan(row.message,t,d)===g.hash
+    if(!valid())throw Error('stale_scope')
+    const permission=detail=>commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:d.repo.alias,name:'完整项目测试',
+      valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},{kind:'command',detail},AbortSignal.timeout(165000))
+    const r=await modules({d,ops,post,ask,session,message:row.message,save:()=>save(row),stopped,notify,permission,resume})
+    if(stopped())return
+    if(!r){row.state='attention';save(row);return}
+    g.result=r;g.status='passed';save(row)
+    if(!d.repo.github){
+     await notify('已交付本机分支 '+r.branch+' · '+r.head+'，原工作区保持不变。')
+     row.state='done';save(row);return
+    }
+    if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
+    await mergeCard(r);return
+   }
    if(d.repo){
     let preflight
     if(d.plan.exportName){
@@ -560,13 +586,18 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
    return noop
   }
-  const target=parseRepo(text)
-  const build=isBuild(text)||!!(steer&&h.build)
+  let target
+  const multi=/^本机团队(?:\s|$)/.test(text)
+  if(multi){
+   try{target=projectTarget(text,runtime.projectFile);if(!target)throw Error()}
+   catch{if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'请使用本机团队 项目别名 需求，核对绑定与文件清单。');return noop}
+  }else target=steer&&h.repo?.multi?null:parseRepo(text)
+  const build=multi||isBuild(text)||!!(steer&&h.build)
   const gitTarget=build&&!!(target||steer&&h.gitTarget)
   if(steer&&h.build){
    // Keep the full approved scope. An explicit, complete new target is
    // inspected again. A partial path change must not silently reuse old paths.
-   if(h.repo&&!target&&/[\w.-]+\.(?:ts|js|py|mjs)\b/i.test(text)){
+   if(h.repo&&!h.repo.multi&&!target&&/[\w.-]+\.(?:ts|js|py|mjs)\b/i.test(text)){
     if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'更换文件请明确仓库、实现和测试路径。原方案保留。')
     return noop
    }

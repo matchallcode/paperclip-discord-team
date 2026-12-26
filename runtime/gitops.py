@@ -85,7 +85,7 @@ def digest(b):
 
 def source_path(name):
     require(isinstance(name,str) and len(name)<=220 and
-            re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:[cm]?[jt]sx?|py)',name)
+            re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:[cm]?[jt]sx?|pyi?|rs|go|java|kt|kts|swift|m|mm|h|hpp|c|cc|cpp|cs|dart|rb|php|scala|vue|svelte|html|scss|css|sql|graphql|proto|mdx?|rst)',name)
             and not re.search(r'(?i)(?:^|/)(?:node_modules|vendor|dist|build|secrets?|credentials?|keys?|private|\.github)(?:/|\.|$)',name)
             and not any(x.endswith('.') for x in name.split('/')), 'unsafe_source_path')
     return name
@@ -153,23 +153,55 @@ class Job:
         require(obj['type']=='commit' and SHA.fullmatch(obj['sha']),'bad_ref')
         return obj['sha']
 
-    def git(self,*args,data=None):
+    def git(self,*args,data=None,objects=None):
         cmd=[GIT,'-c','core.hooksPath=/dev/null','-c','protocol.allow=never','-c','protocol.https.allow=always',
              '-c','credential.helper=', '-c','credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential',
              '-c','http.followRedirects=false','-c','commit.gpgsign=false','-c','core.attributesFile=/dev/null',
              '--git-dir='+str(self.gitdir),'--work-tree='+str(self.tree)]
         email=f'{self.ownerId}+{self.owner}@users.noreply.github.com'
         env=dict(ENV,GIT_AUTHOR_EMAIL=email,GIT_COMMITTER_EMAIL=email)
+        if objects is not None:
+            env['GIT_ALTERNATE_OBJECT_DIRECTORIES']=json.dumps(str(objects),ensure_ascii=False)
         return run(cmd+list(args),data,'git_'+args[0]+'_failed',120,env).decode().strip()
 
-    def prepare(self):
+    def _init_snapshot(self):
         require(not self.store.exists() and not self.tree.exists(),'session_exists')
         self.store.mkdir(parents=True,mode=0o700)
         self.tree.mkdir(mode=0o700)
         run([GIT,'init','--bare','--template=',str(self.gitdir)],failure='init_failed')
+
+    def prepare(self):
+        self._init_snapshot()
         self.git('fetch','--no-tags','--no-recurse-submodules','--depth=1',self.url+'.git','refs/heads/'+self.base)
         require(self.git('rev-parse','FETCH_HEAD')==self.baseSha,'base_changed')
         self.git('update-ref','refs/heads/'+self.branch,self.baseSha)
+        return self._checkout()
+
+    def prepare_local(self,cwd):
+        # Resolve HEAD in the bound checkout, including linked worktrees. Never
+        # copy its working files, index, config, local remotes or hooks. Borrow
+        # objects only during repack, equivalent to clone --reference --dissociate.
+        cwd=Path(cwd)
+        require(cwd.is_absolute() and cwd==cwd.resolve(strict=True),'invalid_local_root')
+        def local_ref(*args):
+            return run([GIT,'--no-replace-objects','-c','core.hooksPath=/dev/null',
+                        '-c','core.fsmonitor=false','-c','protocol.allow=never','-C',str(cwd),
+                        'rev-parse',*args],failure='invalid_local_git',
+                       env=dict(ENV,GIT_NO_LAZY_FETCH='1',GIT_OPTIONAL_LOCKS='0')).decode().rstrip('\n')
+        require(local_ref('--show-toplevel')==str(cwd),'not_project_root')
+        require(local_ref('--verify','HEAD')==self.baseSha==self.q.get('baseSha',self.baseSha)
+                and self.q.get('base',self.base)==self.base
+                and self.q.get('repoId',self.identity['repoId'])==self.identity['repoId'],'base_changed')
+        objects=Path(local_ref('--path-format=absolute','--git-path','objects'))
+        require(objects.is_dir() and objects==objects.resolve(strict=True),'invalid_object_store')
+        self._init_snapshot()
+        (self.gitdir/'shallow').write_text(self.baseSha+'\n')
+        self.git('update-ref','refs/heads/'+self.branch,self.baseSha,objects=objects)
+        self.git('repack','-a',objects=objects)
+        require(local_ref('--verify','HEAD')==self.baseSha,'base_changed')
+        return self._checkout()
+
+    def _checkout(self):
         self.git('symbolic-ref','HEAD','refs/heads/'+self.branch)
         self.git('read-tree',self.baseSha)
         modes=self.git('ls-tree','-r','--format=%(objectmode)',self.baseSha).splitlines()
@@ -191,10 +223,11 @@ class Job:
         snap=json.loads(self.record.read_text())
         require(snap['identity']==self.identity,'workspace_mismatch')
         files=q['files']
-        require(len(files)==2 and {f['role'] for f in files}=={'codex','antigravity'} and
-                all(len(f['paths'])==1 for f in files),'missing_dual_assignment')
-        names=[source_path(f['paths'][0]) for f in files]
-        require(len(set(n.lower() for n in names))==2 and set(names)==set(q['hashes']),'invalid_paths')
+        require(isinstance(files,list) and len(files)==2 and
+                all(isinstance(f,dict) and isinstance(f.get('paths'),list) and f['paths'] for f in files) and
+                {f.get('role') for f in files}=={'codex','antigravity'},'missing_dual_assignment')
+        names=[source_path(n) for f in files for n in f['paths']]
+        require(len(set(n.lower() for n in names))==len(names) and set(names)==set(q['hashes']),'invalid_paths')
         before=snap['files']
         after=tracked(self.tree)
         require({n for n in before.keys()|after.keys() if before.get(n)!=after.get(n)}==set(names) and
@@ -225,14 +258,18 @@ class Job:
             self.git('read-tree',self.baseSha)
             commits=[]
             parent=self.baseSha
-            for f,n in zip(files,names):
-                blob=self.git('hash-object','-w','--stdin',data=sources[n])
-                mode='100755' if after[n][1] else '100644'
-                self.git('update-index','--add','--cacheinfo',mode,blob,n)
+            for f in files:
+                paths=f['paths']
+                for n in paths:
+                    blob=self.git('hash-object','-w','--stdin',data=sources[n])
+                    mode='100755' if after[n][1] else '100644'
+                    self.git('update-index','--add','--cacheinfo',mode,blob,n)
                 tree=self.git('write-tree')
                 role={'codex':'Codex','antigravity':'Antigravity'}[f['role']]
-                parent=self.git('commit-tree',tree,'-p',parent,'-m',role+' · '+n)
-                commits.append(dict(role=f['role'],sha=parent,path=n))
+                label=paths[0] if len(paths)==1 else str(len(paths))+' files'
+                parent=self.git('commit-tree',tree,'-p',parent,'-m',role+' · '+label)
+                scope=dict(path=paths[0]) if len(paths)==1 else dict(paths=paths)
+                commits.append(dict(role=f['role'],sha=parent,**scope))
             state=dict(request=frozen,commits=commits,stage='committed')
             save(checkpoint,state)
         require(set(self.git('diff','--name-only','--no-renames',self.baseSha,parent).splitlines())==set(names),
@@ -277,11 +314,18 @@ class Job:
 
     def pull(self):
         p=api(self.prroute)
+        count=2
+        if 'hashes' in self.q:
+            hashes=self.q['hashes']
+            require(isinstance(hashes,dict) and len(hashes)>=2 and
+                    all(source_path(n) and re.fullmatch('[0-9a-f]{64}',v) for n,v in hashes.items()),
+                    'invalid_hashes')
+            count=len(hashes)
         require(p['number']==self.number and p['html_url']==self.prurl and p['user']['id']==self.ownerId and
                 p['head']['repo']['id']==p['base']['repo']['id']==self.identity['repoId'] and
                 p['head']['ref']==self.branch and p['base']['ref']==self.base and
                 p['head']['sha']==self.head and p['base']['sha']==self.baseSha and p['commits']==2 and
-                p['changed_files']==2 and not p['draft'] and not p.get('auto_merge') and
+                p['changed_files']==count and not p['draft'] and not p.get('auto_merge') and
                 p['state']=='open' and not p['merged'],'pr_changed_or_closed')
         return p
 
