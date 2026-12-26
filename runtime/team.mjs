@@ -64,7 +64,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
  const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
  const hashPlan=(m,t,d)=>d.local?id(JSON.stringify([m,t,guildId,parent,d.initiator,d.local,d.plan,d.models])):id(JSON.stringify([m,t,guildId,parent,d.initiator,d.text,d.plan,d.adaptive.participants,d.adaptive.ballots,...(d.repo?[d.repo]:[]),...(d.models?[d.models]:[])]))
- const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.acceptance?[d.acceptance]:[])]))
+ const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.acceptance?[d.preflight,d.acceptance]:[])]))
  const unanimous=d=>d.plan&&d.adaptive?.status==='consensus'&&d.plan.version===d.adaptive.version&&
    d.plan.proposal===d.adaptive.proposals.at(-1)?.text&&d.adaptive.participants.length>=2&&
    d.adaptive.participants.every(r=>enabled(r)&&d.adaptive.ballots.some(b=>b.role===r&&b.version===d.plan.version&&b.vote==='yes'))
@@ -210,7 +210,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(d.adaptive){
      const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
      const review=d.plan?.exportName&&d.adaptive.status==='consensus'&&
-       d.development?.status==='passed'&&Date.now()<d.development.expires
+       ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
     return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview)
@@ -323,7 +323,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
-    const content=prefix+(d.acceptance?'四位评审的独立用例 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
+    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认合并','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:merge:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.merge={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card)
@@ -348,6 +348,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(d.development){
    const g=d.development
+   const collectOnly=d.plan.exportName&&!d.preflight?.started
    const resume=d.repo&&['executing','resuming','passed'].includes(g.status)
    if((!resume&&(row.recovering||g.status!=='approved'))||!unanimous(d)||hashPlan(row.message,t,d)!==g.hash||g.approvedBy!==d.initiator||
       d.guild!==guildId||d.parent!==parent||!owners.includes(d.initiator)||resume&&Date.now()>=g.expires)throw Error('gate')
@@ -356,13 +357,29 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(stopped())return
    const {developer,tester,proposal}=d.plan
    if(d.repo){
-    const r=g.result=await ops({...d.repo,op:resume?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
+    let preflight
+    if(d.plan.exportName){
+     g.status='collecting';save(row)
+     if(!await accept({before:true,d,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
+      if(stopped())return
+      g.status='resumable';row.state='attention';save(row)
+      await notify('发布前验收用例不完整，已暂停。可发送「重试发布」补齐。');return
+     }
+     preflight={exportName:d.plan.exportName,cases:d.preflight.cases}
+     if(!d.preflight.started){
+      if(row.recovering)throw Error('approval_interrupted')
+      d.preflight.started=true
+     }
+     g.status='executing';save(row)
+    }
+    const r=g.result=await ops({...d.repo,preflight,op:resume&&!collectOnly?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
     if(stopped())return
     g.status=r.ok?'passed':r.resumable?'resumable':'failed';save(row)
     if(!r.ok){await notify('⚠️ 仓库开发流程暂停，未执行合并。请核对最后的阶段和 GitHub 状态。原因 '+(r.error||'unknown')+(r.resumable?'。发起人可在原审批有效期内发送「重试发布」，仅核对并继续原提交。':''));row.state='attention';save(row);return}
     if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
     if(d.plan.exportName){
-     await notify('已发布 '+r.url+'。正在核验公开候选并收集四组独立验收用例。')
+     if(r.preflightTests!==4)throw Error('preflight_missing')
+     await notify('发布前四项验收通过。已发布 '+r.url+'。正在核验公开候选并收集四组独立验收用例。')
      if(!await accept({d,r,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
       if(stopped())return
       g.status='resumable';row.state='attention';save(row)

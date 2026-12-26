@@ -27,7 +27,7 @@ export async function repoPlan(opts){
   const exportName=six&&d.text.match(/命名导出\s+([a-zA-Z_]\w{0,79})\b/)?.[1]
   const required=[...new Set([...d.roles,...(six?known:pair)])]
   const target='GitHub '+repo+' · '+base+' · '+baseSha+'\n实现 '+source+'，测试 '+test
-  const policy='发起人确认开发后才可创建分支、分工编码、执行测试及双向审查。文件测试与互审通过后推送分支并创建 PR。合并须发起人在 Discord 另行确认。'+(six?'PR 发布后进入六人验收，四位评审分别提交用例，仅 OpenClaw 可隔离读取已发布的公开实现。':'')
+  const policy='发起人确认开发后才可创建分支、分工编码、执行测试及双向审查。文件测试与互审通过后推送分支并创建 PR。合并须发起人在 Discord 另行确认。'+(six?'六人验收还须四位评审各提交一组独立用例并在发布前全部通过。PR 发布后再独立复核，仅 OpenClaw 可隔离读取已发布的公开实现。':'')
   // The two authors' roles and publication order are enforced by repoexec.
   // An immutable free-text job must not introduce a second approval sequence.
   const roster=team=>Object.entries(team.assignments).map(([r,task])=>

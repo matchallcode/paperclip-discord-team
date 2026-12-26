@@ -85,3 +85,13 @@ test('duplicate input retries only the duplicate with a fresh upstream identity'
  assert.equal(s.calls.length,1)
  assert.notEqual(s.calls[0].sid,old)
 })
+test('before publication all four author inputs without receiving any source',async()=>{
+ const s=scenario()
+ assert.equal(await accept({...s.opts,before:true,r:undefined}),true)
+ assert.deepEqual(s.d.preflight.cases,cases)
+ assert.equal(s.d.acceptance,undefined)
+ assert.equal(s.requests.length,0)
+ assert.ok(s.calls.every(c=>c.review===undefined&&!c.prompt.includes('read 工具')))
+ assert.equal(await accept(s.opts),true)
+ assert.equal(new Set(s.calls.map(c=>c.sid)).size,8)
+})

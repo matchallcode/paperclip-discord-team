@@ -110,5 +110,5 @@ test('fixed author roles do not duplicate conflicting model-generated publicatio
  assert.equal(await repoPlan(opts),'consensus')
  assert.doesNotMatch(d.plan.proposal,/验收通过后才能创建PR/)
  assert.match(d.plan.proposal,/文件测试与互审通过后推送分支并创建 PR/)
- assert.match(d.plan.proposal,/PR 发布后进入六人验收/)
+ assert.match(d.plan.proposal,/PR 发布后再独立复核/)
 })
