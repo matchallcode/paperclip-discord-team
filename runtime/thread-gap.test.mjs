@@ -314,3 +314,48 @@ test('restart recovers only an explicit owner Grok PR review in its bound projec
  assert.equal(await h.scan(),1)
  assert.deepEqual(h.routed,[id.id])
 })
+
+test('repeated REST failures never release an unverified running job or acknowledge an unseen stop',async t=>{
+ const h=setup(t)
+ h.insert('running')
+ h.add('停止')
+ const request=h.runtime.discord.request
+ let reads=0
+ h.runtime.discord.request=async (...args)=>{
+  if(args[2]==='/channels/'+h.thread+'/messages'&&++reads<=3)throw Error('temporary')
+  return request(...args)
+ }
+ const resumed=[]
+ h.runtime.resumeTeam=()=>resumed.push(h.row(h.thread).state)
+ const session={waitForReady:async()=>({ok:true})}
+ const supervisor={getSession:()=>session,getManagementHealth:()=>({status:'online'})}
+ const boot=h.now-5000,gap=startupGap(h.runtime,boot)
+ t.after(()=>gap.stop())
+ for(let i=0;i<3;i++)await gap.start(supervisor)
+ assert.deepEqual(resumed,[])
+ assert.equal(h.db.prepare("select at from team_control where scope='startup'").get().at,boot)
+ t.mock.timers.enable({apis:['Date'],now:h.now+360000})
+ await gap.start(supervisor)
+ assert.deepEqual(resumed,['stopped'])
+ assert.deepEqual(h.routed,['停止'])
+})
+
+test('a new READY recovers a thread created after boot without rescheduling live work',async t=>{
+ const h=setup(t)
+ let resumes=0
+ h.runtime.resumeTeam=()=>resumes++
+ const session={readyGeneration:1,waitForReady:async()=>({ok:true})}
+ const supervisor={getSession:()=>session,getManagementHealth:()=>({status:'online'})}
+ const gap=startupGap(h.runtime,h.now-5000)
+ t.after(()=>gap.stop())
+ await gap.start(supervisor)
+ h.insert('running')
+ const time=Date.now()+100
+ t.mock.timers.enable({apis:['Date'],now:time})
+ h.add('停止',{timestamp:new Date(time-5).toISOString()})
+ session.readyGeneration++
+ await gap.start(supervisor)
+ assert.deepEqual(h.routed,['停止'])
+ assert.equal(h.row(h.thread).state,'stopped')
+ assert.equal(resumes,1)
+})

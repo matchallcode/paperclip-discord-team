@@ -92,3 +92,66 @@ test('new install never replays history, restart reads the last healthy checkpoi
   await start(Date.now())
   assert.deepEqual(h.routed,[id])
 })
+
+test('reconnect with a replacement session or fresh READY recovers missed parent mentions once',async t=>{
+  const h=fixture()
+  t.after(()=>h.db.close())
+  t.mock.timers.enable({apis:['Date'],now:Date.now()})
+  h.runtime.coordinator.handleInboundMessage=event=>h.routed.push(event.message.id)
+  let session={readyGeneration:1,waitForReady:async()=>({ok:true})}
+  const supervisor={getSession:()=>session,getManagementHealth:()=>({status:'online'})}
+  const gap=startupGap(h.runtime,Date.now()-1000)
+  t.after(()=>gap.stop())
+  await gap.start(supervisor)
+  const ids=[]
+  for(const replacement of [true,false]){
+    t.mock.timers.tick(1000)
+    ids.push(h.add(Date.now()-100))
+    if(replacement)session={...session}
+    else session.readyGeneration++
+    await gap.start(supervisor)
+    await gap.start(supervisor)
+    await h.tick()
+    assert.deepEqual(h.routed,ids)
+  }
+})
+
+test('a delayed retry retains an earlier global stop but not stale work',async t=>{
+  const h=fixture(),now=Date.now()
+  t.after(()=>h.db.close())
+  const stop=h.add(now-200,{content:'全部停止',mentions:[]})
+  h.add(now-100)
+  const request=h.runtime.discord.request
+  h.runtime.discord.request=async()=>{throw Error('unavailable')}
+  const session={waitForReady:async()=>({ok:true})}
+  const supervisor={getSession:()=>session,getManagementHealth:()=>({status:'online'})}
+  const gap=startupGap(h.runtime,now-5000)
+  t.after(()=>gap.stop())
+  await gap.start(supervisor)
+  h.runtime.discord.request=request
+  t.mock.timers.enable({apis:['Date'],now:now+360000})
+  await gap.start(supervisor)
+  assert.deepEqual(h.routed,[stop])
+})
+
+test('an intervening READY fences a REST page until a fresh reconciliation succeeds',async t=>{
+  const h=fixture(),now=Date.now()
+  t.after(()=>h.db.close())
+  const id=h.add(now-50)
+  const session={readyGeneration:1,waitForReady:async()=>({ok:true})}
+  const supervisor={getSession:()=>session,getManagementHealth:()=>({status:'online'})}
+  const gap=startupGap(h.runtime,now-5000)
+  t.after(()=>gap.stop())
+  const request=h.runtime.discord.request
+  h.runtime.discord.request=async(...args)=>{
+    if(args[2].endsWith('/messages'))session.readyGeneration++
+    return request(...args)
+  }
+  await gap.start(supervisor)
+  assert.deepEqual(h.routed,[])
+  assert.equal(h.db.prepare("select at from team_control where scope='startup'").get().at,now-5000)
+  h.runtime.discord.request=request
+  await gap.start(supervisor)
+  await h.tick()
+  assert.deepEqual(h.routed,[id])
+})
