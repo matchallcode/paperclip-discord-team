@@ -897,6 +897,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const h=(again||steer)&&JSON.parse((replace||old).payload)
   if(again||steer){
    if(h.initiator!==m.author.id)return noop
+   if(again&&h.projectConsult?.teamReview){
+    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'review:'+m.author.id,'continue',Date.now()).changes)
+     await send('paperclip',m.channelId,'上轮独立审查保存在本串。请 @Codex 或 @反重力 说明要复核的问题，或重新点名审查成员并发送「审查 PR #'+(h.projectConsult.snapshot?.number??h.projectConsult.lookup.number??'编号')+'」。不会自动重发私有材料。')
+    return noop
+   }
    fixedRoles??=h.fixedRoles
    if(!roles.length)roles=(h.adaptive?.participants||h.roles).filter(enabled)
    // A continuation cannot grant a new recipient access to a private native prompt.

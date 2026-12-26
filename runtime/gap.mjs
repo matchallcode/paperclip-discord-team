@@ -280,7 +280,7 @@ export function startupGap(runtime,bootMs){
         const after=Math.max(ready-300000,Math.min(checkpoint,ready))
         // Include conversations started after boot, but never re-schedule
         // live work; only the original startup snapshot can be resumed.
-        stopAfter??=after
+        stopAfter??=Math.min(checkpoint,ready)
         const rows=threadRows(runtime)
         const count=await recoverParent(runtime,after,ready,interrupted,true,stopAfter)
         if(interrupted())return

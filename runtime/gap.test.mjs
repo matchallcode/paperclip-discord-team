@@ -155,3 +155,15 @@ test('an intervening READY fences a REST page until a fresh reconciliation succe
   await h.tick()
   assert.deepEqual(h.routed,[id])
 })
+
+test('outage beyond five minutes retains stop controls but does not replay old work',async t=>{
+ const h=fixture(),now=Date.now()
+ t.after(()=>h.db.close())
+ const stop=h.add(now-500000,{content:'全部停止',mentions:[]})
+ h.add(now-450000)
+ const gap=startupGap(h.runtime,now-600000)
+ t.after(()=>gap.stop())
+ const session={waitForReady:async()=>({ok:true})}
+ await gap.start({getSession:()=>session,getManagementHealth:()=>({status:'online'})})
+ assert.deepEqual(h.routed,[stop])
+})
