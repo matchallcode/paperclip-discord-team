@@ -105,3 +105,20 @@ class NativeApproval(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'codex_network_scope'):
                 run(self.root,'hi',{},None,None,**options)
         self.assertFalse(self.requests)
+
+    def test_ephemeral_requires_read_only_fresh_thread_and_confirmation(self):
+        from codex_native import run
+        for session,read_only in ((None,False),(SID,True)):
+            with self.assertRaisesRegex(ValueError,'codex_ephemeral_scope'):
+                run(self.root,'test',{},session,None,read_only=read_only,ephemeral=True)
+        for fields in ({},{'ephemeral':False}):
+            messages=[dict(id=1,result={}),dict(id=2,result=dict(thread=dict(id=SID,**fields),
+                cwd=str(self.root),approvalPolicy='never',approvalsReviewer='user',
+                model='model',sandbox=dict(type='readOnly',networkAccess=False)))]
+            proc=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b''.join(
+                (json.dumps(m)+'\n').encode() for m in messages)))
+            with self.assertRaisesRegex(RuntimeError,'codex_persistence_mismatch'):
+                _server(proc,self.root,'diff','model','medium',None,None,None,read_only=True,ephemeral=True)
+            sent=[json.loads(line) for line in proc.stdin.getvalue().splitlines()]
+            self.assertEqual(sent[-1]['method'],'thread/start')
+            self.assertIs(sent[-1]['params']['ephemeral'],True)
