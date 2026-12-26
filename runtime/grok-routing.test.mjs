@@ -141,3 +141,23 @@ test('both local authors recover Grok feedback only from the original Discord id
   h.bots.grok=bot
  }
 })
+
+test('a generic continuation cannot export the previous private native prompt',async t=>{
+ const {send,native,calls}=fixture(t)
+ const thread=native()
+ for(const roles of [['grok'],['codex','grok']]){
+  for(const text of ['继续','!continue','继续讨论'])assert.ok(!await send(text,thread,roles))
+ }
+ assert.deepEqual(calls,[])
+})
+
+test('explicit code review in a project thread is a lookup even though it contains code',async t=>{
+ const {send,native,ops,calls}=fixture(t)
+ const thread=native()
+ await send('检查参数边界',thread)
+ const row=await send('code review PR #42',thread)
+ assert.equal(row.d.build,false)
+ assert.equal(ops.at(-1).op,'grok-pr')
+ assert.equal(ops.at(-1).number,42)
+ assert.equal(calls.at(-1).cloud,false)
+})

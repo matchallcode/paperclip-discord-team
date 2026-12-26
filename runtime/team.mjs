@@ -248,6 +248,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    d.target?.multi&&nativeOwner(d,'codex',runtime.ownerFile)&&bind(d.target.alias,runtime.projectFile)===d.target.pin)
   const history=d.projectConsult?'':db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
    const h=JSON.parse(x.payload)
+   if(h.local)return ''
    return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
   }).join('\n').slice(-1500)
   const session=key=>id(row.message+':'+key)
@@ -847,6 +848,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(h.initiator!==m.author.id)return noop
    fixedRoles??=h.fixedRoles
    if(!roles.length)roles=(h.adaptive?.participants||h.roles).filter(enabled)
+   // A continuation cannot grant a new recipient access to a private native prompt.
+   if(again&&h.local&&roles.some(r=>!['codex','antigravity'].includes(r)))return noop
    text=again?'请根据本串前文继续原讨论，处理未解决的问题。原题：'+h.text.slice(-850):steer[1].trim()
   }
   if(!roles.length&&old&&JSON.parse(old.payload).local&&/^(?:继续|续聊|!continue)[\s：:]/.test(text))roles=JSON.parse(old.payload).roles
@@ -915,13 +918,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   // workspaceRequest. Resolve the same project and check its original owner.
   if(roles.includes('grok')&&old&&!current&&db.prepare(`select 1 from team_discussion where thread=?
     and (json_type(payload,'$.target.alias') is not null or json_type(payload,'$.local.alias') is not null) limit 1`).get(m.channelId))return noop
-  if(roles.includes('grok')&&(root||current)&&!/^本机团队\s/.test(text)&&
-     (!isBuild(text)||discussionOnly(text)||/^云端(?:实验|实测)[：:\s]/u.test(text))){
+  if(roles.includes('grok')&&(root||current)&&!/^本机团队\s/.test(text)){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
    const ref=roles.length===1&&(prLookup(text,aliases)??contextualPR(text,current?.alias))
    const alias=ref?.alias||projectMention(text,aliases)||current?.alias
-   if(alias){
+   if(alias&&(ref||!isBuild(text)||discussionOnly(text)||/^云端(?:实验|实测)[：:\s]/u.test(text))){
     if(!nativeOwner(scope,'codex',runtime.ownerFile)||m.editedTimestamp||m.edited_timestamp||
        fixedRoles||steer||replace||!numeric(m.id)||!root&&BigInt(m.id)<=BigInt(m.channelId))return noop
     let pin
