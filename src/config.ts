@@ -389,6 +389,9 @@ export function validateConfigDetailed(
     errors.push("reliability section is required");
   } else {
     const r = cfg.reliability;
+    if (r.idleDiscussionRescan !== undefined && typeof r.idleDiscussionRescan !== "boolean") {
+      errors.push("reliability.idleDiscussionRescan must be boolean");
+    }
     if (!Number.isInteger(r.pollIntervalMs) || r.pollIntervalMs < 100) {
       errors.push("reliability.pollIntervalMs must be an integer >= 100");
     }

@@ -117,7 +117,9 @@ test('restarting a remote follow edits its existing card with original start and
   async editMessage(r,t,mid,{content}){assert.equal(mid,id);messages[0]=content}
  }
  const open=()=>timeline(discord,'muse','thread','Muse',()=>false,{saved,commit:s=>{saved=structuredClone(s)}})
- await open()('已关联远端任务')
+ const first=open()
+ await first('已关联远端任务')
+ await first('远端运行已排队')
  assert.equal(saved?.mid,id)
  saved.start=1234567890
  const resumed=open()
@@ -125,5 +127,5 @@ test('restarting a remote follow edits its existing card with original start and
  assert.match(messages[0],/<t:1234567890:R>/)
  await resumed('已收到回复',true)
  assert.equal(messages.length,1)
- assert.match(messages[0],/1 · 已关联远端任务\n2 · 远端运行中\n3 · 已收到回复/)
+ assert.match(messages[0],/1 · 已关联远端任务\n2 · 远端运行已排队\n3 · 远端运行中\n4 · 已收到回复/)
 })

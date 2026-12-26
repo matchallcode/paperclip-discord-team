@@ -64,6 +64,8 @@ export interface ReliabilityConfig {
   maxSubtaskDepth?: number;
   stateDbPath: string;
   rescanEveryNTicks?: number;
+  /** Defer only idle legacy discussions between periodic full scans. */
+  idleDiscussionRescan?: boolean;
   maxRetryAttempts?: number;
 }
 

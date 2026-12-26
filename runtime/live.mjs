@@ -17,6 +17,9 @@ export function timeline(discord,role,thread,name,stopped,{saved,commit}={}){
   queue=queue.then(()=>push(label,final))
   return queue
  }
+ function checkpoint(){
+  if(rolling&&mid&&!stopped())commit?.({role,thread,mid,seq,start,lines:[...lines]})
+ }
  async function push(label,final){
   if(!label||label.length>110||redactText(label).redacted||/[\r\n`@<>]/.test(label))return
   lines.push(++seq+' · '+label)
@@ -26,6 +29,9 @@ export function timeline(discord,role,thread,name,stopped,{saved,commit}={}){
   if(stopped()&&!final)return
   const delay=1300-(Date.now()-last)
   if(!final&&!full&&delay>0){
+   // The upstream cursor can already be durable while Discord edits are
+   // debounced. Recover that label too, even when the process stops here.
+   try{checkpoint()}catch{}
    const expected=seq
    timer=setTimeout(()=>{
     queue=queue.then(()=>expected===seq&&!stopped()?flush(false,false):undefined)
@@ -41,7 +47,7 @@ export function timeline(discord,role,thread,name,stopped,{saved,commit}={}){
   try{
    if(mid)await discord.editMessage(role,thread,mid,{content})
    else if(!stopped())mid=(await discord.postMessage(role,thread,{content})).id
-   if(rolling&&mid&&!stopped())commit?.({role,thread,mid,seq,start,lines:[...lines]})
+   checkpoint()
   }catch{} // Progress is best-effort and cannot authorize or retry work.
   if(full){mid=undefined;last=0;lines.length=0}
  }
