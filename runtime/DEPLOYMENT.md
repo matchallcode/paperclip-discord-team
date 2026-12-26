@@ -54,3 +54,12 @@ OpenClaw 通过预先验证过主机密钥的 SSH 别名访问现有远端。远
 在 handoffs/<讨论串 ID>/ 双击启动器。Codex desktop 使用原线程深链，resume 使用 CLI。反重力 resume 按 UUID 恢复原会话。desktop 通过 ACP 回放原会话的工具记录，复制项目交接摘要到剪贴板，打开桌面应用，需手动粘贴并确认。不会写入桌面数据库。
 
 [反重力官方 Hub](https://antigravity.google/docs/cli/hub/) 可用本机浏览器查看 CLI 工作区，历史与桌面应用分开。hub 启动器只供本人按需运行。请勿分享带认证片段的本地链接。Hub 按上游规则信任打开的项目，不继承桥接进程的沙箱和审批。只打开可信工作区。结束后按 Ctrl+C。另见[官方会话导入文档](https://antigravity.google/docs/search/)。
+
+## OpenClaw 实时进度
+
+沿用经主机密钥校验的 SSH 和隔离的 `openclaw agent exec --json`。已验证 OpenClaw 2026.12.15。部署时同步更新 claw.py、team.mjs 和 live.mjs。仅在本次临时工作区启用诊断，退出后移除。保持服务器工具禁用，不读取主工作区、账号历史或频道配置。
+
+- 使用上游 `openclaw/plugin-sdk/diagnostic-runtime` 的 `onDiagnosticEvent` 订阅队列、运行阶段和会话状态。模型端点请求与传输状态来自 Node.js 原生诊断通道。收到响应头不代表模型执行成功。
+- 仅允许固定事件名和已验证的整数统计进入进度消息。原始诊断数据、请求头、工具参数与私有推理不会出现在进度中。每个远端进程最多写出 64 个进度事件，Discord 每 14 行分页。最终答复仍单独校验和发布。
+- 上游 SDK 未提供事件时，只显示实际收到的阶段。禁用服务器工具时不会显示真实文件或命令执行。最终 token 用量与桥接次数只在上游提供时显示。
+- 更新后等待网关输出 `Discord bridge started with team discussion.` 再发测试消息。启动期间没有形成讨论串的普通频道消息不会自动补发，重发前检查 SQLite 是否已有任务。

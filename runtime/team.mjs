@@ -1,4 +1,4 @@
-import {timeline,commandCards} from './live.mjs'
+import {timeline,commandCards,clawStream} from './live.mjs'
 import {workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
 import {preferences,describe} from './modelprefs.mjs'
 import {readFileSync,renameSync,lstatSync} from 'node:fs'
@@ -19,15 +19,26 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice){
+function run(role,text,session,choice,progress){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
   const p=spawn('/opt/homebrew/bin/python3',['-B',path],{env:{PATH:process.env.PATH,HOME:process.env.HOME,LANG:'en_US.UTF-8',SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN},stdio:['pipe','pipe','ignore'],timeout:1250000})
-  let out=''
-  p.stdout.on('data',d=>{out+=d;if(out.length>100000)p.kill()}).setEncoding('utf8')
+  let out='',invalid=false
+  const stream=role==='claw'?clawStream(progress):null
+  p.stdout.setEncoding('utf8').on('data',chunk=>{
+   try{
+    if(invalid)return
+    if(stream)return stream.write(chunk)
+    out+=chunk
+    if(out.length>100000)throw Error('oversize')
+   }catch{invalid=true;p.kill()}
+  })
   p.on('error',()=>resolve({error:'not_connected'}));p.stdin.on('error',()=>{})
-  p.on('close',()=>{try{resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
+  p.on('close',async code=>{try{
+   if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
+   if(stream)return resolve(await stream.finish())
+   resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
   p.stdin.end(JSON.stringify({role,text,session,choice}))
  })
 }
@@ -194,7 +205,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     await feeds.get(r)('正在请求成员回复')
    }
    const res=await enqueue('agent:'+r,()=>stopped()||d.adaptive&&
-     (d.adaptive.status!=='running'||Date.now()-d.adaptive.startedAt>=45*60*1000)?{error:'stopped'}:invoke(r,text,sid,d.models?.[r]))
+     (d.adaptive.status!=='running'||Date.now()-d.adaptive.startedAt>=45*60*1000)?{error:'stopped'}:invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label)))
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
    if(typeof res?.answer!=='string'||!res.answer.trim()||redactText(res.answer).redacted)

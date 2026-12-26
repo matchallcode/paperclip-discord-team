@@ -64,3 +64,53 @@ export function commandCards(discord){
  }
  return {ask,handle}
 }
+
+// Only map fixed SDK event codes. Never use model text or raw metadata as progress.
+const clawLabels=Object.freeze({
+ queued:'任务已入队',dequeued:'已从队列取出',runner_entered:'进入执行器',workspace:'准备工作区',
+ runtime_plugins:'准备运行时插件',before_agent_reply:'准备成员回复',model_resolution:'解析模型配置',
+ auth:'检查模型认证',context_engine:'初始化上下文引擎',attempt_dispatch:'分派本次请求',
+ context_assembled:'已组装上下文',turn_accepted:'已接收本轮请求',process_spawned:'已启动执行进程',
+ tool_execution_started:'开始执行工具',assistant_output_started:'开始生成回复',model_call_started:'进入模型调用',
+ idle:'会话空闲',processing:'会话处理中',waiting:'会话等待中',tool_error:'工具执行出错',tool_blocked:'工具被拦截',
+ isolated:'已校验隔离工作区',listening:'已订阅原生传输事件',started:'OpenClaw 已启动任务',model:'已发起模型端点请求',reply:'已收到模型端点响应头',
+ tool_start:'工具调用开始',tool_end:'工具调用结束',retry:'再次请求模型端点',
+ compaction:'正在压缩上下文',completed:'模型端点响应传输结束',failed:'模型端点传输失败'
+})
+export function clawStream(progress){
+ let buffer='',total=0,result,queue=Promise.resolve(),steps=0
+ function line(text){
+  if(!text.trim())return
+  const data=JSON.parse(text)
+  if(result||!data||Array.isArray(data)||typeof data!=='object')throw Error('invalid_stream')
+  if(Object.hasOwn(data,'progress')){
+   let label
+   if(data.progress==='usage'){
+    if(Object.keys(data).length!==5||![data.input,data.output,data.turns,data.bridgeCalls].every(n=>Number.isSafeInteger(n)&&n>=0&&n<1e9))return
+    label='模型回复 '+data.turns+' 轮 · 输入 '+data.input+' / 输出 '+data.output+' token · 桥接调用 '+data.bridgeCalls
+   }else{
+    if(typeof data.progress!=='string'||!Object.hasOwn(clawLabels,data.progress)||Object.keys(data).length!==1)return
+    label=clawLabels[data.progress]
+   }
+   if(++steps<=120)queue=queue.then(()=>progress?.(label)).catch(()=>{})
+   return
+  }
+  if(typeof data.answer==='string')result={answer:data.answer}
+  else if(typeof data.error==='string'&&/^[a-z_]{1,64}$/.test(data.error))result={error:data.error}
+  else throw Error('invalid_result')
+ }
+ return {
+  write(chunk){
+   total+=chunk.length
+   if(total>100000)throw Error('oversized_stream')
+   const parts=(buffer+chunk).split('\n')
+   buffer=parts.pop()
+   for(const part of parts)line(part)
+  },
+  async finish(){
+   line(buffer)
+   await queue
+   return result||{error:'unavailable'}
+  }
+ }
+}
