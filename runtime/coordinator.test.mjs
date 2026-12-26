@@ -113,3 +113,110 @@ test('human hold language and project-scoped offline instructions',async t=>{
  for(const text of ['仅限本地分析，不能上云','本任务不要调用云端 API，检查代码','No cloud please','不准外发','local only'])assert.equal(await api.classify('demo',text),null)
  assert.equal(calls,0)
 })
+
+function lockedSetup(t, {local=true, cloud=true, load, fetchImpl}={}){
+ const file=temp(t)+'/coordinator.json',db=new DatabaseSync(':memory:')
+ t.after(()=>db.close())
+ const settings={
+  cooldownMs:200,
+  ...(local?{local:{keychain:true,model:'local',baseUrl:'http://10.10.10.2:8000/v1'}}:{}),
+  ...(cloud?{cloud:{keychain:true,enabled:true,projects:['demo'],monthlyLimit:5,model:'demo'}}:{})
+ }
+ writeFileSync(file,JSON.stringify(settings),{mode:0o600})
+ let clock=Date.UTC(2026,11,1)
+ const lookups=[],calls=[]
+ const api=coordinatorFor(db,{file,now:()=>clock,
+  load:async name=>{lookups.push(name);return load(name)},
+  fetchImpl:async(url,o)=>{
+   calls.push([new URL(url).hostname,o.headers.Authorization])
+   return fetchImpl?fetchImpl(url,o):Response.json(reply)
+  }})
+ return {api,lookups,calls,advance:ms=>clock+=ms,file}
+}
+
+test('OpenAI Keychain unlock recovers without restart or failed-read billing',async t=>{
+ let key
+ const {api,lookups,calls,advance}=lockedSetup(t,{local:false,load:()=>{
+  if(!key)throw Error('locked')
+  return key
+ }})
+ assert.equal(await api.classify('demo','讨论一下'),null)
+ assert.match(api.status(),/云端钥匙串不可用/)
+ key='cloud-key'
+ advance(199)
+ assert.equal(await api.classify('demo','稍后重试'),null)
+ assert.deepEqual(lookups,['openai'])
+ assert.deepEqual(calls,[])
+ advance(1)
+ assert.equal((await api.classify('demo','再试'))?.source,'cloud')
+ assert.deepEqual(calls,[['api.openai.com','Bearer cloud-key']])
+ assert.match(api.status(),/云端备用.*1\/5/)
+ assert.doesNotMatch(api.status(),/不可用/)
+})
+
+test('Windows key failure never sends unauthenticated requests and falls back only when authorized',async t=>{
+ let windows=''
+ const {api,lookups,calls,advance}=lockedSetup(t,{load:n=>n==='windows'?windows:'cloud-key'})
+ assert.equal(await api.classify('private','讨论'),null)
+ assert.deepEqual(lookups,['windows'])
+ assert.equal((await api.classify('demo','讨论'))?.source,'cloud')
+ assert.match(api.status(),/本地钥匙串不可用/)
+ windows='wired-key'
+ advance(200)
+ assert.equal((await api.classify('demo','讨论'))?.source,'local')
+ assert.deepEqual(lookups,['windows','openai','windows'])
+ assert.deepEqual(calls,[['api.openai.com','Bearer cloud-key'],['10.10.10.2','Bearer wired-key']])
+ assert.match(api.status(),/本地推理/)
+ assert.doesNotMatch(api.status(),/不可用/)
+})
+
+test('cloud key outage cannot suppress local recovery or bypass independent cooldowns',async t=>{
+ let working=false
+ const {api,lookups,calls,advance}=lockedSetup(t,{
+  load:n=>n==='windows'?'wired-key':null,
+  fetchImpl:async(url,o)=>{
+   if(!working)throw Error('offline')
+   return Response.json(o.body?reply:{data:[{id:'local'}]})
+  }
+ })
+ assert.equal(await api.classify('demo','讨论'),null)
+ assert.match(api.status(),/云端钥匙串不可用/)
+ advance(199)
+ assert.equal(await api.classify('demo','讨论'),null)
+ assert.equal(calls.length,1)
+ working=true
+ advance(1)
+ assert.equal((await api.classify('demo','讨论'))?.source,'local')
+ assert.equal(calls.length,4)
+ assert.deepEqual(lookups,['windows','openai'])
+ assert.doesNotMatch(api.status(),/不可用/)
+})
+
+test('a rejected key is reread only after cooldown and never replays the billable request',async t=>{
+ let key='old'
+ const {api,advance,lookups,calls}=lockedSetup(t,{local:false,load:()=>key,
+  fetchImpl:async(url,o)=>o.headers.Authorization==='Bearer old'?new Response(null,{status:401}):Response.json(reply)})
+ assert.equal(await api.classify('demo','讨论'),null)
+ key='new'
+ advance(199)
+ assert.equal(await api.classify('demo','稍后'),null)
+ assert.equal(calls.length,1)
+ advance(1)
+ assert.equal((await api.classify('demo','新请求'))?.source,'cloud')
+ assert.deepEqual(lookups,['openai','openai'])
+ assert.deepEqual(calls,[['api.openai.com','Bearer old'],['api.openai.com','Bearer new']])
+ assert.match(api.status(),/云端备用.*2\/5/)
+})
+
+test('pending Keychain reads are single-flight and cannot outlive project permission',async t=>{
+ const key=Promise.withResolvers()
+ const {api,lookups,calls,file}=lockedSetup(t,{local:false,load:()=>key.promise})
+ const first=api.classify('demo','讨论')
+ assert.equal(await api.classify('demo','并发'),null)
+ assert.deepEqual(lookups,['openai'])
+ writeFileSync(file,'{}')
+ key.resolve('old-key')
+ assert.equal(await first,null)
+ assert.deepEqual(calls,[])
+ assert.match(api.status(),/未配置/)
+})

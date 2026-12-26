@@ -27,6 +27,12 @@ class GrokContext(TestCase):
             self.assertIn(value, result)
         self.assertNotIn('Never transmit', result)
 
+    def test_cloud_brief_returns_the_same_full_revision_identity(self):
+        with patch.object(ctx, 'api',side_effect=[self.info,[self.item],self.info]):
+            result = ctx.review({'number':14},None,self.profile)
+        self.assertEqual([result[k] for k in ('repo','number','head','base','count')],
+                         ['team/demo',14,'b'*40,'a'*40,1])
+
     def test_explicit_project_opt_in_before_network(self):
         with patch.object(ctx, 'api') as api:
             for flag in (None, False, 1, 'true'):

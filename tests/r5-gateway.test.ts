@@ -95,3 +95,24 @@ it.each([1006, 4014])("R5: close %i supersedes READY before recovery commits", c
     if (code === 4014) expect(supervisor.getManagementHealth().reconnectSuppressed).toBe(true);
     expect(backfills).toEqual([]);
   }));
+
+it("tracks new READY sessions without treating a successful RESUMED replay as a gap", () => {
+  const manager = new PendingManager();
+  const session = new DiscordGatewaySession({
+    role: "paperclip",
+    token: "offline",
+    hasMessageContentIntent: true,
+    createWebSocketManager: () => manager
+  });
+  session.start();
+  try {
+    manager.emit(E.Ready);
+    expect(session.readyGeneration).toBe(1);
+    manager.emit(E.Resumed);
+    expect(session.readyGeneration).toBe(1);
+    manager.emit(E.Ready);
+    expect(session.readyGeneration).toBe(2);
+  } finally {
+    session.stop();
+  }
+});

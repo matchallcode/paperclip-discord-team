@@ -28,6 +28,7 @@ function health(db,discord,names,t,scope,project){
     json_extract(payload,'$.parallelRead') AS parallel,
     json_extract(payload,'$.models') AS models,
     json_extract(payload,'$.sent') AS sent,
+    json_extract(payload,'$.remoteCalls') AS remoteCalls,
     json_extract(payload,'$.fail') AS fail
    FROM team_discussion WHERE thread=? AND json_valid(payload)
     AND json_extract(payload,'$.guild')=? AND json_extract(payload,'$.parent')=?
@@ -40,12 +41,15 @@ function health(db,discord,names,t,scope,project){
   const outcomes=new Map()
   for(const [key,value] of Object.entries(sent)){
    if(value!==true)continue
-   const match=/^(?:[0-9]+|parallel|criterion|decision):([a-z0-9]+)(?::[0-9]+)?$/.exec(key)
+   const match=/^(?:[0-9]+|parallel|criterion|decision|review):([a-z0-9]+)(?::[0-9]+)?$/.exec(key)
    if(match)outcomes.set(match[1],'已回复')
   }
   for(const key of Object.keys(fail)){
    const match=/^[0-9]+:([a-z0-9]+)$/.exec(key)
    if(match)outcomes.set(match[1],'调用失败')
+  }
+  if(row.state==='running')for(const call of Object.values(JSON.parse(row.remoteCalls||'{}'))){
+   if(call?.active)outcomes.set(call.role,call.recoveries?'续查原工单中':call.issueId?'跟踪原工单中':'等待工单回执')
   }
   if(row.parallel){
    for(const role of ['codex','antigravity']){

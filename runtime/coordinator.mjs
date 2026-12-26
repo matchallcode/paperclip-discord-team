@@ -5,6 +5,7 @@ import {promisify} from 'node:util'
 import {projects} from './workspace.mjs'
 import {createProvider} from './coordinator-api.mjs'
 const run=promisify(execFile)
+const wiredEndpoint=local=>typeof local.baseUrl==='string'&&/^http:\/\/10\.10\.10\.2:\d{1,5}\/v1$/.test(local.baseUrl)
 async function secret(name){
  const {stdout}=await run('/usr/bin/security',['find-generic-password','-a','coordinator',
   '-s','local.matchall.discordlab.'+name,'-w'],{timeout:4000,maxBuffer:2048})
@@ -26,7 +27,7 @@ function wiredFetch(url,opts){
 }
 
 // Private per-installation settings. Read on demand so key changes need no service restart.
-export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta.url),load=secret,fetchImpl=wiredFetch}={}){
+export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta.url),load=secret,fetchImpl=wiredFetch,now=Date.now}={}){
  let cached
  function current(){
   let config,version='off'
@@ -39,37 +40,34 @@ export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta
   return cached
  }
  function status(){
-  const {config,provider,fault}=current()
-  if(fault)return fault
+  const {config,provider}=current()
   const cloud=config.cloud?.enabled===true
   if(!cloud&&!config.local)return '原生直连 · 协调模型未配置'
-  const mode=provider?.status()||(config.local?'本地待命':'本地未配置')
+  const mode=provider?.status()||(config.local?(wiredEndpoint(config.local)?'本地待命':'本地配置无效'):'本地未配置')
   if(!cloud)return mode+' · 云备用关闭'
   let used=0
-  try{used=db.prepare('SELECT attempts FROM coordinator_usage WHERE month=?').get(new Date().toISOString().slice(0,7))?.attempts||0}catch{}
+  try{used=db.prepare('SELECT attempts FROM coordinator_usage WHERE month=?').get(new Date(now()).toISOString().slice(0,7))?.attempts||0}catch{}
   return mode+' · 云备用本月 '+used+'/'+config.cloud.monthlyLimit+' 次'
  }
  async function classify(alias,text){
+  if(typeof text!=='string')return null
   const entry=current(),{local,cloud}=entry.config
   const allowCloud=cloud?.enabled===true&&cloud.keychain===true&&Array.isArray(cloud.projects)&&cloud.projects.includes(alias)&&
    !/云|外传|外发|外部|联网|上传|发送|本地|本机|私密|保密|隐私|敏感|机密|cloud|network|upload|external|online|local|offline|private|confidential|sensitive|openai|api|secret|[{}<>]|=>/iu.test(text.normalize('NFKC').replace(/[\s\u200b-\u200f]/gu,''))
   if(!local&&!allowCloud)return null
   if(!entry.provider){
-   entry.open??=(async()=>{
-    const config={}
-    if(local){
-     if(!/^http:\/\/10\.10\.10\.2:\d{1,5}\/v1$/.test(local.baseUrl))throw Error('local_endpoint')
-     config.local={baseUrl:local.baseUrl,model:local.model,...(local.keychain===true?{apiKey:await load('windows')}:{})}
-    }
-    if(cloud?.enabled===true&&cloud.keychain===true){
-     config.cloud={enabled:true,model:cloud.model,monthlyLimit:cloud.monthlyLimit,apiKey:await load('openai').catch(()=>null)}
-     if(!config.cloud.apiKey)entry.fault='云端钥匙串不可用'
-    }
-    return createProvider({db,config,fetchImpl})
-   })()
-   try{entry.provider=await entry.open}catch{entry.fault='配置或钥匙串不可用';entry.open=null;return null}
+   const config={cooldownMs:entry.config.cooldownMs}
+   if(local){
+    if(!wiredEndpoint(local))return null
+    config.local={baseUrl:local.baseUrl,model:local.model,timeoutMs:local.timeoutMs,
+     ...(local.keychain===true?{getKey:()=>load('windows')}:{})}
+   }
+   if(cloud?.enabled===true&&cloud.keychain===true){
+    config.cloud={enabled:true,model:cloud.model,monthlyLimit:cloud.monthlyLimit,timeoutMs:cloud.timeoutMs,
+     getKey:()=>load('openai')}
+   }
+   entry.provider=createProvider({db,config,fetchImpl,now,isCurrent:()=>current()===entry})
   }
-  if(current()!==entry)return null
   const result=await entry.provider.classify(text,{allowCloud})
   return current()===entry?result:null
  }

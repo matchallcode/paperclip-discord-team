@@ -148,22 +148,27 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
    // copy internal candidate evidence, instructions, tool logs or ballots.
    const bound=x=>x?.multi===true&&x.alias===local.alias&&x.pin===local.pin
    if(!snowflake(message)||!bound(h.target)||typeof h.text!=='string')continue
+   // Joint review reports are only for this owner's local sessions. No
+   // project review materials are relayed through the cloud consultation path.
+   const joint=!teamOnly&&h.projectConsult?.teamReview===true&&!h.repo&&!h.development
+   if(h.projectConsult?.teamReview&&!joint)continue
    const parallel=h.parallelRead===true&&!h.repo&&!h.development&&
      ['codex','antigravity'].every(r=>h.roles?.includes(r))
    const reviewed=bound(h.repo)&&h.development?.approvedBy===initiator&&
      h.development.status==='passed'&&h.development.result?.ok===true
    const planning=(h.planningOnly===true||h.projectConsult&&h.roles?.includes('grok'))&&!h.repo&&!h.development
-   if(!parallel&&!reviewed&&!planning)continue
+   if(!joint&&!parallel&&!reviewed&&!planning)continue
    for(const [key,sent] of Object.entries(h.sent||{})){
     if(sent!==true)continue
-    const match=parallel?/^parallel:(codex|antigravity)$/.exec(key):
+    const match=joint?/^review:(codex|antigravity|grok)$/.exec(key):parallel?/^parallel:(codex|antigravity)$/.exec(key):
      reviewed?/^decision:(claw|muse|dot|dot2|grok):(\d+)$/.exec(key):
      /^\d+:(codex|antigravity|claw|muse|dot|dot2|grok)$/.exec(key)
     if(!match)continue
     const role=match[1],bot=config.bots[role],receipts=receiptIds(h,key)
-    if(!parallel&&!h.adaptive?.participants?.includes(role))continue
+    if(joint&&!h.roles?.includes(role))continue
+    if(!joint&&!parallel&&!h.adaptive?.participants?.includes(role))continue
     if(reviewed&&Number(match[2])!==h.moduleReview?.attempt)continue
-    if(planning&&!h.adaptive?.posts?.[key]?.body?.startsWith('**观点**'))continue
+    if(!joint&&planning&&!h.adaptive?.posts?.[key]?.body?.startsWith('**观点**'))continue
     if(!bot||bot.enabled===false||!snowflake(bot.botUserId)||!receipts.length||!receipts.every(snowflake)){
      missing++;continue
     }

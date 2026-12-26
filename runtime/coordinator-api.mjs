@@ -53,6 +53,7 @@ async function request(fetchImpl,base,provider,text){
  }
  async function run(){
   const res=await fetchImpl(base+(text?'/chat/completions':'/models'),options)
+  if(res.status===401||res.status===403)throw Error('credential_rejected')
   if(res.status!==200||res.redirected||!res.body)throw Error('network')
   const chunks=[]
   let size=0
@@ -80,27 +81,43 @@ async function request(fetchImpl,base,provider,text){
  }finally{clearTimeout(timer);controller.abort()}
 }
 
-export function createProvider({db,config={},fetchImpl=fetch,now=Date.now}={}){
+// Cached separately per endpoint. A locked Keychain must not become either a
+// permanent failure or an anonymous request. Only retry on later user demand.
+function credentials(settings,now,pause){
+ let key,after=0
+ return {
+  async read(){
+   if(!settings.getKey)return settings
+   if(now()<after)return null
+   if(!key){
+    try{key=await settings.getKey()}catch{}
+    if(!validKey(key)){key=undefined;after=now()+pause;return null}
+   }
+   return {...settings,apiKey:key}
+  },
+  rejected(err){if(err?.message==='credential_rejected')key=undefined}
+ }
+}
+
+export function createProvider({db,config={},fetchImpl=fetch,now=Date.now,isCurrent=()=>true}={}){
  const local=config?.local,cloud=config?.cloud,base=localURL(local)
- const enabled=cloud?.enabled===true&&validKey(cloud.apiKey)&&validModel(cloud.model)&&
+ const enabled=cloud?.enabled===true&&(validKey(cloud.apiKey)||typeof cloud.getKey==='function')&&validModel(cloud.model)&&
   Number.isSafeInteger(cloud.monthlyLimit)&&cloud.monthlyLimit>0&&!!db
  const pause=Number.isSafeInteger(config?.cooldownMs)&&config.cooldownMs>0?config.cooldownMs:60000
- let retry=0,probing=false,busy=false,cloudRetry=0
+ let retry=0,busy=false,cloudRetry=0
+ const wired=credentials(local,now,pause),backup=credentials(cloud,now,pause)
  let state=base?'本地待命':local?'本地配置无效':'本地未配置'
  async function ready(){
-  if(!base||probing||now()<retry)return false
-  if(!retry)return true
-  probing=true
-  try{
+  const auth=await wired.read()
+  if(!auth||!isCurrent())return null
+  if(retry){
    // Demand-driven recovery. Neither probe contains user data.
-   await request(fetchImpl,base,local)
-   await request(fetchImpl,base,local)
+   await request(fetchImpl,base,auth)
+   if(!isCurrent())return null
+   await request(fetchImpl,base,auth)
    retry=0
-   return true
-  }catch{
-   retry=now()+pause
-   return false
-  }finally{probing=false}
+  }
+  return auth
  }
 
  async function classify(raw,{allowCloud=false}={}){
@@ -109,27 +126,42 @@ export function createProvider({db,config={},fetchImpl=fetch,now=Date.now}={}){
   if(clean.redacted||/-----BEGIN|\b(?:password|api[_ -]?key|token|secret)\s*[:=]|(?:密码|密钥|验证码)[:：]/i.test(raw))return null
   busy=true
   try{
-   if(await ready()){
+   let warning=''
+   if(base&&now()>=retry){
     try{
-     const answer=await request(fetchImpl,base,local,clean.text)
-     state='本地推理'
-     return answer
-    }catch{
+     const auth=await ready()
+     if(!isCurrent())return null
+     if(auth){
+      const answer=await request(fetchImpl,base,auth,clean.text)
+      state='本地推理'
+      return answer
+     }
+     state=warning='本地钥匙串不可用'
+    }catch(err){
+     wired.rejected(err)
      retry=now()+pause
      state='本地暂不可用'
     }
    }
    if(!enabled||allowCloud!==true||now()<cloudRetry||raw.length>600||
       /[\r\n`@]|https?:\/\/|\/Users\/|[a-z]:\\|<#[0-9]+>/i.test(raw))return null
+   if(!isCurrent())return null
+   const auth=await backup.read()
+   if(!isCurrent())return null
+   if(!auth){
+    state=[warning,'云端钥匙串不可用'].filter(Boolean).join(' · ')
+    return null
+   }
    if(!reservation(db,cloud.monthlyLimit,now())){
     state='云端额度或计量不可用'
     return null
    }
    try{
-    const answer=await request(fetchImpl,'https://api.openai.com/v1',cloud,clean.text)
-    state='云端备用'
+    const answer=await request(fetchImpl,'https://api.openai.com/v1',auth,clean.text)
+    state=[warning,'云端备用'].filter(Boolean).join(' · ')
     return answer
-   }catch{
+   }catch(err){
+    backup.rejected(err)
     cloudRetry=now()+pause
     state='云端暂不可用'
     return null

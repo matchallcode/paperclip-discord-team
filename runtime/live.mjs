@@ -104,7 +104,7 @@ const remoteLabels=Object.freeze({
  retry:'远端查询暂时失败，稍后重试',blocked:'任务已阻塞或取消',timeout:'等待远端完成超时'
 })
 const issueId=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
-export function clawStream(progress,role='claw'){
+export function clawStream(progress,role='claw',onIssue){
  const remote=['muse','dot','dot2','grok'].includes(role)
  if(!remote&&role!=='claw')throw Error('invalid_role')
  const labels=remote?remoteLabels:clawLabels
@@ -114,9 +114,10 @@ export function clawStream(progress,role='claw'){
   if(!text.trim())return
   const data=JSON.parse(text)
   if(result||!data||Array.isArray(data)||typeof data!=='object')throw Error('invalid_stream')
-  if(role==='muse'&&data.pending===true){
+  if(remote&&data.pending===true){
    if(pending||Object.keys(data).length!==2||!issueId(data.issueId))throw Error('invalid_pending')
    pending=data.issueId
+   onIssue?.(pending)
    return
   }
   if(Object.hasOwn(data,'progress')){
@@ -138,8 +139,14 @@ export function clawStream(progress,role='claw'){
      (!issueId(data.issueId)||pending&&pending!==data.issueId))throw Error('invalid_issue')
   if(typeof data.answer==='string')result={answer:data.answer}
   else if(typeof data.error==='string'&&/^[a-z_]{1,64}$/.test(data.error))result={error:data.error}
+  else if(remote&&typeof data.error==='string'&&data.error.startsWith((role==='dot2'?'dot':role)+'_')){
+   if(/^(?:dot|muse|grok)_http_[1-5]\d\d$/.test(data.error))result={error:data.error}
+   else if(/^(?:dot|muse|grok)_(?:TimeoutError|URLError|ConnectionError|ConnectionResetError)$/.test(data.error))
+    result={error:data.error.split('_')[0]+(data.error.endsWith('_TimeoutError')?'_timeout':'_unavailable')}
+   else throw Error('invalid_result')
+  }
   else throw Error('invalid_result')
-  if(remote&&data.issueId)result.issueId=data.issueId
+  if(remote&&(data.issueId||pending))result.issueId=data.issueId||pending
  }
  return {
   write(chunk){

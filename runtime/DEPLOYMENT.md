@@ -394,3 +394,9 @@ arbitrary backlog or interrupted side effects.
 4. 仅在获准分享审查材料的 `team-projects.json` 项目条目中配置 `"grokReview": true`，用真实成员提及发送「@Grok 审查 demo PR #123」。读取绑定仓库的完整文本差异，核对前后提交、增删行数、文件数及敏感信息。上限 100 文件、1700 行改动、3400 字符的完整材料。超限、二进制、缺失或敏感材料整单拒绝，可由本机作者完整审查。不得声称云端执行了本机测试。
 5. 发送「停止」撤销当前运行。操作者会话委托给同机受信任的 `../dotpc/admin.mjs`（导出 `login()` 和 `call(path,method,body)`，后者返回含 `value` 的响应），只按绑定和 expectedRunId 停止。缺少操作者模块时报告远端未知。Paperclip 收回任务权限不保证 Grok 云端全部停止。若出现恢复锁，请先在 Grok 确认实际工作已停，再从 Paperclip Runtime 解除并重新验证连接。未知投递不可盲目重发。
 6. 用锁文件安装依赖，保留 `patches/@discordjs__ws@2.0.4.patch`。此补丁处理 TLS 握手期间销毁连接的迟到事件。升级 SDK 后用 `node --test tests/gateway-handshake.test.mjs` 复验，再判断能否移除。
+
+### Recovery and independent PR reviews
+
+- For a joint review, mention Codex and Antigravity, optionally Grok, and send `审查 project-name PR #42` or `审查 PR #42` in a bound thread. The bridge pins both revisions, checks them again before announcing receipt, and never interprets receipt as merge approval. Each local reviewer uses the existing repository snapshot and batch reader. Reports disclose unavailable material. Grok receives only an approved, complete small patch. Other cloud roles have no implied repository grant.
+- A 20-minute provider poll now continues on the same issue. Use `状态` or `停止` in the thread. For a paused legacy timeout use `继续跟踪` to look up the original issue. Never recreate a missing receipt as a new task. An upstream cancellation may still require operator inspection.
+- Restart recovery waits for Discord REST reconciliation. A fresh READY triggers another scan. RESUMED uses Discord replay. If reconciliation stalls, check channel access before restarting workers. Deploy the rebuilt discord-client.js together with gap.mjs and the new runtime modules. Keep the existing database, project files and Keychain records.

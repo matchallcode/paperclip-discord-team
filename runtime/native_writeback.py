@@ -148,9 +148,11 @@ def _write(root,thread,message,d):
         return status
 
 
-def poll(root,limit=2,by_thread=None):
+def poll(root,limit=2,by_thread=None,sessions=None):
     """Return this tick's attempts plus optional outstanding per-thread counts."""
     counts={}
+    if sessions is not None:
+        sessions.clear()
     if by_thread is not None:
         by_thread.clear()
     def tally(thread,status):
@@ -164,6 +166,7 @@ def poll(root,limit=2,by_thread=None):
             WHERE state='done' AND json_extract(payload,'$.development.result.events.fork')=1
             AND json_extract(payload,'$.local.role')='codex' ORDER BY at,rowid""").fetchall()
         ready=[]
+        waiting=set()
         for message,thread,at in rows:
             if not all(isinstance(x,str) and re.fullmatch('[0-9]{17,20}',x) for x in (message,thread)):
                 continue
@@ -173,15 +176,29 @@ def poll(root,limit=2,by_thread=None):
                 if not row:
                     continue
                 d=json.loads(row[0])
-                _scope(root,thread,d)
+                cwd,sid=_scope(root,thread,d)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 continue
             try:
-                status,due=_receipt(_directory(root,thread),message)
-                if due<=time.time():
-                    ready.append((due or float(at)/1000,thread,message,d,status))
-                else:
-                    tally(thread,status)
+                folder=_directory(root,thread)
+                status,due=_receipt(folder,message)
+                pending=status in ('pending','busy','unavailable')
+                if sessions is not None and (thread,sid,cwd) not in sessions:
+                    index=folder/('pending-'+sid+'.jsonl')
+                    try:
+                        if pending or index.lstat().st_size:
+                            sessions.add((thread,sid,cwd))
+                    except OSError:
+                        # A missing index does not affect the delivery receipt.
+                        pass
+                # Only the oldest outstanding reply in each session is eligible.
+                # Claim that position even in cooldown or before a new busy ACK.
+                if pending and sid not in waiting:
+                    waiting.add(sid)
+                    if due<=time.time():
+                        ready.append((due or float(at)/1000,thread,message,d,status))
+                        continue
+                tally(thread,status)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
                 tally(thread,'uncertain')
         # Previously, two persistently locked early rows could consume

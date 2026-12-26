@@ -209,4 +209,4 @@ if __name__=='__main__':
         out=main(request)
     except (Stop,Refused) as e:out=dict(ok=False,ciRetry=is_ci(str(e)),error=str(e) if re.fullmatch('[a-zA-Z0-9_]{1,90}',str(e)) else 'blocked')
     except Exception as e:out=dict(ok=False,error=type(e).__name__+'_'+str(__import__('traceback').extract_tb(e.__traceback__)[-1].lineno))
-    print(json.dumps(out),flush=True)
+    print(json.dumps(out,ensure_ascii=False),flush=True)

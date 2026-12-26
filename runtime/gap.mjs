@@ -1,5 +1,5 @@
-// Gateway RESUME owns normal reconnects. A process restart has no Discord
-// session to resume. Read the configured parent and eligible discussions.
+// RESUMED replays the Discord session. On a fresh READY (including after a
+// restart), reconcile the configured parent and eligible discussions via REST.
 import {RequestMethod} from '@discordjs/rest'
 import {Routes} from 'discord-api-types/v10'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
@@ -25,7 +25,14 @@ function plain(raw,afterMs,readyMs,project=false){
     inRecoveryWindow(Date.parse(raw.timestamp),afterMs,readyMs)
 }
 
-export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,routeStop=false){
+// Do not let a stop that was timely on the first scan expire while REST
+// retries. Never extend the window for work, approvals or other controls.
+function plainStop(raw,afterMs,readyMs){
+  const created=Date.parse(raw.timestamp)
+  return created<=readyMs&&plain(raw,Math.max(afterMs,created-300000),created)
+}
+
+export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,routeStop=false,stopAfter=afterMs){
   const {config,discord,coordinator,store:{db}}=runtime
   const {guildId,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
   const role='paperclip'
@@ -34,9 +41,7 @@ export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,rou
   // before passing it through the very same normalizer as Gateway events.
   const channel=await discord.request(role,RequestMethod.Get,Routes.channel(parent))
   if(channel.id!==parent||channel.guild_id!==guildId||channel.type!==0)throw Error('gap_parent')
-  const page=await discord.request(role,RequestMethod.Get,Routes.channelMessages(parent),
-    {query:new URLSearchParams({limit:'100'})})
-  if(!Array.isArray(page)||page.length>100)throw Error('gap_page')
+  const page=await recentPage(discord,parent,stopAfter,closed)
   const pending=[]
   let stop=0n
   for(const raw of page){
@@ -48,11 +53,11 @@ export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,rou
     const {roles,text}=parse(message,config.bots)
     // A later stop also supersedes work the live router never saw.
     if(/^(?:!stop\s+all|全部停止|停止全部)[！!。]?$/i.test(text)&&BigInt(raw.id)>stop)stop=BigInt(raw.id)
-    if(!plain(raw,afterMs,readyMs))continue
-    if(routeStop&&!raw.mentions.length&&BigInt(raw.id)===stop){
+    if(routeStop&&!raw.mentions.length&&BigInt(raw.id)===stop&&plainStop(raw,stopAfter,readyMs)){
       pending.push(message)
       continue
     }
+    if(!plain(raw,afterMs,readyMs))continue
     if(!roles.length||!text||/<[@#]/.test(text)||controls.test(text.replace(/^[\[【][^\]】]+[\]】]\s*/,'').normalize('NFKC')))continue
     pending.push(message)
   }
@@ -127,7 +132,7 @@ function projectRequest(raw,config,d,start,end){
   return {message,queue:!!queue}
 }
 
-async function recentThreadPage(discord,t,afterMs,closed){
+async function recentPage(discord,t,afterMs,closed){
   // Busy team threads can emit more than 100 progress events during startup.
   // Walk backwards; never dispatch a retry from a partial read of the window.
   const messages=[]
@@ -147,7 +152,7 @@ async function recentThreadPage(discord,t,afterMs,closed){
   throw Error('gap_thread_limit')
 }
 
-export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,rows=threadRows(runtime)){
+export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,rows=threadRows(runtime),stopAfter=afterMs){
   const {config,discord,coordinator,store:{db}}=runtime
   const {guildId,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
   const role='paperclip'
@@ -167,11 +172,14 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
     try{
       const channel=await discord.request(role,RequestMethod.Get,Routes.channel(t))
       if(channel.id!==t||channel.guild_id!==guildId||channel.parent_id!==parent||
-         ![11,12].includes(channel.type)||channel.thread_metadata?.archived!==false||channel.thread_metadata.locked)continue
-      page=await recentThreadPage(discord,t,afterMs,closed)
+         ![11,12].includes(channel.type)||channel.thread_metadata?.archived!==false||channel.thread_metadata.locked){
+        if(current.get(t)?.state==='running')failures++
+        continue
+      }
+      page=await recentPage(discord,t,stopAfter,closed)
     }catch(err){
-      // Removed channels must not prevent recovery of another conversation.
-      if(![403,404].includes(err?.status))failures++
+      // Ignore removed, inactive channels, but do not resume a running job blind.
+      if(![403,404].includes(err?.status)||current.get(t)?.state==='running')failures++
       continue
     }
     // An owner correction or edit supersedes an earlier retry, even if the
@@ -184,7 +192,7 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
          BigInt(raw.id)<=BigInt(row.message))continue
       if(project)ownerPage.push(raw)
       if(!latest||BigInt(raw.id)>BigInt(latest.id))latest=raw
-      if(plain(raw,afterMs,readyMs)&&raw.mentions.length===0&&threadStop.test(raw.content.trim())&&
+      if(plainStop(raw,stopAfter,readyMs)&&raw.mentions.length===0&&threadStop.test(raw.content.trim())&&
          (!stop||BigInt(raw.id)>BigInt(stop.id)))stop=raw
     }
     // Only an explicit queue suffix may accompany a fresh owner request.
@@ -216,7 +224,7 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
       }
     }
     const raw=stop||latest
-    if(!raw||!plain(raw,Math.max(afterMs,Date.now()-300000),readyMs)||raw.mentions.length||closed()||
+    if(!raw||(!stop&&!plain(raw,Math.max(afterMs,Date.now()-300000),readyMs))||raw.mentions.length||closed()||
        Date.parse(raw.timestamp)<row.at||seen.get(raw.id,raw.id))continue
     const live=current.get(t)
     if(live?.message!==row.message||live.state!==row.state||live.payload!==row.payload||!recoverable(row,d,Date.now()))continue
@@ -248,36 +256,51 @@ export function startupGap(runtime,bootMs){
   // Snapshot before runCliStart connects. Never reschedule live arrivals.
   const running=new Map(db.prepare("select message,payload from team_discussion where state='running'").all()
     .map(row=>[row.message,row.payload]))
-  const rows=threadRows(runtime)
-  let closed=false,timer,complete=false,attempts=0
+  let checkpoint=Number.isSafeInteger(last)&&last>=0&&last<=bootMs?last:bootMs
+  let closed=false,timer,complete=false,scannedSession,scannedGeneration,stopAfter,failures=0
+  // Only advance past an outage after REST has successfully reconciled it.
+  // Keep scanning after failures; a retry count is not evidence of no stop.
   function resume(){
-    complete=true
-    rows.length=0
     runtime.resumeTeam?.(running)
+    complete=true
     running.clear()
   }
   async function tick(supervisor){
+    clearTimeout(timer)
     try{
       const session=supervisor.getSession('paperclip')
-      if(!session||supervisor.getManagementHealth().status!=='online')return
-      if(!complete){
-        if(!(await session.waitForReady(60000)).ok||closed||session!==supervisor.getSession('paperclip'))return
+      if(closed||!session||supervisor.getManagementHealth().status!=='online')return
+      if(session!==scannedSession||session.readyGeneration!==scannedGeneration){
+        if(!(await session.waitForReady(60000)).ok)return
+        const generation=session.readyGeneration
+        const interrupted=()=>closed||session!==supervisor.getSession('paperclip')||
+          generation!==session.readyGeneration||supervisor.getManagementHealth().status!=='online'
+        if(interrupted())return
         const ready=Date.now()
-        const after=Math.max(ready-300000,Number.isSafeInteger(last)&&last>=0&&last<=bootMs?last:bootMs)
-        const interrupted=()=>closed||session!==supervisor.getSession('paperclip')
-        const count=await recoverParent(runtime,after,ready,interrupted,true)
+        const after=Math.max(ready-300000,Math.min(checkpoint,ready))
+        // Include conversations started after boot, but never re-schedule
+        // live work; only the original startup snapshot can be resumed.
+        stopAfter??=Math.min(checkpoint,ready)
+        const rows=threadRows(runtime)
+        const count=await recoverParent(runtime,after,ready,interrupted,true,stopAfter)
         if(interrupted())return
-        const threads=await recoverThreads(runtime,after,ready,interrupted,rows)
+        const threads=await recoverThreads(runtime,after,ready,interrupted,rows,stopAfter)
         if(interrupted())return
-        resume()
+        if(!complete)resume()
         console.log('startup_parent_gap recovered='+count+' thread_controls='+threads)
         mark.run(ready,key)
-      }else mark.run(Date.now(),key)
-    }catch{
-      if(!closed){
-        if(!complete&&++attempts>=3)resume()
-        console.warn('startup_parent_gap unavailable')
+        checkpoint=ready
+        failures=0
+        stopAfter=undefined
+        scannedSession=session
+        scannedGeneration=generation
+      }else{
+        const now=Date.now()
+        mark.run(now,key)
+        checkpoint=now
       }
+    }catch{
+      if(!closed&&failures++%20===0)console.warn('startup_parent_gap unavailable; recovery deferred')
     }finally{
       if(!closed)timer=setTimeout(tick,15000,supervisor).unref()
     }

@@ -2,7 +2,7 @@
 import re
 
 from execute import check
-from github_context import _identity, _origin, _usable
+from github_context import _identity, _origin, _usable, resolve_pr
 from gitops import api
 from review_context import _path, _visible
 
@@ -32,18 +32,9 @@ def review(q, cwd, profile):
     check(profile and profile.get('grokReview') is True, 'grok_pr_disabled')
     repo = _origin(cwd)
     check(repo == profile.get('repo'), 'grok_pr_origin')
-    route = 'repos/' + repo + '/pulls'
-    number = q['number']
-    if number is None:
-        for state in ('open', 'all'):
-            recent = api(route + '?state=' + state + '&sort=created&direction=desc&per_page=1')
-            if recent:
-                number = recent[0]['number']
-                break
-    check(type(number) is int and 0 < number <= 2147483647, 'grok_pr_number')
-    route += '/' + str(number)
-    info = api(route)
-    identity = _identity(info, repo, number)
+    requested = q['number']
+    check(requested is None or type(requested) is int and 0 < requested <= 2147483647, 'grok_pr_number')
+    route, number, info, identity = resolve_pr(repo, requested, api)
     head, base, state, count = identity
     check(0 < count <= 100 and info['additions'] + info['deletions'] <= 1700, 'grok_pr_size')
     files = api(route + '/files?per_page=100')
@@ -56,4 +47,4 @@ def review(q, cwd, profile):
              + '\n'.join(map(_patch, files)))
     check(len(brief) <= 3400, 'grok_pr_size')
     check(_origin(cwd) == repo and _identity(api(route), repo, number) == identity, 'grok_pr_changed')
-    return dict(ok=True, brief=brief)
+    return dict(ok=True, brief=brief, repo=repo, number=number, head=head, base=base, count=count)

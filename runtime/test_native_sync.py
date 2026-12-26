@@ -51,7 +51,7 @@ class NativeSync(TestCase):
         first=self.pair[0]
         second='123456789012345679'
         other=(second,*self.pair[1:4],'tag2')
-        def writeback(root,*,limit,by_thread):
+        def writeback(root,*,limit,by_thread,sessions):
             self.assertEqual(limit,1)
             by_thread[first]=dict(busy=1)
             return dict(busy=1)

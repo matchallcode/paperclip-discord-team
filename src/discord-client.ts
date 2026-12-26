@@ -1203,6 +1203,13 @@ export class DiscordGatewaySession {
   private stopped = false;
   private epoch = 0;
   private reconnectAttempt = 0;
+  // A fresh READY may reuse this session object after Discord invalidates its
+  // resume token. Unlike RESUMED, READY does not replay the missed messages.
+  private generation = 0;
+  get readyGeneration(): number {
+    return this.generation;
+  }
+
   private readyState: "idle" | "pending" | "ready" | "failed" = "idle";
   private readyResult: GatewayReadyResult | null = null;
 
@@ -1229,6 +1236,7 @@ export class DiscordGatewaySession {
 
   private settleReady(expectedEpoch: number, event: "ready" | "resumed"): void {
     if (this.stopped || expectedEpoch !== this.epoch) return;
+    if (event === "ready") this.generation++;
     this.readyState = "ready";
     const result: GatewayReadyResult = { ok: true, event };
     this.readyResult = result;

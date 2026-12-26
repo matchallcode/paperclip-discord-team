@@ -15,7 +15,7 @@ import native_writeback as wb
 from sync_legacy import _directory, _save
 
 
-def _pending(scope, sid, cwd):
+def _pending(scope, sid, cwd, threads=None):
     # Use the approved bridge ledger, never enumerate arbitrary handoff files.
     uri = (sync.ROOT/'discord.sqlite').as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True, timeout=.4)) as db:
@@ -31,6 +31,9 @@ def _pending(scope, sid, cwd):
                 d=json.loads(payload)
                 if wb._scope(sync.ROOT, thread, d) != (cwd,sid):
                     continue
+                if threads is not None:
+                    # Keep the scope after the final ACK so we can retire its index.
+                    threads.add(thread)
                 target = _directory(sync.ROOT, thread)
                 receipt = target / ('codex-fork-'+msg+'.json')
                 path = receipt.with_suffix('.txt')
@@ -82,8 +85,8 @@ def context(data):
     if not cwd.is_absolute() or str(cwd) != data['cwd']:
         return
     matches = [p for p in sync.pairs(scope) if p[3]['codex']==sid and p[1]==cwd]
-    pending = list(_pending(scope,sid,cwd))
-    threads = {p[0] for p in matches + pending}
+    threads = {p[0] for p in matches}
+    pending = list(_pending(scope,sid,cwd,threads))
     if len(threads) != 1 or len(matches)>1 or sync.owner()!=scope:
         return
     target = _directory(sync.ROOT, threads.pop())
