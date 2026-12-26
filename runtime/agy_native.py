@@ -272,6 +272,10 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
             (on_created is not None and (not callable(on_created) or session is not None
                                          or not (desktop or read_only or owner_tools)))):
         raise AgyError('desktop_binding_required')
+    if desktop and session and owner_tools:
+        from desktop_sidecar import SOCKET,turn
+        if SOCKET.exists() and subprocess.run(['/usr/bin/pgrep','-x','Antigravity'],stdout=subprocess.DEVNULL).returncode==0:
+            return turn(cwd,session,prompt,target,event)
     with (desktop_guard(Path(__file__).resolve().parent) if desktop else nullcontext()):
         binary = _binary() if desktop else None
         with _client(cwd, session, event, None if read_only else permission, binary=binary,

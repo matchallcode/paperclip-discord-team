@@ -145,7 +145,7 @@ def _open_desktop(root, cwd, thread, sid):
         if binding(root, cwd, thread, sid) != (sid, True):
             raise ValueError('stale_handoff')
         subprocess.run(['/usr/bin/pbcopy'], input=sid, text=True, check=True)
-        print('已复制原桌面会话 ID，请在应用中按 Command+K 粘贴。切回 Discord 前需退出应用。', flush=True)
+        print('已复制原桌面会话 ID，请在应用中按 Command+K 粘贴。启用桌面 Sidecar 后可直接在原串续聊，未启用时需退出应用。', flush=True)
         # Hold the shared guard across LaunchServices startup and App lifetime.
         subprocess.run(['/usr/bin/open', '-W', '-a', 'Antigravity'], check=True)
 

@@ -11,7 +11,7 @@ async function fixture(t,role='antigravity',many=false){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'pdt-transport-')))
  t.after(()=>rmSync(dir,{recursive:true,force:true}))
  const file=name=>join(dir,name)
- for(const name of ['execute.py','workspace.py','model-catalog.json'])
+ for(const name of ['execute.py','workspace.py','desktop_sidecar.py','model-catalog.json'])
   copyFileSync(new URL(name,import.meta.url),file(name))
  const source=readFileSync(new URL('launch.mjs',import.meta.url),'utf8')
  writeFileSync(file('launch.mjs'),process.platform==='darwin'?source:source.replace('/opt/homebrew/bin/python3','/usr/bin/python3'))

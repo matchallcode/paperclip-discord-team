@@ -74,7 +74,10 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         if read_only:
             for feature in ('hooks','plugins','apps','shell_tool','unified_exec','memories','multi_agent'):
                 args+=['--disable',feature]
-    with subprocess.Popen(args,cwd=root,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+    # Some launchd sessions stall on getcwd before the first RPC in Documents.
+    # The official thread/start or resume sets and verifies the actual project.
+    bootstrap=Path.home() if owner_tools and root.is_relative_to(Path.home()/'Documents') else root
+    with subprocess.Popen(args,cwd=bootstrap,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
         timer=threading.Timer(1800,proc.kill)
         timer.daemon=True
