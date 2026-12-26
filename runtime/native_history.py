@@ -4,13 +4,16 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import threading
+from urllib.parse import unquote, urlsplit
 
 import codex_native
 import desktop_sidecar
 import desktop_transcript as transcript
-from gitops import SENSITIVE
+from exploration import _safe
+from gitops import SENSITIVE, Refused, public_text, source_path
 
 
 _OWNER = 'Use your native Mac tools directly'
@@ -18,7 +21,67 @@ _SKIP = (_OWNER, 'PDT', 'Run only commands needed for the approved request',
          'Work only in this approved project', 'Use native file tools for directory listings')
 
 
-def _exchange(sid, key, request, answer, cwd):
+_IMAGES = {'.png':b'\x89PNG\r\n\x1a\n', '.jpg':b'\xff\xd8\xff', '.jpeg':b'\xff\xd8\xff',
+           '.gif':b'GIF8', '.webp':b'RIFF'}
+_LINK = re.compile(r'!?\[[^\]\n]{0,160}\]\(([^()\n]{1,1024})\)')
+_MAX_FILES = 4
+
+
+def _attachment(cwd, raw, image, budget):
+    """Reference a bounded, local project file. No remote fetches or binary exports."""
+    if not isinstance(raw,str) or not 0<len(raw)<=1024 or any(ord(c)<32 for c in raw):
+        raise ValueError()
+    if raw.startswith('file:///'):
+        uri=urlsplit(raw)
+        if uri.netloc or uri.query or uri.fragment:
+            raise ValueError()
+        raw=unquote(uri.path,errors='strict')
+    if raw.startswith('//') or '\\' in raw:
+        raise ValueError()
+    relative=(cwd/Path(raw)).relative_to(cwd)
+    path=str(relative)
+    if (len(path)>220 or not _safe(path) or
+            re.search(r'(?i)(?:^|[/_. -])(?:private|token|keys?|auth|login|session|vault|id_rsa)(?:[/_. -]|$)',path) or
+            not re.fullmatch(r'(?:[\w-][\w. -]*/)*[\w-][\w. -]*',path)):
+        raise ValueError()
+    magic=_IMAGES.get(relative.suffix.lower())
+    if not magic:
+        if image:
+            raise ValueError()
+        if relative.suffix.lower()!='.txt':
+            source_path(path)
+    limit=min(4*1024*1024 if magic else 256*1024,budget[0])
+    # Walk from the verified workspace using directory descriptors so neither
+    # symlinks nor a parent-directory replacement can redirect the final open.
+    flags=os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK
+    fd=os.open(cwd,flags|os.O_DIRECTORY)
+    try:
+        for part in relative.parts[:-1]:
+            child=os.open(part,flags|os.O_DIRECTORY,dir_fd=fd)
+            os.close(fd)
+            fd=child
+        if not stat.S_ISREG(os.stat(relative.name,dir_fd=fd,follow_symlinks=False).st_mode):
+            raise ValueError()
+        with os.fdopen(os.open(relative.name,flags,dir_fd=fd),'rb') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not 0<st.st_size<=limit:
+                raise ValueError()
+            data=f.read(st.st_size+1)
+            budget[0]-=len(data)
+            if len(data)!=st.st_size or st.st_mtime_ns!=os.fstat(f.fileno()).st_mtime_ns:
+                raise ValueError()
+    finally:
+        os.close(fd)
+    if magic:
+        if not data.startswith(magic) or (magic==b'RIFF' and data[8:12]!=b'WEBP'):
+            raise ValueError()
+    else:
+        public_text(data.decode('utf-8'),limit)
+    return dict(path=path,kind='image' if magic else 'text',bytes=len(data),
+                sha256=hashlib.sha256(data).hexdigest())
+
+
+def _exchange(sid,key,request,answer,cwd,budget,files=()):
     if not all(isinstance(s, str) and s.strip() for s in (request, answer)):
         return
     if request.lstrip().startswith(_SKIP):
@@ -27,12 +90,28 @@ def _exchange(sid, key, request, answer, cwd):
     if any(SENSITIVE.search(s) or str(Path.home()) in s or '\0' in s for s in texts):
         return
     source = hashlib.sha256(f'{sid}/{key}'.encode()).hexdigest()
-    yield dict(source=source, request=texts[0], answer=texts[1])
+    record=dict(source=source,request=texts[0],answer=texts[1])
+    refs=list(files)
+    # Only explicit user links. Never follow links from answers, tools or metadata.
+    for link in _LINK.finditer(request):
+        target=link[1]
+        if target.startswith(('https:', 'http:', '#')):
+            continue
+        refs.append((target,link[0].startswith('!')))
+        if len(refs)>_MAX_FILES:
+            return
+    if refs:
+        try:
+            record['attachments']=[_attachment(cwd,path,image,budget) for path,image in refs]
+        except (ValueError,OSError,Refused):
+            return
+    yield record
 
 
 def _desktop(cwd, sid):
     desktop_sidecar.project(sid, cwd)
     linked = False
+    budget = [32*1024*1024]
     request = answer = None
     with transcript._open(sid) as f:
         # Only the visible transcript. Never follow pointers to chunks or full logs.
@@ -46,7 +125,7 @@ def _desktop(cwd, sid):
             kind = row['type']
             if kind == 'USER_INPUT':
                 if request and answer:
-                    yield from _exchange(sid, key, request, answer, cwd)
+                    yield from _exchange(sid, key, request, answer, cwd,budget,files)
                 request = answer = None
                 if row.get('source') != 'USER_EXPLICIT' or row.get('status') != 'DONE':
                     continue
@@ -58,7 +137,11 @@ def _desktop(cwd, sid):
                     continue
                 match = re.match(r'\s*<USER_REQUEST>(.*?)</USER_REQUEST>', body, re.S)
                 if match and body.count('</USER_REQUEST>') == 1:
-                    request, key = match[1], row['step_index']
+                    parts=row.get('attachments',[])
+                    if not isinstance(parts,list) or len(parts)>_MAX_FILES:
+                        continue
+                    files=[(item.get('path') if isinstance(item,dict) else item,False) for item in parts]
+                    request, key = match[1] or ('[attachment]' if files else ''), row['step_index']
             elif request:
                 answer = None
                 if (kind == 'PLANNER_RESPONSE' and row.get('source') == 'MODEL'
@@ -66,10 +149,10 @@ def _desktop(cwd, sid):
                         and not row.get('tool_calls') and not row.get('toolCalls')):
                     answer = row.get('content')
         if request and answer:
-            yield from _exchange(sid, key, request, answer, cwd)
+            yield from _exchange(sid, key, request, answer, cwd,budget,files)
 
 
-def _thread(cwd, sid):
+def _rpc(operation, *, experimental=False):
     binary = Path(os.environ.get('PDT_CODEX_BIN') or codex_native._DEFAULT)
     if not binary.is_absolute() or not binary.is_file():
         raise RuntimeError('codex_unavailable')
@@ -90,6 +173,9 @@ def _thread(cwd, sid):
                     continue
                 if 'method' not in obj and obj.get('id') == i and 'result' in obj:
                     return obj['result']
+                if (obj.get('id')==i and method=='thread/resume'
+                        and 'already has an active writer' in str(obj.get('error',{}))):
+                    raise BlockingIOError('codex_writer_busy')
                 break
             raise RuntimeError('native_read_failed')
 
@@ -97,22 +183,43 @@ def _thread(cwd, sid):
         timer.daemon = True
         timer.start()
         try:
-            call('initialize', {'clientInfo':{'name':'paperclip_discord_team','version':'1.0'}}, 1)
+            hello = {'clientInfo':{'name':'paperclip_discord_team','version':'1.0'}}
+            if experimental:
+                hello['capabilities']={'experimentalApi':True}
+            call('initialize',hello,1)
             call('initialized', {})
-            for i, include in enumerate((False, True), start=2):
-                thread = call('thread/read', {'threadId':sid, 'includeTurns':include}, i)['thread']
-                if (thread['id'] != sid or thread['cwd'] != str(cwd) or thread.get('ephemeral')
-                        or thread.get('parentThreadId') or thread.get('forkedFromId')):
-                    raise ValueError('native_thread_scope')
-            return thread['turns']
+            return operation(call)
         finally:
+            if experimental and proc.poll() is None:
+                # Flush accepted writes on graceful shutdown. The timer bounds a stuck server.
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=3)
+                except (OSError,subprocess.TimeoutExpired):
+                    pass
             timer.cancel()
             if proc.poll() is None:
                 proc.kill()
 
 
+def _check_thread(thread, cwd, sid):
+    if (thread['id'] != sid or thread['cwd'] != str(cwd) or thread.get('ephemeral')
+            or thread.get('parentThreadId') or thread.get('forkedFromId')):
+        raise ValueError('native_thread_scope')
+
+
+def _thread(cwd, sid):
+    def read_turns(call):
+        for i, include in enumerate((False, True), start=2):
+            thread = call('thread/read', {'threadId':sid, 'includeTurns':include}, i)['thread']
+            _check_thread(thread,cwd,sid)
+        return thread['turns']
+    return _rpc(read_turns)
+
+
 def _codex(cwd, sid):
     linked = False
+    budget = [32*1024*1024]
     for turn in _thread(cwd, sid):
         if turn.get('status') != 'completed' or turn.get('error'):
             continue
@@ -125,18 +232,32 @@ def _codex(cwd, sid):
                 x.get('type')=='functionCallOutput' and x.get('kind')=='delegation'
                 and x.get('namespace')=='codex_app' and x.get('name')=='send_message_to_thread'
                 for x in turn['items']):
-            yield from _exchange(sid,turn['id'],'Codex App handoff',finals[0].get('text'),cwd)
+            yield from _exchange(sid,turn['id'],'Codex App handoff',finals[0].get('text'),cwd,budget)
             continue
         if len(users) != 1 or len(finals) != 1:
             continue
         parts = users[0]['content']
-        if len(parts) != 1 or parts[0].get('type') != 'text':
+        if not 1<=len(parts)<=_MAX_FILES+1:
             continue
-        request = parts[0]['text']
+        texts=[part['text'] for part in parts if part['type']=='text']
+        files=[]
+        for part in parts:
+            kind=part['type']
+            if kind=='text':
+                continue
+            if kind in ('localImage','mention'):
+                files.append((part.get('path'),kind=='localImage'))
+            elif kind=='image' and str(part.get('url','')).startswith('file:///'):
+                files.append((part['url'],True))
+            else:
+                break
+        if len(texts)>1 or len(files)>_MAX_FILES or len(texts)+len(files)!=len(parts):
+            continue
+        request = texts[0] if texts else '[attachment]'
         if request.startswith(_OWNER):
             linked = True
         elif linked:
-            yield from _exchange(sid, turn['id'], request, finals[0].get('text'), cwd)
+            yield from _exchange(sid, turn['id'], request, finals[0].get('text'), cwd,budget,files)
 
 
 def read(cwd, role, sid):

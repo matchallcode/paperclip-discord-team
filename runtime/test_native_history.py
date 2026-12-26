@@ -90,3 +90,69 @@ class TestNativeHistory(TestCase):
             answer=nh.read(ROOT,'codex',SID)
             self.assertEqual(answer[0]['answer'],'final')
             self.assertNotIn('hidden',str(answer))
+
+
+class TestNativeAttachments(TestCase):
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        import base64
+        self.tmp=TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=Path(self.tmp.name).resolve()
+        self.file=self.root/'readme.md'
+        self.file.write_text('project overview')
+        self.png=self.root/'Chart 1.png'
+        self.png.write_bytes(base64.b64decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='))
+
+    def codex(self,*parts):
+        entry=turn('review')
+        entry['items'][0]['content'].extend(parts)
+        with patch.object(nh,'_thread',return_value=[turn(nh._OWNER),entry]):
+            return nh.read(self.root,'codex',SID)
+
+    def test_native_file_mention_and_local_image(self):
+        for image in (dict(type='localImage',path=str(self.png)),dict(type='image',url=self.png.as_uri())):
+            result=self.codex(dict(type='mention',name='readme',path=str(self.file)),image)
+            self.assertNotIn(str(self.root),str(result))
+            self.assertNotIn('project overview',str(result))
+            text,picture=result[0]['attachments']
+            self.assertEqual((text['kind'],text['path']),('text','readme.md'))
+            self.assertEqual(picture,dict(path=self.png.name,bytes=self.png.stat().st_size,kind='image',
+                                          sha256=nh.hashlib.sha256(self.png.read_bytes()).hexdigest()))
+
+    def test_desktop_only_explicit_user_files(self):
+        marker=user('PDT24-'+'a'*32+'\nbridge')
+        rows=[user('old',attachments=[str(self.file)]),answer(),marker,answer(),
+              user('Check [doc](readme.md)',attachments=[dict(path=str(self.png))]),
+              answer(content='[hidden](unrelated.md)')]
+        f=BytesIO(b''.join((json.dumps(x)+'\n').encode() for x in rows))
+        with patch.object(nh.desktop_sidecar,'project'),patch.object(nh.transcript,'_open',return_value=f):
+            records=nh.read(self.root,'antigravity',SID)
+        self.assertEqual(len(records),1)
+        self.assertEqual([item['path'] for item in records[0]['attachments']],[self.png.name,self.file.name])
+
+    def test_reject_redirects_and_sensitive_paths(self):
+        import os
+        (self.root/'other').symlink_to(self.root)
+        (self.root/'internal.md').symlink_to(self.file)
+        (self.root/'private.txt').write_text('not for sharing')
+        (self.root/'notes.txt').write_text('secret=abcdefg')
+        (self.root/'api-key.txt').write_text('unsafe')
+        (self.root/'bogus.png').write_text('fake')
+        (self.root/'oversize.txt').write_bytes(b'x'*(256*1024+1))
+        for name in ('./other/readme.md','internal.md','../readme.md','/etc/hosts','file://other/readme.md',
+                     'private.txt','notes.txt','api-key.txt','bogus.png','oversize.txt'):
+            with self.subTest(name=name):
+                self.assertEqual(self.codex(dict(type='mention',path=name)),[])
+        os.link(self.file,self.root/'copy.md')
+        self.assertEqual(self.codex(dict(type='mention',path=self.file.name)),[])
+
+    def test_no_remote_data_or_excess_attachments(self):
+        for image in (dict(type='image',url='https://example.invalid/chart.png'),
+                      dict(type='image',fileId='unresolved'),dict(type='image',url='data:image/png;base64,AA'),
+                      dict(type='localImage',path=self.file.name)):
+            self.assertEqual(self.codex(image),[])
+        self.assertEqual(self.codex(*[dict(type='localImage',path=self.png.name)]*5),[])
+        with self.assertRaises(ValueError):
+            nh._attachment(self.root,self.png.name,True,[1])

@@ -2,6 +2,8 @@ import {startupGap} from './gap.mjs';
 import {install} from './team.mjs';
 // Opt-in replacement launcher. Never run a second Gateway alongside bridge.py.
 import fs from "node:fs";
+import {spawn} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {pathToFileURL} from "node:url";
 import {DiscordMultiBotClient, PaperclipHttpClient, StateStore, TeamCoordinator, MuseGate} from "./build/index.js";
 import {runCliStart,collectBotTokens} from "./build/cli.js";
@@ -115,10 +117,24 @@ async function main() {
   const running=await runCliStart(runtime);
   void gap.start(running.supervisor);
   console.log(config?"Discord bridge started with team discussion.":"Discord bridge started without Muse.");
-  let closing=false;
+  let closing=false, sync;
+  const refresh=()=>{
+    if(closing||sync||!fs.existsSync(new URL('./owner-tools.json',import.meta.url)))return;
+    const script=fileURLToPath(new URL('./native_sync.py',import.meta.url));
+    const {HOME,PATH,LANG,PDT_CODEX_BIN}=process.env;
+    sync=spawn('/opt/homebrew/bin/python3',['-B',script],{
+      env:{HOME,PATH,LANG,PDT_CODEX_BIN},stdio:'ignore',timeout:90000});
+    sync.on('error',()=>{});
+    sync.once('close',()=>{sync=undefined;});
+  };
+  const interval=setInterval(refresh,30000);
+  interval.unref();
+  refresh();
   const shutdown=async()=>{
     if (closing) return;
     closing=true;
+    clearInterval(interval);
+    sync?.kill();
     gap.stop();
     try {await running.stop();} finally {process.exit(0);}
   };

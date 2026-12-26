@@ -1,4 +1,4 @@
-import {locate,peerContext} from './project-context.mjs'
+import {locate,peerContext,withSharedContext} from './project-context.mjs'
 import {policyFor,authorized,supervise,report} from './autonomy.mjs'
 import {updateCard} from './progress-card.mjs'
 import {prLookup,projectMention,contextualPR} from './pr-lookup.mjs'
@@ -394,13 +394,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile)))return fail('本人授权或项目已变更')
    const local=peer?.text?{...l,sharedContext:peer.text,...(peer.peerSession?{peerSession:peer.peerSession}:{})}:l
    const input={op:'workspace',thread:t,models:d.models,local,developer:l.role}
-   if(Buffer.byteLength(JSON.stringify(input))+1>16*1024*1024)return fail('项目历史超出 16 MiB 传输上限，未截断或执行')
-   const result=await execute(input,
-    {post:(_role,_key,text)=>progress(text),stopped,permission,desktop:turn=>{
+   const result=await withSharedContext(input,async request=>{
+    if(stopped()||(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile))))return {ok:false,error:'project_scope'}
+    return execute(request,{post:(_role,_key,text)=>progress(text),stopped,permission,desktop:turn=>{
      if(!direct||!valid()||g.desktop)return false
      g.desktop=turn
      return save(row).changes===1
     }})
+   })
    await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
    if(!result.ok&&l.role==='antigravity'){
@@ -915,11 +916,21 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
 export async function confirmStop({sid,marker},notify,read=readFileSync,attempts=120){
  const key=createHash('sha256').update(sid+marker).digest('hex')
  const file=new URL('./desktop-stops/'+key+'.json',import.meta.url)
+ let interrupted=false
  for(let i=0;i<attempts;i++){
   let receipt
   try{receipt=JSON.parse(read(file,'utf8'))}catch{}
   if(receipt?.cancelled===true)return notify('反重力 GUI 已确认停止，本轮已空闲。')
   if(receipt?.ok===true)return notify('反重力 GUI 已正常结束，叫停未抢先生效。')
+  if(!interrupted&&i>=2){
+   try{
+    const evidence=JSON.parse(read(new URL('./desktop-stops/'+key+'.interrupted',import.meta.url),'utf8'))
+    if(Number.isSafeInteger(evidence.pid)&&evidence.pid>0&&evidence.endedAt>=evidence.startedAt){
+     interrupted=true
+     await notify('已收到运行命令的中断回执，仍在等待反重力 GUI 空闲。')
+    }
+   }catch{}
+  }
   await new Promise(resolve=>setTimeout(resolve,1000))
  }
  return notify('尚未收到反重力 GUI 空闲确认，请在原会话核对。')
