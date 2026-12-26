@@ -136,3 +136,17 @@ test('text fallback cannot launch development without an enabled Qwen identity',
  assert.equal(await h.send('Qwen4：执行命令 ls'),undefined)
  assert.equal(h.calls.length,0)
 })
+
+test('only explicit owner mentions with local opt-in can operate the desktop',async t=>{
+ const h=fixture(t),parent=h.runtime.config.discord.parentChannelId
+ writeFileSync(h.ownerFile,JSON.stringify({guild:h.runtime.config.discord.guildId,parent,initiator:h.owner,enabled:true,qwenDesktop:true}))
+ const first=await h.send('查看桌面',['qwen'],{channelId:parent})
+ assert.equal(h.calls[0].desktop,true)
+ assert.equal(h.calls[0].alias,null)
+ assert.equal(first.state,'done')
+ assert.equal(await h.send('查看桌面',['qwen'],{channelId:first.thread,author:{id:h.other}}),undefined)
+ await h.send('Qwen4：查看桌面',[],{channelId:first.thread})
+ await h.send('自动分配 查看桌面',[],{channelId:first.thread})
+ await h.send('查看桌面',['qwen'])
+ assert.deepEqual(h.calls.map(c=>c.desktop),[true,false,false,false])
+})

@@ -379,6 +379,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    const {alias=null,pin=null}=d.target||{},role=d.qwen.sender,key='1:qwen'
    const valid=()=>!stopped()&&owners.includes(d.initiator)&&nativeOwner(d,'codex',runtime.ownerFile)&&
     (alias?bind(alias,runtime.projectFile)===pin:d.qwen.general===true)&&d.guild===guildId&&d.parent===parent&&
+    (!d.qwen.desktop||(!alias&&role==='qwen'&&enabled(role)&&desktopEnabled()))&&
     ['qwen','paperclip'].includes(role)&&d.qwen.bot===config.bots[role]?.botUserId
    if(!valid())throw Error('qwen_scope')
    if(!d.answers[key]){
@@ -401,7 +402,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      if(!valid())return
      const run=runtime.runQwen??(await import('./qwen-pi.mjs')).runQwen
      if(!valid())return
-     const input={alias,pin,thread:t,prompt:d.text+(d.qwen.guidance?'\n用户恢复时补充：'+d.qwen.guidance:''),context,stopped,progress,mode}
+     const input={alias,pin,thread:t,prompt:d.text+(d.qwen.guidance?'\n用户恢复时补充：'+d.qwen.guidance:''),context,stopped,progress,mode,desktop:d.qwen.desktop===true}
      if(alias)Object.assign(input,await qwenInput({...input,attachments:d.qwen.uploads,message:row.message,attachmentRoot:runtime.attachmentRoot,projectFile:runtime.projectFile}))
      if(input.answer)return {answer:input.answer}
      if(input.evidence)input.context='[]'
@@ -411,7 +412,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(stopped())return
     if(!valid())throw Error('qwen_scope')
     if(typeof result?.answer!=='string'||!result.answer.trim()||redactText(result.answer).redacted){
-     const msg=({qwen_attachment_format:'附件格式或大小不支持',qwen_diff_large:'差异过大，未作不完整审查',uncertain:'中断时操作状态不明，请先核对工作区',qwen_workspace:'工作区不可用',qwen_offline:'有线模型离线',qwen_timeout:'本轮超时',qwen_setup:'请检查 Pi 和有线模型配置'})[result?.error]||'未取得可安全发送的结果'
+     const msg=({qwen_empty:'模型没有返回正文，请缩短请求后重试',qwen_limit:'模型输出达到长度上限，请拆分步骤',qwen_loop:'重复调用工具，已停止，请核对最后一步',qwen_vision:'有线视觉请求失败，请检查视觉模型和上下文长度',qwen_attachment_format:'附件格式或大小不支持',qwen_diff_large:'差异过大，未作不完整审查',uncertain:'中断时操作状态不明，请先核对工作区',qwen_workspace:'工作区不可用',qwen_offline:'有线模型离线',qwen_timeout:'本轮超时',qwen_setup:'请检查 Pi 和有线模型配置'})[result?.error]||'未取得可安全发送的结果'
      await progress(msg+(d.qwen.checkpoint?.phase==='ready'?'，可点名发送「恢复」':'，未自动重试或转发云端'),true)
      if(!stopped()){d.fail[key]=/^[a-z_]{1,42}$/.test(result?.error)?result.error:'unavailable';row.state='attention';save(row)}
      return
@@ -793,6 +794,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }else if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
    return noop
   }
+ function desktopEnabled(){
+  try{return projects(runtime.ownerFile??new URL('./owner-tools.json',import.meta.url)).qwenDesktop===true}
+  catch{return false}
+ }
  const cards=projectCards(runtime,enabled('qwen')?names:Object.fromEntries(Object.entries(names).filter(([r])=>r!=='qwen')),stopProject)
  runtime.refreshCards=cards.refresh
  const original=coordinator.handleInteraction?.bind(coordinator)
@@ -880,9 +885,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     try{if(bind(target.alias,runtime.projectFile)!==target.pin)return noop}catch{return noop}
    }else{
     if(m.attachments?.length)return decline('请在项目串发送附件，或使用「@Qwen4 本机 项目名 需求」。')
+    if(!root&&['running','pending'].includes(old.state))return decline('一般助手正在处理上一个请求，可点名发送「停止」。')
     if(root){
      const home=db.prepare("select thread,state from team_discussion where json_extract(payload,'$.qwen.general')=1 and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=? order by at desc limit 1").get(scope.initiator,guildId,parent)
-     if(home?.state==='running')return decline('一般助手正在处理上一个请求。')
+     if(['running','pending'].includes(home?.state))return decline('一般助手正在处理上一个请求。')
      thread=home?.thread||null
     }
    }
@@ -901,6 +907,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    const ref=target&&reviewRef(prompt,[target.alias],target.alias)
    if(ref&&(!enabled('qwen')||m.attachments?.length))return decline('请单独点名 Qwen4 审查 PR，附件另发。')
    const qwen={sender,bot:config.bots[sender].botUserId,mode:target?assistantMode(prompt):'chat',general:!target}
+   if(!target&&!shortcut&&sender==='qwen'&&desktopEnabled())qwen.desktop=true
    if(!enabled('qwen')&&qwen.mode==='develop')return decline('请先启用独立 Qwen4 Bot，再执行开发任务。')
    if(m.attachments?.length){
     try{qwen.uploads=await stageAttachments(m,{...target,ownerTools:true,role:'codex'},scope,{ownerFile:runtime.ownerFile,projectFile:runtime.projectFile,root:runtime.attachmentRoot,fetchImpl:runtime.attachmentFetch})}
