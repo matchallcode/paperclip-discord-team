@@ -98,6 +98,33 @@ class MultiProjectTests(TestCase):
         with self.assertRaises(Refused):
             self.dispatch('deliver',decisions=self.accept)
 
+    def test_veto_invalidates_suite_and_rejects_unpublished_ci_feedback(self):
+        original=self.candidate()
+        self.dispatch('suite',nativeApproved=True)
+        with self.assertRaisesRegex(Stop,'stale_ci'):
+            self.dispatch('repair',feedback={'head':'a'*40,'summary':'failed'})
+        with self.assertRaisesRegex(Stop,'bad_veto'):
+            self.dispatch('repair',feedback={'vetoes':{'unknown':'FIX invalid'}})
+        def revised(tree,*args,**kwargs):
+            result=self.edit(tree,*args,**kwargs)
+            self.assertIn('FIX add input check',kwargs['repair'])
+            (tree/'a.ts').write_bytes(b'updated')
+            result['hashes']['a.ts']=digest(b'updated')
+            return result
+        self.develop.side_effect=revised
+        feedback={'vetoes':{'dot':'FIX add input check'}}
+        updated=self.dispatch('repair',feedback=feedback)
+        self.assertNotEqual(original,updated['digest'])
+        self.assertEqual(self.dispatch('repair',feedback=feedback),updated)
+        self.assertEqual(self.develop.call_count,2)
+        self.q['candidate']=updated['digest']
+        with self.assertRaisesRegex(Stop,'review_incomplete'):
+            self.dispatch('deliver',decisions=self.accept)
+        self.dispatch('suite',nativeApproved=True)
+        self.assertEqual(self.verify.call_count,2)
+        with self.assertRaisesRegex(Stop,'repair_denied'):
+            self.dispatch('repair',feedback=feedback)
+
     def test_rejects_tampering_before_and_after_suite(self):
         self.candidate()
         with self.assertRaisesRegex(Stop,'wrong_candidate'):
@@ -167,6 +194,8 @@ class MultiProjectTests(TestCase):
         failure=self.dispatch('suite')
         self.assertTrue(failure['repairable'])
         self.assertNotIn('diagnostic',failure)
+        self.assertEqual(self.dispatch('suite'),failure)
+        self.assertEqual(self.verify.call_count,1)
         fixed=self.dispatch('repair')
         self.assertNotEqual(fixed['digest'],first)
         self.assertEqual(self.dispatch('repair'),fixed)

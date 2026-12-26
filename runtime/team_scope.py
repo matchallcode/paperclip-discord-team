@@ -13,10 +13,28 @@ import sys
 import unittest
 
 
-def tests(folder, pattern='test*.py'):
+class ScopeResult(unittest.TextTestResult):
+    """Account for each changed test module within the existing discovery pass."""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.passed = {}
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        module = type(test).__module__
+        self.passed[module] = self.passed.get(module, 0) + 1
+
+
+def tests(folder, pattern='test*.py', changed=()):
     suite = unittest.defaultTestLoader.discover(folder, pattern=pattern)
-    if not suite.countTestCases() or not unittest.TextTestRunner().run(suite).wasSuccessful():
+    result = unittest.TextTestRunner(resultclass=ScopeResult).run(suite)
+    if not result.testsRun or not result.wasSuccessful():
         raise SystemExit(1)
+    for name in changed:
+        passed = result.passed.get(Path(name).stem, 0)
+        if not passed:
+            raise AssertionError(f'{name}:1 changed CI test module has no passing cases')
+        print(f'changed_tests_passed={passed}')
 
 
 def astro_site(name):
@@ -96,7 +114,7 @@ def monorepo(paths):
             subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s', start,
                             '-p', file.name], cwd=folder, check=True,
                            env=dict(os.environ, DATA_DIR=os.environ['TMPDIR']))
-    tests('scripts', 'test_ci_*.py')
+    tests('scripts', 'test_ci_*.py', [p for p in paths if re.fullmatch(r'scripts/test_ci_[^/]+[.]py', p)])
 
 
 def android(paths):

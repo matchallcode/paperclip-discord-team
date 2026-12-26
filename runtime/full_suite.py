@@ -188,7 +188,8 @@ def _counts(data):
     data=re.sub(rb'\x1b\[[0-9;]*m',b'',data)
     rules={'vitest':rb'^\s*Tests\s+(\d{1,8}) passed',
            'node':rb'^(?:#|\xe2\x84\xb9) pass (\d{1,8})\s*$',
-           'unittest':rb'^Ran (\d{1,8}) tests? in '}
+           'unittest':rb'^Ran (\d{1,8}) tests? in ',
+           'changed_tests_passed':rb'^changed_tests_passed=(\d{1,8})$'}
     counts={kind:[int(n) for n in hits[:16]] for kind,rule in rules.items()
             if (hits:=re.findall(rule,data,re.M))}
     # Only report zero where the framework actually supplied evidence.

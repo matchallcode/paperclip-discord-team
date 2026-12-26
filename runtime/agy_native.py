@@ -266,7 +266,8 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
     if ((desktop and (read_only or (not session and not callable(on_created)))) or
-            (on_created is not None and (not desktop or session is not None))):
+            (on_created is not None and (not callable(on_created) or session is not None
+                                         or not (desktop or read_only)))):
         raise AgyError('desktop_binding_required')
     with (desktop_guard(Path(__file__).resolve().parent) if desktop else nullcontext()):
         binary = _binary() if desktop else None

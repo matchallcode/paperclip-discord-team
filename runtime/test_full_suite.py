@@ -177,6 +177,29 @@ fs.writeFileSync('input','test')
                 suite.verify(self.source,cmd,changed=['README.md',extra])
         self.assertFalse((self.source/'marker').exists())
 
+    @skipUnless(sys.platform=='darwin','macOS sandbox')
+    def test_changed_ci_test_modules_require_passing_cases_not_just_global_green(self):
+        scripts=self.source/'scripts'
+        scripts.mkdir()
+        changed=['scripts/test_ci_a.py','scripts/test_ci_b.py']
+        (scripts/'ci_select.py').write_text(
+            f'CI_ONLY_FILES={changed!r}\n'
+            "def select_checks(paths): return {'python_services':[]}\n")
+        test='import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): pass\n'
+        (scripts/'test_ci_select.py').write_text(test)
+        (scripts/'test_ci_a.py').write_text(test)
+        target=scripts/'test_ci_b.py'
+        for incomplete in ('',test.replace('pass', 'self.skipTest("pending")')):
+            target.write_text(incomplete)
+            with self.assertRaises(suite.SuiteFailure) as blocked:
+                suite.verify(self.source,[['team-scope','ci_select']],changed=changed)
+            self.assertTrue(blocked.exception.repairable)
+        target.write_text(test+'    def test_two(self): pass\n')
+        result=suite.verify(self.source,[['team-scope','ci_select']],changed=changed)
+        self.assertEqual(result['counts'][0]['unittest_pass'],4)
+        self.assertEqual(result['counts'][0]['changed_tests_passed'],[1,2])
+        self.assertNotIn('test_ci_',str(result))
+
     @patch('full_suite._run')
     @patch('full_suite._environment',return_value={})
     def test_site_scope_prepares_offline_tools_and_requires_site_tests(self,env,run):
@@ -203,7 +226,7 @@ fs.writeFileSync('input','test')
                                select_checks=lambda p:selected, select_extra_checks=lambda p:flags)
         team_scope.monorepo(paths)
         site.assert_called_once_with('demo-site')
-        checks.assert_called_once_with('scripts','test_ci_*.py')
+        checks.assert_called_once_with('scripts','test_ci_*.py',[])
         for change,other in [({'astro_apps':['demo-site','editor']},{}),
                              ({'astro_apps':['missing']},{}),
                              ({'python_services':['service']},{}),

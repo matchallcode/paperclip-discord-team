@@ -260,24 +260,50 @@ class Job:
         checkpoint=self.store/'publish.json'
         frozen=dict(repo=self.repo,identity=self.identity,files=files,hashes=q['hashes'],title=title,body=body)
         local=self.git('rev-parse','HEAD')
-        recovered=checkpoint.exists()
+        state=json.loads(checkpoint.read_text()) if checkpoint.exists() else None
+        previous=q.get('previousDelivery')
+        start=self.baseSha
+        prior=[]
+        if previous is not None:
+            require(isinstance(previous,dict) and state and previous.get('number')==state.get('number')
+                    and type(previous.get('number')) is int and previous['number']>0
+                    and previous.get('branch')==self.branch
+                    and previous.get('url')==self.url+'/pull/'+str(previous['number'])
+                    and SHA.fullmatch(previous.get('head','')),'invalid_prior_delivery')
+            start=previous['head']
+            frozen['previousHead']=start
+            self.number=previous['number']
+            self.prroute=self.route+'/pulls/'+str(self.number)
+            self.prurl=previous['url']
+            if state['request']!=frozen:
+                old=state['request']
+                prior=state['commits']
+                require(state['stage']=='published' and prior[-1]['sha']==local==start
+                        and all(old[k]==frozen[k] for k in ('repo','identity','files'))
+                        and previous.get('hashes')==old['hashes']!=q['hashes'],'publication_changed')
+                self.head=start
+                self.pull(len(prior))
+                require(self.ref(self.branch)==start,'remote_branch_changed')
+                state=None
+        recovered=state is not None
         if recovered:
-            state=json.loads(checkpoint.read_text())
             require(state['request']==frozen,'publication_changed')
             commits=state['commits']
             parent=commits[-1]['sha']
-            require(SHA.fullmatch(parent) and local in (self.baseSha,parent)
-                    and self.git('rev-parse',parent+'~2')==self.baseSha,'workspace_mismatch')
+            require(SHA.fullmatch(parent) and local in (start,parent)
+                    and self.git('rev-parse',parent+'~'+str(len(commits)))==self.baseSha,'workspace_mismatch')
             for n in names:
                 require(self.git('rev-parse',parent+':'+n)==self.git('hash-object','--stdin',data=sources[n]),
                         'commit_content_changed')
         else:
-            require(local==self.baseSha,'workspace_mismatch')
-            self.git('read-tree',self.baseSha)
-            commits=[]
-            parent=self.baseSha
+            require(local==start,'workspace_mismatch')
+            self.git('read-tree',start)
+            commits=list(prior)
+            parent=start
             for f in files:
-                paths=f['paths']
+                paths=[n for n in f['paths'] if not prior or previous['hashes'][n]!=q['hashes'][n]]
+                if not paths:
+                    continue
                 for n in paths:
                     blob=self.git('hash-object','-w','--stdin',data=sources[n])
                     mode='100755' if after[n][1] else '100644'
@@ -289,26 +315,40 @@ class Job:
                 scope=dict(path=paths[0]) if len(paths)==1 else dict(paths=paths)
                 commits.append(dict(role=f['role'],sha=parent,**scope))
             state=dict(request=frozen,commits=commits,stage='committed')
+            if previous is not None:
+                state.update(number=self.number,priorCount=len(prior))
             save(checkpoint,state)
         require(set(self.git('diff','--name-only','--no-renames',self.baseSha,parent).splitlines())==set(names),
                 'commit_scope')
         require(self.ref(self.base)==self.baseSha,'base_changed')
         ref='refs/heads/'+self.branch
-        # Empty expected ref is an atomic create-only lease. Never overwrite a remote branch.
-        if local==self.baseSha:
-            self.git('update-ref',ref,parent,self.baseSha)
-        remote=self.git('ls-remote','--refs',self.url+'.git',ref) if recovered else ''
-        if remote:
-            require(remote.split()==[parent,ref],'remote_branch_changed')
+        # The lease pins the *exact* advertised tip, even if it disappears or
+        # moves backwards after inspection. Never allow a non-fast-forward.
+        expected=start if previous is not None else ''
+        if expected:
+            require(parent!=start and self.git('merge-base',start,parent)==start,'not_fast_forward')
+        if local==start:
+            self.git('update-ref',ref,parent,start)
+        remote=self.git('ls-remote','--refs',self.url+'.git',ref) if recovered or expected else ''
+        if remote and remote.split()==[parent,ref]:
+            pass  # A previous push succeeded but its response was lost.
         else:
-            require(state['stage']=='committed','remote_branch_missing')
-            self.git('push','--no-verify','--force-with-lease='+ref+':',self.url+'.git',parent+':'+ref)
+            require(not remote or (expected and remote.split()==[expected,ref]),'remote_branch_changed')
+            require(state['stage']=='committed' and (not expected or remote),'remote_branch_missing')
+            if expected:
+                self.head=expected
+                self.pull(state['priorCount'])
+                require(self.ref(self.base)==self.baseSha,'base_changed')
+            self.git('push','--no-verify','--force-with-lease='+ref+':'+expected,self.url+'.git',parent+':'+ref)
         require(self.ref(self.branch)==parent and self.ref(self.base)==self.baseSha,'pushed_ref_changed')
         if state['stage']=='committed':
             state['stage']='pushed'
             save(checkpoint,state)
         pr=None
-        if recovered:
+        if expected:
+            self.head=parent
+            pr=self.pull(len(commits))
+        elif recovered:
             # Include closed PRs so a user's close is never reversed by retrying.
             matches=api(self.route+'/pulls?state=all&head='+quote(self.owner+':'+self.branch,safe='')+'&per_page=2')
             require(isinstance(matches,list) and len(matches)<=1,'ambiguous_pull')
@@ -330,8 +370,16 @@ class Job:
         return dict(**self.identity,number=number,url=pr['html_url'],head=parent,commits=commits)
 
 
-    def pull(self):
+    def pull(self,expected_commits=None):
         p=api(self.prroute)
+        if expected_commits is None:
+            expected_commits=2
+            if 'commits' in self.q:
+                commits=self.q['commits']
+                require(isinstance(commits,list) and len(commits)>=2 and
+                        all(isinstance(c,dict) and SHA.fullmatch(c.get('sha','')) for c in commits)
+                        and commits[-1]['sha']==self.head,'invalid_commits')
+                expected_commits=len(commits)
         count=2
         if 'hashes' in self.q:
             hashes=self.q['hashes']
@@ -342,7 +390,7 @@ class Job:
         require(p['number']==self.number and p['html_url']==self.prurl and p['user']['id']==self.ownerId and
                 p['head']['repo']['id']==p['base']['repo']['id']==self.identity['repoId'] and
                 p['head']['ref']==self.branch and p['base']['ref']==self.base and
-                p['head']['sha']==self.head and p['base']['sha']==self.baseSha and p['commits']==2 and
+                p['head']['sha']==self.head and p['base']['sha']==self.baseSha and p['commits']==expected_commits and
                 p['changed_files']==count and not p['draft'] and not p.get('auto_merge') and
                 p['state']=='open' and not p['merged'],'pr_changed_or_closed')
         return p

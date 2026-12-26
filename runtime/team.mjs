@@ -1,3 +1,6 @@
+import {locate} from './project-context.mjs'
+import {policyFor,authorized,supervise,report} from './autonomy.mjs'
+import {updateCard} from './progress-card.mjs'
 import {prLookup,projectMention} from './pr-lookup.mjs'
 import {dashboard} from './dashboard.mjs'
 import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
@@ -162,8 +165,32 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }catch{console.error('merge notice pending',m)}
   finally{delivering.delete(m)}
  }
+ let recovered=false
  function maintain(){
   expire()
+  if(recovered){
+   // A crash while updating the initial card can leave a fully authorized
+   // job before its first side effect. Recover this checkpoint exactly once.
+   for(const item of db.prepare(`select * from team_discussion where state='attention'
+     and json_extract(payload,'$.development.authorization')='owner-project-policy'
+     and json_extract(payload,'$.development.status')='executing'
+     and json_type(payload,'$.moduleReview') is null and json_type(payload,'$.merge') is null
+     and json_type(payload,'$.recoveredStart') is null`).all()){
+    const d=JSON.parse(item.payload)
+    if(!scheduled.has(item.message)&&d.development.expires>Date.now()&&authorized(d,runtime.teamProjectFile)&&
+       d.development.hash===hashPlan(item.message,item.thread,d)&&unanimous(d)&&!superseded(item.message,item.thread)&&
+       byThread(item.thread)?.message===item.message){
+     d.recoveredStart=true
+     db.prepare("update team_discussion set state='running',payload=? where state='attention' and message=? and payload=?")
+       .run(JSON.stringify(d),item.message,item.payload)
+    }
+   }
+   // Reconcile existing jobs only. Never retry an approval or an in-flight merge.
+   for(const item of db.prepare(`select * from team_discussion where state='running'
+     and json_extract(payload,'$.autonomy.enabled')=1 and json_type(payload,'$.merge') is null`).all()){
+    if(!scheduled.has(item.message))schedule({...item,recovering:true,data:JSON.parse(item.payload)})
+   }
+  }
   for(const {message} of db.prepare(`select message from team_discussion where state='done' and
     json_extract(payload,'$.merge.notice') is not null and json_extract(payload,'$.merge.notice.sent') is null`).all())void deliver(message)
  }
@@ -177,13 +204,16 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(stopped())return
   if(d.roles.some(r=>!enabled(r)))throw Error('missing_sender')
   if(!row.thread){
-   const th=await discord.createThread(parent,'讨论 · '+safeBody(d.text).slice(0,60),{startMessageId:row.message})
+   const project=d.target?.alias||d.local?.alias
+   const th=await discord.createThread(parent,project?'项目 · '+project:'讨论 · '+safeBody(d.text).slice(0,60),{startMessageId:row.message})
    if(th.parentId!==parent||th.id!==row.message)throw Error('thread')
    row.thread=th.id;save(row)
   }
   if(stopped())return
   const t=row.thread
-  const history=db.prepare("select payload from team_discussion where thread=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,row.at,row.message).reverse().map(x=>{
+  const auto=d.autonomy?.enabled===true
+  const refresh=phase=>auto&&!stopped()?updateCard({d,discord,t,phase,save:()=>save(row)}):Promise.resolve()
+  const history=db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
    const h=JSON.parse(x.payload)
    return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
   }).join('\n').slice(-1500)
@@ -206,10 +236,16 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return posted
   }
   const configLine=d.models?'\n模型设置 · '+describe(d.models):''
+  if(d.projectContext)await notify('**项目续接 · '+(d.target?.alias||d.local?.alias)+'**\n'+safeBody(d.text).slice(0,950)+'\n来源 https://discord.com/channels/'+guildId+'/'+d.sourceChannel+'/'+row.message)
+  if(!stopped()&&d.projectContext&&d.sourceChannel===parent&&!d.linkAttempted){
+   d.linkAttempted=true;save(row)
+   await send('paperclip',parent,'项目续接 · https://discord.com/channels/'+guildId+'/'+t+'/'+Object.values(d.notices)[0]).catch(()=>{})
+  }
   if(!d.ack&&!d.local){
    d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
    save(row)
   }
+  if(auto)await refresh(d.development?'恢复检查点':'项目分析与分工')
   const feeds=new Map()
   const ask=async(r,text,sid,publicReview)=>{
    if(stopped())return {error:'stopped'}
@@ -269,10 +305,19 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     d.receipts[partKey]=result.id;delete d.pendingParts[partKey];save(row)
    }
    d.sent[key]=true;save(row)
+   await refresh(d.development?(d.moduleReview?.suite?'独立复核':'开发与测试'):'讨论与表决')
   }
   const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
+    if(auto){
+     if(!authorized(d,runtime.teamProjectFile)||!owners.includes(d.initiator)||d.guild!==guildId||d.parent!==parent||
+        d.replaces||d.plan.reviewers?.length<1||bind(d.repo.alias,runtime.projectFile)!==d.repo.pin)throw Error('policy_changed')
+     d.development={status:'executing',hash,approvedBy:d.initiator,approvedAt:Date.now(),authorization:'owner-project-policy',expires:Date.now()+86400000}
+     save(row)
+     await refresh('共识通过 · 自动开工')
+     return work(row)
+    }
     const summary=approvalSummary(d,t)+(d.repo?.copyId?'\n未建库或无提交工程，基于源文件快照在独立分支交付，不回写原目录。':'')+(d.repo?.reviewEvidence==='public-diff-v1'?'\n同意将公开候选脱敏差异片段交给入选的 OpenClaw 只读审查，其他评审仅接收结构化证据。':'')
     const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?(d.repo.copyId?'\n保留原工作区。':'\n基于本机已提交版本，保留原工作区。')+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
@@ -413,19 +458,24 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(stopped())return
    const {developer,tester,proposal}=d.plan
    if(d.repo?.multi){
-    if(row.recovering){g.status='resumable';await notify('项目任务中断，需发起人发送「重试发布」检查已有结果。');row.state='attention';save(row);return}
-    const valid=()=>!stopped()&&g.expires>Date.now()&&bind(d.repo.alias,runtime.projectFile)===d.repo.pin&&hashPlan(row.message,t,d)===g.hash
+    if(row.recovering&&!auto){g.status='resumable';await notify('项目任务中断，需发起人发送「重试发布」检查已有结果。');row.state='attention';save(row);return}
+    const valid=()=>!stopped()&&(!auto||authorized(d,runtime.teamProjectFile))&&g.expires>Date.now()&&bind(d.repo.alias,runtime.projectFile)===d.repo.pin&&hashPlan(row.message,t,d)===g.hash
     if(!valid())throw Error('stale_scope')
-    const permission=detail=>commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:d.repo.alias,name:'完整项目测试',
+    const permission=detail=>auto?Promise.resolve(valid()&&d.repo.native.length>0):commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:d.repo.alias,name:'完整项目测试',
       valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},{kind:'command',detail},AbortSignal.timeout(165000))
     const receipt=async(role,id)=>{
      if(!id)return ''
      const msgs=await discord.listChannelMessages(role,t,{limit:100})
      return msgs.find(x=>x.id===id&&x.author?.bot&&x.author.id===config.bots[role].botUserId)?.content||''
     }
-    const r=await modules({d,ops,post,ask,receipt,session,message:row.message,save:()=>save(row),stopped,notify,permission,resume})
+    const run=ciFailure=>modules({d,ops,post,ask,receipt,session,message:row.message,save:()=>save(row),
+      stopped:auto?()=>!valid():stopped,notify,permission,resume:!!ciFailure||!!g.repairCI||resume,ciFailure})
+    const r=auto?await supervise({d,message:row.message,run,check:runtime.checkCI,save:()=>save(row),valid,card:refresh,notify}):await run()
     if(stopped())return
-    if(!r){row.state='attention';save(row);return}
+    if(!r){
+     if(auto){await refresh('暂停 · 请核对证据');await report(d,row.message,notify)}
+     row.state='attention';save(row);return
+    }
     g.result=r;g.status='passed';save(row)
     if(!d.repo.github){
      await notify('已交付本机分支 '+r.branch+' · '+r.head+(d.repo.copyId?' · projects/.detached/'+d.repo.copyId:'')+'，原工作区保持不变。')
@@ -467,9 +517,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    await notify(g.result.ok?'✅ 开发和交叉审查完成，测试通过。测试数 '+g.result.tests+' · 交付指纹 '+g.result.digest.slice(0,12)+'。保存在本机独立项目 deliveries/'+id(row.message)+'，未部署。':'开发流程未通过验收，已暂停。请核对最后一条开发记录。')
    if(!g.result.ok){row.state='attention';save(row);return}
   }else if(d.build){
+   if(auto&&!authorized(d,runtime.teamProjectFile))throw Error('policy_changed')
    await (d.repo?repoPlan:plan)(opts)
    if(!stopped()&&unanimous(d)){
     return requestApproval()
+   }
+   if(auto&&!stopped()){
+    await refresh('未达成共识 · 已暂停')
+    await report(d,row.message,notify)
+    row.state='attention';save(row);return
    }
   }else await discuss(opts)
   if(!stopped()){row.state='done';save(row)}
@@ -477,7 +533,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  function schedule(row){
   if(scheduled.has(row.message)){setTimeout(()=>{if(isRunning(row.message))schedule(row)},100);return}
   scheduled.add(row.message)
-  enqueue('thread:'+(row.thread||row.message),()=>work(row)).catch(()=>{
+  enqueue('thread:'+(row.thread||row.message),()=>work(row)).catch(err=>{
+   console.error('team stage',err?.name,err?.stack?.match(/team[.]mjs:[0-9]+/)?.[0],String(err?.message||'').match(/^[a-z_]{1,60}$/)?.[0]||'unexpected')
    if(!isRunning(row.message))return
    row.state='attention';save(row);console.error('team delivery needs review',row.message)
    if(row.thread)send('paperclip',row.thread,'讨论已暂停，发送状态需核对。请检查已收到的答复后再发起新任务。').catch(()=>{})
@@ -628,7 +685,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    text=again?'请根据本串前文继续原讨论，处理未解决的问题。原题：'+h.text.slice(-850):steer[1].trim()
   }
   if(!roles.length&&old&&JSON.parse(old.payload).local&&/^(?:继续|续聊|!continue)[\s：:]/.test(text))roles=JSON.parse(old.payload).roles
-  if(!roles.length&&!/^(?:本机项目|项目列表)$/.test(text))return old?noop:prior(e)
+  if(!roles.length&&old&&/^继续开发[ ：:]+./.test(text)&&e.receivedByBot==='paperclip')roles=['codex']
+  if(!roles.length&&text!=='项目上下文'&&!/^(?:本机项目|项目列表)$/.test(text))return old?noop:prior(e)
   if(!root&&!old&&Date.parse(m.timestamp)<installedAt)return e.receivedByBot==='paperclip'?prior(e):noop
   if(!text||m.mentionEveryone||m.mentionRoles?.length||redactText(text).redacted||/<[@#]/.test(text))return noop
   const priorModels=(again||steer)?(h.models||{}):prefs.getDefaults(m.author.id)
@@ -638,7 +696,33 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'模型或档位无效，未启动。请在主频道发送「模型设置」查看可选项。')
    return noop
   }
-  const priorLocal=old&&JSON.parse(old.payload)
+  const scope={guild:guildId,parent,initiator:m.author.id}
+  const previousData=old&&JSON.parse(old.payload)
+  const projectRow=old&&db.prepare(`select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and
+    (json_type(payload,'$.target.alias') is not null or json_type(payload,'$.local.alias') is not null) order by at desc,rowid desc limit 1`).get(m.channelId,m.author.id)
+  const projectData=projectRow&&JSON.parse(projectRow.payload)
+  const current=projectData?.target||projectData?.local
+  if(current&&text==='项目上下文'){
+   const home=locate(db,scope,current)
+   if(home?.thread===m.channelId&&e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'context:'+m.author.id,'view',Date.now()).changes)
+    await send('paperclip',m.channelId,safeBody('**项目上下文 · '+current.alias+'**\n'+home.context))
+   return noop
+  }
+  if(current&&/^继续开发[ ：:]+./.test(text))text='本机团队 '+current.alias+' '+text.replace(/^继续开发[ ：:]+/,'')
+  if(text==='项目上下文')return noop
+  const priorLocal=/^本机团队\s/.test(text)||(/^本机\s/.test(text)&&roles[0]!==previousData?.local?.role)?null:previousData
+  const route=target=>{
+   const found=locate(db,scope,target)
+   if(!root&&current&&(current.alias!==target.alias||current.pin!==target.pin))return false
+   if(!found)return {}
+   if(!root&&!current)return false
+   if(!root&&found.thread!==m.channelId||found.busy&&!replace&&!steer||superseded(m.id,found.thread)){
+    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'project:'+m.author.id,'busy',Date.now()).changes)
+     void send('paperclip',m.channelId,'请回到原项目串。上轮执行或审批未结束时不会重复开工。https://discord.com/channels/'+guildId+'/'+found.thread).catch(()=>{})
+    return false
+   }
+   return found
+  }
   let lookup
   if(root&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
    let aliases=[]
@@ -677,7 +761,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      await send('paperclip',m.channelId,reason)
     return noop
    }
-   if(old&&!priorLocal?.local)return warn('请在主频道单独发起本机任务。')
+   if(old&&!priorLocal?.local&&!current)return warn('请在主频道单独发起本机任务。')
    if(old&&['running','pending'].includes(old.state))return warn('本串已在执行或等待批准，请先完成或停止。')
    let l
    try{
@@ -693,10 +777,13 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(lookup)l.githubReview={number:lookup.number}
     else l.network=true
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
+   const home=route(l)
+   if(!home)return noop
+   if(!l.githubReview&&!l.session&&home.sessions?.[l.role])l.session=home.sessions[l.role]
    const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊'+(l.role==='antigravity'?'（如已在 Mac 确认导入，沿用该 CLI 副本）':''):' · 新会话')+'\n'+l.prompt+
     '\n允许项目内读写、联网、运行本机工具。原生边界权限按需确认，不自动提权或合并。'
-   const data={local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
-   const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
+   const data={...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
+   const row={message:m.id,thread:home.thread||(root?null:m.channelId),at:Date.now(),state:'running',data}
    if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
    return noop
   }
@@ -733,10 +820,13 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
   }
+  const home=multi?route(target):{}
+  if(!home)return noop
+  const autonomy=multi&&(root||current?.alias===target.alias)&&!m.editedTimestamp&&!m.edited_timestamp&&!replace&&policyFor(target,runtime.teamProjectFile)
   const cloudRoles=direct&&!build?roles.filter(r=>remote.includes(r)):[]
-  const data={...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
+  const data={...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{}}
-  const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
+  const row={message:m.id,thread:home.thread||(root?null:m.channelId),at:Date.now(),state:'running',data}
   db.exec('BEGIN IMMEDIATE')
   let inserted
   try{
@@ -763,7 +853,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   schedule({...row,state:'running',data:d});return true
  }
  runtime.retryPreflight=retryPreflight
- runtime.resumeTeam=(startupRows)=>{maintain();for(const row of db.prepare("select * from team_discussion where state='running' order by at,rowid").all())if(!startupRows||startupRows.get(row.message)===row.payload)schedule({...row,recovering:true,data:JSON.parse(row.payload)})
+ runtime.resumeTeam=(startupRows)=>{recovered=true;maintain();for(const row of db.prepare("select * from team_discussion where state='running' order by at,rowid").all())if(!scheduled.has(row.message)&&(!startupRows||startupRows.get(row.message)===row.payload))schedule({...row,recovering:true,data:JSON.parse(row.payload)})
   const file=new URL('./retry-preflight.json',import.meta.url)
   if(existsSync(file)){
    try{

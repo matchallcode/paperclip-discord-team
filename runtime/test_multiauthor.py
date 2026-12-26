@@ -272,3 +272,15 @@ class MultiAuthorTest(unittest.TestCase):
         with self.assertRaisesRegex(Stop,'corrupt_checkpoint'):
             self.persistent(self.task)
         self.assertEqual(len(self.calls),4)
+
+    def test_retry_format_once_without_manufacturing_votes(self):
+        def fake(role,prompt,choice):
+            answer = self.task(role,prompt,choice)
+            if role=='codex' and 'peerDiff' in prompt and 'Incorrect review format' not in prompt:
+                return 'Please look at this'
+            return answer
+        result=self.persistent(fake)
+        self.assertEqual(len(self.calls),5)
+        self.assertEqual(result['reviews']['codex'],'PASS coverage checked')
+        self.assertEqual(self.persistent(fake),result)
+        self.assertEqual(len(self.calls),5)

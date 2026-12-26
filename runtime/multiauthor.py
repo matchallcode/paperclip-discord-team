@@ -190,9 +190,15 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
                 result = validate(answer)
                 break
             except Stop as exc:
-                if attempt or 'batch' not in data:
+                if attempt:
                     raise
-                instruction += ' Previous output was rejected: '+str(exc)+'. Fix this and retry. '
+                if 'batch' in data:
+                    instruction += (' Previous output was rejected: '+str(exc)+
+                                    '. Retry with minimal exact old/new replacements for existing files. ')
+                elif str(exc) == 'invalid_review':
+                    instruction += ' Incorrect review format. Return PASS or FIX plus the reason on one line. '
+                else:
+                    raise
         _save(path,answer)
         return result
 

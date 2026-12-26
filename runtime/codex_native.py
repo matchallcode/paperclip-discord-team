@@ -37,9 +37,11 @@ def _check_scope(session,read_only,network,ephemeral,permission):
     if type(network) is not bool or (network and (read_only or not callable(permission))):
         raise ValueError('codex_network_scope')
 
-def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False, ephemeral=False):
+def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False, ephemeral=False, on_created=None):
     """Caller binds UUID and workspace to one initiator and serializes turns."""
     _check_scope(session,read_only,network,ephemeral,permission)
+    if on_created is not None and (not callable(on_created) or session or ephemeral or not read_only):
+        raise ValueError('codex_session_callback_scope')
     root=cwd.resolve(strict=True)
     if not root.is_dir() or not prompt.strip():
         raise ValueError('codex_invalid_request')
@@ -75,7 +77,7 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         timer.start()
         try:
             if permission is not None:
-                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network,ephemeral=ephemeral)
+                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network,ephemeral=ephemeral,on_created=on_created)
             proc.stdin.write(prompt.encode('utf-8'))
             proc.stdin.close()
             for line in proc.stdout:
@@ -155,7 +157,7 @@ def _review(root, method, params, changes, permission):
             and '/Users/' not in detail and permission({'kind':kind,'detail':detail}) is True)
 
 
-def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False, ephemeral=False):
+def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False, ephemeral=False, on_created=None):
     _check_scope(session,read_only,network,ephemeral,permission)
     # One official stdio connection per turn. Never grant a persistent policy amendment.
     def send(**msg):
@@ -199,6 +201,10 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
             or sandbox['type'] != ('readOnly' if read_only else 'workspaceWrite') or sandbox['networkAccess'] is not network
             or any(Path(x).resolve()!=root for x in sandbox.get('writableRoots',[]))):
         raise RuntimeError('codex_scope_mismatch')
+    if on_created is not None:
+        if session or ephemeral or not read_only:
+            raise ValueError('codex_session_callback_scope')
+        on_created(sid)
     tid = call(3,'turn/start',dict(threadId=sid,effort=effort,model=model,
                                    input=[{'type':'text','text':prompt}]))['turn']['id']
     answer = None
