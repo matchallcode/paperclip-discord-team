@@ -106,6 +106,9 @@ def turn(cwd,sid,prompt,model,event):
     project(sid,cwd)
     anchor=cursor(sid)
     marker='PDT24-'+uuid.uuid4().hex
+    register=getattr(event,'register_desktop',None)
+    if register:
+        register(sid,marker)
     # Never retry a send on an ambiguous result, including a lost socket.
     try:
         result=call('send',sid,model=model,prompt=marker+'\n'+prompt)

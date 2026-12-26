@@ -170,7 +170,7 @@ test('opted-in owner sends the original PR request to one native session with to
  assert.equal(h.executions.length,3)
 })
 
-test('owner turns exchange only delivered peer output between their own native sessions',async t=>{
+test('owner sessions share the full delivered conversation across both roles',async t=>{
  const h=setup(t),p=h.root+'/owner-tools.json'
  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
  h.runtime.ownerFile=p
@@ -178,7 +178,8 @@ test('owner turns exchange only delivered peer output between their own native s
  h.db.prepare('update team_models set payload=? where owner=?').run(JSON.stringify({
   codex:{model:'gpt-6.3-astra',effort:'medium'},antigravity:{model:'gemini-4-neon',effort:'xhigh'}
  }),h.owner)
- h.runtime.discord.request=async(role,method,path)=>h.sent.map(m=>({...m,channel_id:m.channelId,type:0,edited_timestamp:null}))
+ let requests=0
+ h.runtime.discord.request=async()=>{requests++;throw Error('offline')}
  const agy=async(channelId,text)=>{
   const tag=h.bots.antigravity.botUserId
   const message={id:h.id(),channelId,guildId:guild,author:{id:h.owner,bot:false},mentions:[{id:tag}],
@@ -206,10 +207,16 @@ test('owner turns exchange only delivered peer output between their own native s
  h.flags.nativeAnswer='marker-C'
  await h.send('继续核对',thread)
  const next=h.executions[2].input.local
- assert.deepEqual(JSON.parse(next.sharedContext),[{message:second,role:'antigravity',request:'检查 A',answer:'marker-B'}])
+ assert.deepEqual(JSON.parse(next.sharedContext),[...turns,{message:second,role:'antigravity',request:'检查 A',answer:'marker-B'}])
  assert.equal(next.session,JSON.parse(h.row(thread).payload).development.result.session)
  await h.send('继续 做 D',thread,false)
- assert.equal(h.executions[3].input.local.sharedContext,undefined)
+ assert.equal(JSON.parse(h.executions[3].input.local.sharedContext).length,3)
+ for(let i=4;i<=13;i++)await h.send('继续 做 '+i,thread,false)
+ const long=JSON.parse(h.executions[13].input.local.sharedContext)
+ assert.equal(long.length,13)
+ assert.deepEqual(long[0],turns[0])
+ assert.equal(long.at(-1).request,'做 12')
+ assert.equal(requests,0)
  chmodSync(p,0o644)
  const gated=await h.send('继续 做 E',thread,false)
  assert.equal(h.row(gated).state,'pending')
@@ -233,20 +240,40 @@ test('peer history verifies every Discord page and every project boundary before
  const args={db:h.db,thread,d,config:h.runtime.config,names:{codex:'Codex'},
   id:s=>createHash('sha256').update(s).digest('hex')}
  const read=(page=pages,extra={})=>peerContext({...args,discord:{request:async()=>page},...extra})
- const peer=await read()
- assert.ok(Buffer.byteLength(peer.text)<=12288)
- assert.match(peer.text,/first-line.*节选.*last-line/)
+ // Simulate a legacy row with receipts only, fragmented across non-adjacent pages.
+ delete source.development.result.delivered
+ const reset=()=>h.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(source),thread)
+ reset()
+ let cancelled=false,calls=0
+ assert.equal(await read([],{stopped:()=>cancelled,discord:{request:async()=>{
+  cancelled=true;calls++
+  return pages.slice(0,1)
+ }}}),undefined)
+ assert.equal(calls,1)
+ assert.equal(JSON.parse(h.row(thread).payload).development.result.delivered,undefined)
+ const fetched=[]
+ const peer=await read([],{discord:{request:async(role,method,path,{query})=>{
+  const anchor=query.get('around')
+  fetched.push(anchor)
+  return pages.filter(m=>m.id===anchor)
+ }}})
+ assert.deepEqual(fetched,pages.map(m=>m.id))
+ assert.ok(Buffer.byteLength(peer.text)>12288)
+ assert.equal(JSON.parse(peer.text)[0].answer.replaceAll('\n',''),h.flags.nativeAnswer.replaceAll('\n',''))
+ assert.deepEqual(await read([]),peer)
+ reset()
+ const unavailable={through:undefined,text:undefined,count:0,missing:1}
  assert.equal(peer.through,thread)
- assert.equal(await read(pages.slice(1)),undefined)
+ assert.deepEqual(await read(pages.slice(1)),unavailable)
  assert.equal(await read(pages,{thread:h.id()}),undefined)
  for(const change of [{guild:h.id()},{parent:h.id()},{initiator:h.other},
    ...[{alias:'foreign'},{ownerTools:false},{pin:'other'}].map(x=>({local:{...d.local,...x}}))])
   assert.equal(await read(pages,{d:{...d,...change}}),undefined)
  for(const change of [{guild_id:h.id()},{channel_id:h.id()},{webhook_id:h.id()},{id:h.id()},
    {author:{id:h.id(),bot:true}},{edited_timestamp:new Date().toISOString()},{content:pages[0].content+'!'}]){
-  assert.equal(await read([{...pages[0],...change},...pages.slice(1)]),undefined)
+  assert.deepEqual(await read([{...pages[0],...change},...pages.slice(1)]),unavailable)
  }
- assert.equal(await read([],{discord:{request:async()=>{throw Error('offline')}}}),undefined)
+ assert.deepEqual(await read([],{discord:{request:async()=>{throw Error('offline')}}}),unavailable)
  for(const mutate of [x=>delete x.sent['native:codex'],x=>x.development.approvedBy=h.other,
    x=>x.local.ownerTools=false,x=>x.development.status='executing',x=>x.development.authorization='manual']){
   const row=structuredClone(source)
@@ -254,4 +281,16 @@ test('peer history verifies every Discord page and every project boundary before
   h.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(row),thread)
   assert.equal(await read(),undefined)
  }
+})
+
+test('GUI cancellation requires a matching idle receipt and distinguishes late requests',async()=>{
+ const {confirmStop}=await import('./team.mjs')
+ const turn={sid:'one',marker:'unique'},seen=[]
+ const notify=text=>seen.push(text)
+ await confirmStop(turn,notify,()=>JSON.stringify({ok:true}),1)
+ await confirmStop(turn,notify,()=>JSON.stringify({cancelled:true}),1)
+ await confirmStop(turn,notify,null,0)
+ assert.match(seen[0],/正常结束/)
+ assert.match(seen[1],/确认停止/)
+ assert.match(seen[2],/尚未收到/)
 })

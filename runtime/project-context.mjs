@@ -42,23 +42,39 @@ export function locate(db,{guild,parent,initiator},target){
  return {thread,context,sessions,running:recent.some(x=>x.state==='running'),busy:recent.some(x=>['pending','running'].includes(x.state))}
 }
 
-// Only share final text actually posted by the peer. Do not retain a second copy
-// of the answer, private ACP history, model reasoning or raw tool arguments.
+// Keep a snapshot of delivered owner turns in the existing discussion ledger.
+// Never persist the assembled history, ACP events or tool arguments.
 const snowflake=s=>typeof s==='string'&&/^\d{17,20}$/.test(s)
-function excerpt(text,budget){
- const clean=redactText(text).text.replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu,' ')
- if(Buffer.byteLength(JSON.stringify(clean))<=budget)return clean
- const chars=Array.from(clean)
- for(let n=Math.floor(budget/2);n>0;n=Math.floor(n*0.8)){
-  const clipped=chars.slice(0,n).join('')+'\n[…节选…]\n'+chars.slice(-n).join('')
-  if(Buffer.byteLength(JSON.stringify(clipped))<=budget)return clipped
+const clean=text=>redactText(text).text.replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu,' ')
+
+// Old rows only recorded Discord receipts. Fetch around each uncovered receipt
+// instead of paging through unrelated chat. Reuse pages within this request.
+async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,message,receipts){
+ const key='native:'+role,parts=[]
+ for(const [i,receipt] of receipts.entries()){
+  if(stopped())return
+  if(!wire.has(receipt)){
+   const page=await discord.request(role,RequestMethod.Get,Routes.channelMessages(thread),
+     {query:new URLSearchParams({limit:'100',around:receipt})})
+   if(!Array.isArray(page)||page.length>100)return
+   for(const m of page){
+    if(m?.channel_id===thread&&(m.guild_id==null||m.guild_id===guild)&&
+       m.author?.id===bot.botUserId&&m.author.bot===true&&!m.webhook_id&&m.type===0&&
+       m.edited_timestamp===null&&typeof m.content==='string')wire.set(m.id,m.content)
+   }
+  }
+  const raw=wire.get(receipt)
+  const prefix='**'+names[role]+'**'+(receipts.length>1?' ('+(i+1)+'/'+receipts.length+')':'')+'\n'
+  const suffix='\n'+computeOriginMarker(id(message+':'+key),key,thread,1,i)
+  if(!raw?.startsWith(prefix)||!raw.endsWith(suffix))return
+  parts.push(raw.slice(prefix.length,-suffix.length))
  }
+ if(parts.every(Boolean))return clean(parts.join('\n'))
 }
-export async function peerContext({db,discord,config,names,id,thread,d}){
+
+export async function peerContext({db,discord,config,names,id,thread,d,stopped=()=>false}){
  const {guild,parent,initiator,local}=d
- const role=local.role==='codex'?'antigravity':'codex'
- const bot=config.bots[role]
- if(!snowflake(thread)||!local.ownerTools||!bot||bot.enabled===false)return
+ if(!snowflake(thread)||local.ownerTools!==true||!['codex','antigravity'].includes(local.role))return
  const history=db.prepare(`select message,payload from team_discussion
    where thread=? and state='done' and json_extract(payload,'$.guild')=?
    and json_extract(payload,'$.parent')=? and json_extract(payload,'$.initiator')=?
@@ -67,40 +83,34 @@ export async function peerContext({db,discord,config,names,id,thread,d}){
    and json_extract(payload,'$.development.authorization')='owner-native'
    and json_extract(payload,'$.development.status')='completed'
    and json_extract(payload,'$.development.approvedBy')=?
-   order by at desc,rowid desc limit 12`).all(thread,guild,parent,initiator,local.alias,local.pin,initiator)
- const pending=[],key='native:'+role
+   order by at,rowid`).all(thread,guild,parent,initiator,local.alias,local.pin,initiator)
+ const turns=[],wire={codex:new Map(),antigravity:new Map()},offline=new Set()
+ let missing=0
  for(const {message,payload} of history){
-  const h=JSON.parse(payload),r=h.development.result
-  if(!snowflake(message)||!r?.session)continue
-  if(h.local.role===local.role&&local.session===r.session&&r.peerThrough)break
-  if(h.local.role!==role||h.sent?.[key]!==true||h.local.prompt!==h.text||typeof h.text!=='string')continue
+  if(stopped())return
+  const h=JSON.parse(payload),r=h.development.result,role=h.local.role,key='native:'+role
+  if(!['codex','antigravity'].includes(role)||h.sent?.[key]!==true||h.local.ownerTools!==true)continue
+  const bot=config.bots[role]
   const receipts=Object.keys(h.receipts||{}).filter(k=>k.startsWith(key+':'))
     .map((_,i)=>h.receipts[key+':'+i])
-  if(!receipts.length||receipts.length>45||!receipts.every(snowflake))continue
-  pending.push({message,request:h.text,receipts})
+  if(!snowflake(message)||!r?.session||h.local.prompt!==h.text||typeof h.text!=='string'||
+     !bot||bot.enabled===false||!snowflake(bot.botUserId)||!receipts.length||!receipts.every(snowflake)){
+   missing++;continue
+  }
+  let answer
+  if(r.delivered?.bot===bot.botUserId&&typeof r.delivered.answer==='string')answer=r.delivered.answer
+  else if(!offline.has(role)){
+   try{answer=await recover({discord,names,id,thread,guild,stopped},wire[role],role,bot,message,receipts)}
+   catch{offline.add(role)}
+   if(stopped())return
+   if(answer){
+    r.delivered={bot:bot.botUserId,answer}
+    db.prepare("update team_discussion set payload=? where message=? and thread=? and state='done' and payload=?")
+     .run(JSON.stringify(h),message,thread,payload)
+   }
+  }
+  if(!answer){missing++;continue}
+  turns.push({message,role,request:clean(h.text),answer:clean(answer)})
  }
- if(!pending.length)return
- let page
- try{
-  page=await discord.request(role,RequestMethod.Get,Routes.channelMessages(thread),
-    {query:new URLSearchParams({limit:'100',around:pending[0].receipts.at(-1)})})
- }catch{return}
- if(!Array.isArray(page)||page.length>100)return
- const wire=new Map(page.filter(m=>m?.channel_id===thread&&(m.guild_id==null||m.guild_id===guild)&&
-   m.author?.id===bot.botUserId&&m.author.bot===true&&!m.webhook_id&&m.type===0&&
-   m.edited_timestamp===null&&typeof m.content==='string').map(m=>[m.id,m.content]))
- const turns=[]
- for(const {message,request,receipts} of pending){
-  const parts=receipts.map((receipt,i)=>{
-   const raw=wire.get(receipt)
-   const prefix='**'+names[role]+'**'+(receipts.length>1?' ('+(i+1)+'/'+receipts.length+')':'')+'\n'
-   const suffix='\n'+computeOriginMarker(id(message+':'+key),key,thread,1,i)
-   if(raw?.startsWith(prefix)&&raw.endsWith(suffix))return raw.slice(prefix.length,-suffix.length)
-  })
-  if(!parts.every(Boolean))continue
-  const turn={message,role,request:excerpt(request,1600),answer:excerpt(parts.join('\n'),9600)}
-  if(Buffer.byteLength(JSON.stringify([turn,...turns]))>12288)break
-  turns.unshift(turn)
- }
- if(turns.length)return {through:turns.at(-1).message,text:JSON.stringify(turns)}
+ if(turns.length||missing)return {through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
 }
