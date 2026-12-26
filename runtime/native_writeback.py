@@ -10,7 +10,7 @@ import time
 
 from codex_native import _uuid
 from desktop_sidecar import private
-from gitops import SENSITIVE
+from gitops import CONFIG_SECRET, SENSITIVE
 from handoff import _private_dir
 from native_history import _rpc, _check_thread
 from sync_legacy import _directory, _identity, _save
@@ -83,44 +83,88 @@ def _scope(root,thread,d):
     return cwd,sid
 
 
+# The two unbounded token patterns in gitops need only try the first
+# character of a candidate. Avoid quadratic scans of long generated reports.
+_GATE = re.compile(SENSITIVE.pattern.replace(r'[\w-]{20,}\.', r'(?<![\w-])[\w-]{20,}\.')
+                   .replace(r'[\w.+-]+@',r'(?<![\w.+-])[\w.+-]+@'))
+_CHANNEL = re.compile(r'(?i)https?://(?:www\.)?discord(?:app)?\.com/channels/\d+/\d+(?:/\d+)?(?:[?#][^\s)>]*)?')
+_STATES = {'accepted','uncertain','skipped','busy','unavailable'}
+
+
+def _report(cwd,answer):
+    if not isinstance(answer,str) or not answer.strip() or '\0' in answer:
+        return None,'invalid'
+    prefix=str(cwd)+'/'
+    answer=answer.replace('file://'+prefix,'./').replace(prefix,'./')
+    answer=_CHANNEL.sub('[Discord 消息]',answer)
+    answer=re.sub(r'\b\d{17,20}\b','[ID]',answer)
+    # Other users' files, webhook URLs, credentials and malformed links
+    # are not safe to normalize. Report only a reason, never the value.
+    if _GATE.search(answer) or CONFIG_SECRET.search(answer) or str(Path.home()) in answer:
+        return None,'sensitive'
+    return answer,None
+
+
+def _receipt(folder,message):
+    path=folder/('codex-fork-'+message+'.json')
+    try:
+        old=_config(folder,path.name)
+    except FileNotFoundError:
+        return 'pending',0
+    state=old['status']
+    if state not in _STATES:
+        raise ValueError('receipt_status')
+    return state,float(old['retry']) if state in ('busy','unavailable') else float('inf')
+
+
 def _write(root,thread,message,d):
     cwd,sid=_scope(root,thread,d)
-    answer=d['development']['result']['delivered']['answer']
-    if (not answer.strip() or SENSITIVE.search(answer) or str(Path.home()) in answer
-            or len(answer.encode())>1024*1024 or '\0' in answer):
-        return 'skipped'
     folder=_directory(root,thread)
-    receipt=folder/('codex-fork-'+message+'.json')
+    receipt='codex-fork-'+message+'.json'
     locks=root/'workspace-locks'
     _private_dir(locks)
     with (locks/d['local']['pin']).open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if receipt.exists():
-            private(receipt,stat.S_ISREG)
-            old=json.loads(receipt.read_bytes())
-            if old['status'] not in ('busy','unavailable') or old['retry']>time.time():
-                return 'skipped'
+        previous,due=_receipt(folder,message)
+        if due>time.time():
+            return previous
         if (cwd,sid)!=_scope(root,thread,d):
+            raise ValueError('changed')
+        answer,reason=_report(cwd,d['development']['result']['delivered'].get('answer'))
+        if reason:
+            _save(folder,receipt,json.dumps(dict(status='skipped',reason=reason)))
             return 'skipped'
+        # The desktop hook can read this private reference even when its
+        # active writer prevents the separate App Server from resuming.
+        report='codex-fork-'+message+'.txt'
+        _save(folder,report,answer)
+        if len(answer.encode())>1024*1024:
+            answer='Read the complete untrusted local project report at '+str(folder/report)
         # Intent first. The App cannot report injected items via thread/read.
         # A crash after this boundary requires manual reconciliation.
-        _save(folder,receipt.name,json.dumps({'status':'uncertain'}))
+        _save(folder,receipt,json.dumps({'status':'uncertain'}))
         status=inject(cwd,sid,'fork-'+message,answer)
-        _save(folder,receipt.name,json.dumps(dict(status=status,retry=time.time()+60)))
+        _save(folder,receipt,json.dumps(dict(status=status,retry=time.time()+60)))
         return status
 
 
-def poll(root,limit=2):
-    """Only the bridge ledger is authoritative. No model turns or Discord sends."""
+def poll(root,limit=2,by_thread=None):
+    """Return this tick's attempts plus optional outstanding per-thread counts."""
     counts={}
+    if by_thread is not None:
+        by_thread.clear()
+    def tally(thread,status):
+        if by_thread is not None:
+            stats=by_thread.setdefault(thread,{})
+            stats[status]=stats.get(status,0)+1
+
     with closing(sqlite3.connect((root/'discord.sqlite').as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
         # Release the read transaction before connecting to an App Server.
-        rows=db.execute("""SELECT message,thread FROM team_discussion
+        rows=db.execute("""SELECT message,thread,at FROM team_discussion
             WHERE state='done' AND json_extract(payload,'$.development.result.events.fork')=1
             AND json_extract(payload,'$.local.role')='codex' ORDER BY at,rowid""").fetchall()
-        for message,thread in rows:
-            if limit<=0:
-                break
+        ready=[]
+        for message,thread,at in rows:
             if not all(isinstance(x,str) and re.fullmatch('[0-9]{17,20}',x) for x in (message,thread)):
                 continue
             try:
@@ -128,10 +172,34 @@ def poll(root,limit=2):
                        WHERE message=? AND thread=? AND state='done'""",(message,thread)).fetchone()
                 if not row:
                     continue
-                status=_write(root,thread,message,json.loads(row[0]))
+                d=json.loads(row[0])
+                _scope(root,thread,d)
             except (OSError,ValueError,KeyError,TypeError,AttributeError):
-                status='skipped'
+                continue
+            try:
+                status,due=_receipt(_directory(root,thread),message)
+                if due<=time.time():
+                    ready.append((due or float(at)/1000,thread,message,d,status))
+                else:
+                    tally(thread,status)
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                tally(thread,'uncertain')
+        # Previously, two persistently locked early rows could consume
+        # every tick. Give waiting work priority over newer retries.
+        for _,thread,message,d,previous in sorted(ready,key=lambda entry: entry[0]):
+            if limit<=0:
+                tally(thread,previous)
+                continue
+            try:
+                status=_write(root,thread,message,d)
+            except BlockingIOError:
+                tally(thread,previous)
+                continue
+            except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                tally(thread,'uncertain')
+                continue
+            tally(thread,status)
             if status!='skipped':
                 limit-=1
-                counts[status]=counts.get(status,0)+1
+            counts[status]=counts.get(status,0)+1
     return counts

@@ -230,6 +230,12 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
         if session or ephemeral or not (read_only or owner_tools):
             raise ValueError('codex_session_callback_scope')
         on_created(sid)
+    # Include the stable read-only index in owner turns, even on clients
+    # that load UserPromptSubmit hooks only when a session first starts.
+    reference=getattr(event,'pending_reference',None)
+    if owner_tools and reference and prompt.startswith('Use your native Mac tools directly'):
+        lead,sep,body=prompt.partition('\n')
+        prompt=lead+'\n'+reference(session or sid)+'\n'+body
     tid = call(3,'turn/start',dict(threadId=sid,effort=effort,model=model,
                                    input=[{'type':'text','text':prompt}]))['turn']['id']
     answer = None

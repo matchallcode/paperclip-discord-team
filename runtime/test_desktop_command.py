@@ -163,6 +163,39 @@ class DesktopCommand(TestCase):
             time.sleep(.02)
         self.fail('orphaned background command')
 
+    def test_background_without_wait_keeps_stop_after_shell_exit(self):
+        proc = self.start("trap '' TERM; /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $! > ready; exit 7")
+        pid = int((self.cwd/'ready').read_text())
+        self.assertEqual(proc.wait(timeout=3),7)
+        group = os.getpgid(pid)
+        self.assertNotEqual(pid,group)
+        self.assertTrue(list(self.receipt.parent.glob('*.active')))
+        self.db.execute("update team_discussion set state='stopped',payload=json_set(payload,'$.stopMessage','123')")
+        self.db.commit()
+        until = time.monotonic()+3
+        while time.monotonic()<until:
+            if self.receipt.exists() and not list(self.receipt.parent.glob('*.active')):
+                try:
+                    os.getpgid(pid)
+                except ProcessLookupError:
+                    break
+            time.sleep(.025)
+        else:
+            self.fail('background process escaped cancellation after shell exited')
+        self.assertEqual(json.loads(self.receipt.read_text())['pid'],group)
+
+    def test_done_turn_releases_background_without_wait(self):
+        proc = self.start('(sleep 3; touch done) </dev/null >/dev/null 2>&1 & echo $! > ready')
+        self.assertEqual(proc.wait(timeout=2),0)
+        self.db.execute("update team_discussion set state='done'")
+        self.db.commit()
+        until = time.monotonic()+5
+        while time.monotonic()<until and not (self.cwd/'done').exists():
+            time.sleep(.05)
+        self.assertTrue((self.cwd/'done').exists())
+        self.assertFalse(list(self.receipt.parent.glob('*.active')))
+        self.assertFalse(self.receipt.exists())
+
     def test_successful_turn_does_not_stop_service(self):
         proc = self.start('touch ready; sleep 3; echo ok > done',IsDaemon=True)
         self.db.execute("update team_discussion set state='done'")

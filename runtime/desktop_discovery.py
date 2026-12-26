@@ -58,3 +58,45 @@ def discover(cwd):
     sid = next(iter(matches))
     desktop_sidecar.project(sid, cwd)
     return sid
+
+
+def _deleted(sid):
+    # A missing index, failed lookup, stale row or remaining native database
+    # is inconclusive. Never relink on an offline client, archive or mismatch.
+    try:
+        with closing(sqlite3.connect(_INDEX.as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            if db.execute('SELECT 1 FROM conversation_summaries WHERE conversation_id=?',(sid,)).fetchone():
+                return False
+            folder=_INDEX.parent/'conversations'
+            if not folder.is_dir() or folder.is_symlink():return False
+            try:(folder/(sid+'.db')).lstat()
+            except FileNotFoundError:return True
+    except (OSError,sqlite3.Error):
+        pass
+    return False
+
+
+def recover(root,cwd,thread,pin,old,model):
+    """Only for an authorized auto-bound desktop under the workspace lock."""
+    from sync_legacy import binding,_identity,_save,_directory
+    if _identity(cwd,thread,old)['pin']!=pin or binding(root,cwd,thread,old)!=(old,True):
+        raise AgyError('desktop_binding_conflict')
+    try:
+        desktop_sidecar.project(old,cwd)
+        return old
+    except AgyError as exc:
+        if str(exc)!='desktop_conversation_missing' or not _deleted(old):raise
+    sid=discover(cwd)
+    if not sid:
+        from desktop_create import create
+        sid=create(cwd,pin,model,replacing=old)
+    desktop_sidecar.project(sid,cwd)
+    if (sid==old or not _deleted(old) or _identity(cwd,thread,sid)['pin']!=pin
+            or binding(root,cwd,thread,old)!=(old,True)):
+        raise AgyError('desktop_binding_conflict')
+    target=_directory(root,thread)
+    name='antigravity-binding.json'
+    state=json.loads((target/name).read_bytes())
+    _save(target,'antigravity-binding-'+old+'.json',json.dumps(state))
+    _save(target,name,json.dumps(dict(state,selected=sid)))
+    return sid

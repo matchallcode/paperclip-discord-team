@@ -1,0 +1,143 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {DatabaseSync} from 'node:sqlite'
+import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
+import {tmpdir} from 'node:os'
+import {bind} from './workspace.mjs'
+import {projectCards,describeSync} from './project-card.mjs'
+
+function setup(t){
+ const root=realpathSync(mkdtempSync(tmpdir()+'/pdt-card-'))
+ const db=new DatabaseSync(':memory:')
+ t.after(()=>{db.close();rmSync(root,{recursive:true,force:true})})
+ db.exec('create table team_discussion(message text primary key,thread text,state text,payload text,at integer)')
+ let seq=121000000000000000n
+ const id=()=>String(++seq)
+ const guild=id(),parent=id(),initiator=id(),thread=id(),other=id()
+ const save=(name,obj)=>{
+  const path=root+'/'+name+'.json'
+  writeFileSync(path,JSON.stringify(obj),{mode:0o600})
+  return path
+ }
+ const ownerFile=save('owner',{enabled:true,guild,parent,initiator})
+ const projectFile=save('project',{demo:root})
+ const snapshot=(at=Date.now()/1000,state='ok')=>save('status',{at,stats:{projects:{
+  [thread]:{at,state,lastSuccess:at,writeback:{busy:2,pending:3,uncertain:1},invalidAttachments:4},
+  [other]:{at,state:'busy',invalidAttachments:924}
+ }}})
+ const sent=[],edits=[],acks=[],stops=[],syncs=[]
+ const discord={
+  getBotStatus:()=>({enabled:true,state:'online',verified:true}),
+  async postMessage(role,channelId,payload){
+   const msg={role,channelId,...payload,id:id()}
+   sent.push(msg)
+   return msg
+  },
+  async editMessage(role,channelId,messageId,payload){edits.push({role,channelId,messageId,...payload})},
+  async respondToInteraction(role,ix,token,payload){acks.push(payload)}
+ }
+ const runtime={ownerFile,projectFile,syncFile:snapshot(),store:{db},discord,
+  config:{discord:{guildId:guild,parentChannelId:parent,allowedHumanDiscordUserIds:[initiator,other]}},
+  refreshNative:()=>syncs.push(true)}
+ const open=()=>projectCards(runtime,{codex:'Codex'},async(...args)=>stops.push(args))
+ const add=(state='running')=>{
+  const message=id(),local={alias:'demo',role:'codex',ownerTools:true,pin:bind('demo',projectFile)}
+  const data={guild,parent,initiator,local,text:'private_request',roles:['codex']}
+  db.prepare('insert into team_discussion values(?,?,?,?,?)').run(message,thread,state,JSON.stringify(data),1)
+  return message
+ }
+ const first=add()
+ const click=(cards,action,round=first,extra={})=>cards.handle({
+  guildId:guild,channelId:thread,userId:initiator,receivedByBot:'paperclip',messageId:sent.at(-1).id,
+  interactionId:id(),interactionToken:'fake',customId:'team:project:'+action+':'+round,...extra
+ })
+ return {db,open,add,click,first,initiator,thread,other,id,sent,edits,acks,stops,syncs,snapshot,save,discord}
+}
+
+test('project card is opt-in and persisted, deduplicating concurrent refreshes and heartbeat changes',async t=>{
+ const h=setup(t),a=h.open()
+ await a.show(h.thread,h.initiator)
+ assert.equal(h.sent.length,0)
+ await Promise.all([a.show(h.thread,h.initiator,true),a.show(h.thread,h.initiator,true)])
+ assert.equal(h.sent.length,1)
+ const card=h.sent[0]
+ assert.equal(card.channelId,h.thread)
+ assert.match(card.content,/回填待处理 5/)
+ assert.match(card.content,/失效附件 4/)
+ assert.doesNotMatch(card.content,/private_request|924/)
+ const b=h.open()
+ h.snapshot(Date.now()/1000-20)
+ await b.refresh()
+ assert.equal(h.edits.length,0)
+ h.snapshot(Date.now()/1000,'busy')
+ await Promise.all([b.refresh(),b.refresh()])
+ assert.equal(h.edits.length,1)
+ assert.equal(h.edits[0].messageId,card.id)
+ assert.match(h.edits[0].content,/原会话占用中/)
+ await h.click(b,'queue')
+ assert.match(h.acks.at(-1).content,/回填待处理 5/)
+ assert.equal(h.acks.at(-1).ephemeral,true)
+ await h.click(b,'sync')
+ assert.equal(h.syncs.length,1)
+ assert.equal(h.sent.length,1)
+})
+
+test('project controls recheck the original owner, guild, thread, card, bot and local grant',async t=>{
+ const h=setup(t),a=h.open()
+ await a.show(h.thread,h.other,true)
+ assert.equal(h.sent.length,0)
+ await a.show(h.thread,h.initiator,true)
+ for(const bad of [{userId:h.other},{userId:h.id()},{channelId:h.id()},{guildId:h.id()},
+  {messageId:h.id()},{receivedByBot:'codex'},{customId:'team:project:stop:bad'}]){
+  for(const action of ['view','queue','sync','stop'])await h.click(a,action,h.first,bad)
+ }
+ h.save('owner',{enabled:false})
+ await h.click(a,'stop')
+ await h.click(a,'sync')
+ assert.equal(h.stops.length+h.syncs.length+h.edits.length,0)
+ assert.ok(h.acks.length>0)
+ assert.ok(h.acks.every(x=>x.ephemeral&&!x.content.includes('回填待处理')))
+})
+
+test('old view refreshes the original card but a stale stop cannot cancel its successor',async t=>{
+ const h=setup(t),a=h.open()
+ await a.show(h.thread,h.initiator,true)
+ const next=h.add()
+ await h.click(a,'stop')
+ assert.equal(h.stops.length,0)
+ await h.click(a,'view')
+ const card=h.edits.at(-1)
+ assert.equal(card?.messageId,h.sent[0].id)
+ assert.ok(card.components[0].components.some(b=>b.custom_id==='team:project:stop:'+next))
+ await h.click(a,'stop',next)
+ assert.equal(h.stops.length,1)
+ assert.equal(h.stops[0][0].channelId,h.thread)
+ h.db.prepare("update team_discussion set state='done' where message=?").run(next)
+ await h.click(a,'stop',next)
+ assert.equal(h.stops.length,1)
+ await a.refresh()
+ assert.ok(!h.edits.at(-1).components[0].components.some(b=>b.custom_id.includes(':stop:')))
+})
+
+test('only confirmed unknown message permits manual replacement and previous card loses authority',async t=>{
+ const h=setup(t),a=h.open()
+ await a.show(h.thread,h.initiator,true)
+ const old=h.sent[0].id
+ h.discord.editMessage=async()=>{throw Object.assign(Error('timeout'),{code:'ETIMEDOUT'})}
+ await assert.rejects(a.show(h.thread,h.initiator,true),/timeout/)
+ assert.equal(h.sent.length,1)
+ h.discord.editMessage=async()=>{throw Object.assign(Error('deleted'),{body:{code:10008}})}
+ await a.show(h.thread,h.initiator,true)
+ assert.equal(h.sent.length,2)
+ await h.click(a,'stop',h.first,{messageId:old})
+ assert.equal(h.stops.length,0)
+})
+
+test('project state distinguishes stale heartbeat, stale project, unpaired and failed worker',()=>{
+ const snap={at:999,stats:{projects:{demo:{at:999,state:'ok'}}}}
+ assert.match(describeSync(snap,'demo',false,1120),/过期/)
+ snap.stats.projects.demo.at=800
+ assert.match(describeSync(snap,'demo',false,1000),/过期/)
+ assert.match(describeSync(snap,'other',false,1000),/未配对/)
+ assert.match(describeSync(snap,'demo',true,1000),/异常/)
+})

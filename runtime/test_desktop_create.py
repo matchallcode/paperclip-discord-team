@@ -117,3 +117,11 @@ class DesktopCreate(TestCase):
         self.assertEqual(dc.create(self.cwd,self.pin,MODEL,timeout=1),SID)
         self.project.assert_called_once_with(SID,self.cwd)
         self.run.assert_called_once()
+
+    def test_replacement_has_independent_idempotent_request(self):
+        old='aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+        self.folder=dc._folder(self.pin,old)
+        self.assertNotEqual(self.folder.name,self.name)
+        for _ in range(2):
+            self.assertEqual(dc.create(self.cwd,self.pin,MODEL,replacing=old,timeout=1),SID)
+        self.run.assert_called_once()

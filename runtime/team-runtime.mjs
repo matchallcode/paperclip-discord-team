@@ -124,9 +124,18 @@ async function main() {
     const {HOME,PATH,LANG,PDT_CODEX_BIN}=process.env;
     sync=spawn('/opt/homebrew/bin/python3',['-B',script],{
       env:{HOME,PATH,LANG,PDT_CODEX_BIN},stdio:'ignore',timeout:90000});
-    sync.on('error',()=>{});
-    sync.once('close',()=>{sync=undefined;});
+    sync.on('error',()=>{runtime.syncFault=true;});
+    sync.once('close',code=>{
+      sync=undefined;
+      if(closing)return;
+      if(code!==0&&!runtime.syncFault)console.warn('Native project sync failed or timed out.');
+      runtime.syncFault=code!==0;
+      void runtime.refreshCards().catch(()=>console.warn('Project card update unavailable.'));
+    });
+    return true;
   };
+  let requested=0;
+  runtime.refreshNative=()=>{if(Date.now()-requested<10000)return false;requested=Date.now();return refresh()};
   const interval=setInterval(refresh,30000);
   interval.unref();
   refresh();

@@ -18,6 +18,18 @@ def private(path,kind):
         raise PermissionError('sidecar_permissions')
 
 
+def _missing(payload):
+    """Only handle definitive conversation lookup errors, never generic failures."""
+    if not isinstance(payload,dict):return False
+    err=payload.get('error')
+    if isinstance(err,dict):
+        if err.get('code') in ('NOT_FOUND','not_found',5):return True
+        err=err.get('message')
+    return isinstance(err,str) and bool(re.search(
+        r'\b(?:conversation|cascade|trajectory)\b[^\n]{0,100}\b(?:not found|does not exist)\b|'
+        r'\bnot found:\s*(?:conversation|cascade|trajectory)\b',err,re.I))
+
+
 def dispatch(data):
     sid=data['sid']
     if str(uuid.UUID(sid))!=sid:
@@ -33,6 +45,13 @@ def dispatch(data):
         raise ValueError('operation')
     result=subprocess.run([str(Path.home()/'.gemini/antigravity/bin/agentapi'),*args],
                           capture_output=True,timeout=25)
+    if data['op']=='metadata':
+        for raw in (result.stdout,result.stderr if result.returncode else b''):
+            if not raw:continue
+            try:meta=json.loads(raw)
+            except (ValueError,UnicodeError):continue
+            if _missing(meta):
+                return {'ok':False,'error':'conversation_missing'}
     if result.returncode:
         return {'ok':False,'error':'agentapi_failed'}
     payload=json.loads(result.stdout or b'{}')
@@ -79,6 +98,8 @@ def project(sid,cwd):
     from agy_native import AgyError
     result=call('metadata',sid)
     if not result.get('ok'):
+        if result.get('error')=='conversation_missing':
+            raise AgyError('desktop_conversation_missing')
         raise AgyError('desktop_metadata_unavailable')
     metadata=result['data']['response']['conversationMetadata']['metadata']
     if [w.get('workspaceFolderAbsoluteUri','').rstrip('/') for w in metadata['workspaces']]!=[cwd.as_uri()]:

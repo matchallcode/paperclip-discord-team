@@ -51,3 +51,13 @@ class Sidecar(TestCase):
     def test_only_known_commands(self):
         with self.assertRaises(ValueError):sc.dispatch({'op':'arbitrary','sid':SID})
         with self.assertRaises(ValueError):sc.dispatch({'op':'send','sid':'not-an-id'})
+
+    def test_distinguish_missing_from_unavailable(self):
+        with patch.object(sc.subprocess,'run') as run:
+            run.return_value.returncode=1
+            run.return_value.stderr=b''
+            for err,expected in [('conversation not found','conversation_missing'),
+                                 ('ANTIGRAVITY_LS_ADDRESS is not set','agentapi_failed'),
+                                 ('Unavailable','agentapi_failed')]:
+                run.return_value.stdout=json.dumps({'error':err})
+                self.assertEqual(sc.dispatch(dict(op='metadata',sid=SID))['error'],expected)

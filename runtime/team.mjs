@@ -1,3 +1,4 @@
+import {projectCards} from './project-card.mjs'
 import {locate,peerContext,withSharedContext} from './project-context.mjs'
 import {policyFor,authorized,supervise,report} from './autonomy.mjs'
 import {updateCard} from './progress-card.mjs'
@@ -562,13 +563,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  }
  function schedule(row){
   if(scheduled.has(row.message)){setTimeout(()=>{if(isRunning(row.message))schedule(row)},100);return}
+  const refreshCard=()=>{if(row.thread&&row.data?.local?.ownerTools)void cards.show(row.thread,row.data.initiator).catch(()=>console.warn('Project card unavailable.'))}
   scheduled.add(row.message)
+  queueMicrotask(refreshCard)
   enqueue('thread:'+(row.thread||row.message),()=>work(row)).catch(err=>{
    console.error('team stage',err?.name,err?.stack?.match(/team[.]mjs:[0-9]+/)?.[0],String(err?.message||'').match(/^[a-z_]{1,60}$/)?.[0]||'unexpected')
    if(!isRunning(row.message))return
    row.state='attention';save(row);console.error('team delivery needs review',row.message)
    if(row.thread)send('paperclip',row.thread,'讨论已暂停，发送状态需核对。请检查已收到的答复后再发起新任务。').catch(()=>{})
-  }).finally(()=>scheduled.delete(row.message))
+  }).finally(()=>{scheduled.delete(row.message);refreshCard()})
  }
  const router=coordinator.inboundRouter,prior=router.handleInboundMessage.bind(router)
  const installedAt=Date.now()-30000
@@ -589,8 +592,24 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     where state in ('running','pending') and (?='*' or coalesce(thread,message)=?)`+older)
     .run(m,scope,scope,...(older?[m]:[])).changes
  }
+ async function stopProject(m,all){
+   const open=db.prepare("select * from team_discussion where state='pending' and (? or thread=?)").all(Number(all),m.channelId)
+   db.exec('BEGIN IMMEDIATE')
+   let n
+   try{n=cancel(m.id,all?'*':m.channelId,'stop');db.exec('COMMIT')}catch(err){db.exec('ROLLBACK');throw err}
+   for(const x of open)if(get(x.message).state==='stopped')retire(x,'审批已停止')
+   const turns=n?db.prepare("select json_extract(payload,'$.development.desktop') as turn,thread from team_discussion where state='stopped' and json_extract(payload,'$.stopMessage')=? and json_type(payload,'$.development.desktop')='object'").all(m.id):[]
+   if(turns.length){
+    await send('paperclip',m.channelId,'已请求停止反重力 GUI，等待客户端确认。正在执行的命令可能需要先结束。共停止跟进 '+n+' 项。')
+    for(const {turn,thread} of turns)void confirmStop(JSON.parse(turn),text=>send('paperclip',thread,text)).catch(()=>{})
+   }else if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
+   return noop
+  }
+ const cards=projectCards(runtime,names,stopProject)
+ runtime.refreshCards=cards.refresh
  const original=coordinator.handleInteraction?.bind(coordinator)
  coordinator.handleInteraction=async ix=>{
+  if(ix.kind==='component'&&ix.customId?.startsWith('team:project:'))return cards.handle(ix)
   if(ix.kind==='component'&&ix.customId?.startsWith('team:cmd:'))return commands.handle(ix)
   if(ix.kind==='component'&&ix.customId?.startsWith('team:models:'))return prefs.panel.handle(ix)
   if(ix.kind!=='component'||!/^team:(dev|merge):/.test(ix.customId))return original?.(ix)
@@ -629,6 +648,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
   {
+   if(old&&/^(?:项目状态卡?|!project)$/i.test(text)){
+    if(e.receivedByBot==='paperclip'&&!m.editedTimestamp&&!m.edited_timestamp&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'card:'+m.author.id,'view',Date.now()).changes)
+     await cards.show(m.channelId,m.author.id,true)
+    return noop
+   }
    const view=dashboard({db,text,owner:m.author.id,thread:m.channelId,parent})
    if(view){
     if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'dashboard:'+m.author.id,'view',Date.now()).changes)
@@ -642,19 +666,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   const all=root&&/^(?:!stop\s+all|全部停止|停止全部)[！!。]?$/i.test(text)
   const local=old&&/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i.test(text)
-  if(all||local){
-   const open=db.prepare("select * from team_discussion where state='pending' and (? or thread=?)").all(Number(all),m.channelId)
-   db.exec('BEGIN IMMEDIATE')
-   let n
-   try{n=cancel(m.id,all?'*':m.channelId,'stop');db.exec('COMMIT')}catch(err){db.exec('ROLLBACK');throw err}
-   for(const x of open)if(get(x.message).state==='stopped')retire(x,'审批已停止')
-   const turns=n?db.prepare("select json_extract(payload,'$.development.desktop') as turn,thread from team_discussion where state='stopped' and json_extract(payload,'$.stopMessage')=? and json_type(payload,'$.development.desktop')='object'").all(m.id):[]
-   if(turns.length){
-    await send('paperclip',m.channelId,'已请求停止反重力 GUI，等待客户端确认。正在执行的命令可能需要先结束。共停止跟进 '+n+' 项。')
-    for(const {turn,thread} of turns)void confirmStop(JSON.parse(turn),text=>send('paperclip',thread,text)).catch(()=>{})
-   }else if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
-   return noop
-  }
+  if(all||local)return stopProject(m,all)
   if(old&&text==='重试表决'){
    if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id))return noop
    const d=JSON.parse(old.payload),a=d.adaptive

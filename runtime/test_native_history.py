@@ -142,9 +142,11 @@ class TestNativeAttachments(TestCase):
         (self.root/'bogus.png').write_text('fake')
         (self.root/'oversize.txt').write_bytes(b'x'*(256*1024+1))
         for name in ('./other/readme.md','internal.md','../readme.md','/etc/hosts','file://other/readme.md',
-                     'private.txt','notes.txt','api-key.txt','bogus.png','oversize.txt'):
+                     'private.txt','notes.txt','api-key.txt','bogus.png'):
             with self.subTest(name=name):
                 self.assertEqual(self.codex(dict(type='mention',path=name)),[])
+        result=self.codex(dict(type='mention',path='oversize.txt'))
+        self.assertEqual(result[0]['attachments'][0]['status'],'unavailable')
         os.link(self.file,self.root/'copy.md')
         self.assertEqual(self.codex(dict(type='mention',path=self.file.name)),[])
 
