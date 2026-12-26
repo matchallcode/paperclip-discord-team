@@ -1,5 +1,7 @@
 """Offline acceptance with a temporary Git remote and in-memory GitHub service."""
 import tempfile
+import subprocess
+import sys
 import json
 import repoexec as supervisor
 from execute import Stop
@@ -110,6 +112,21 @@ class TestGit(TestCase):
                zip(('muse','claw','dot','dot2'),(True,0,None,"'); throw Error(); //"))}
         q={**self.q,**pr}
         q.update(op='evidence',source=source,test=test,digest=digest,visibility='public')
+        if sys.platform!='darwin':
+            # CI runs only this fixed fixture. Production keeps its macOS sandbox.
+            def run_fixture(name,suite,src,body):
+                self.assertEqual((name,suite,src),(source,'.acceptance.test.mjs',text.encode()))
+                with tempfile.TemporaryDirectory() as folder:
+                    base=Path(folder)
+                    (base/'src').mkdir()
+                    (base/source).write_bytes(src)
+                    (base/suite).write_bytes(body)
+                    result=subprocess.run(['node','--test','--test-reporter=tap',suite],
+                                          cwd=base,capture_output=True,timeout=15)
+                    return dict(ok=result.returncode==0 and b'# pass 4' in result.stdout,tests=4)
+            runner=patch('duo.checked_run',side_effect=run_fixture)
+            runner.start()
+            self.addCleanup(runner.stop)
         with patch.object(supervisor,'ROOT',root):
             self.assertEqual(supervisor.main(q),dict(ok=True,sourceText=text))
             q.update(op='cases',cases=cases,exportName='echo')
