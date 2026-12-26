@@ -22,7 +22,7 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice,progress,publicReview){
+function run(role,text,session,choice,progress,publicReview,recoverOnly=false){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
@@ -42,7 +42,7 @@ function run(role,text,session,choice,progress,publicReview){
    if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
    if(stream)return resolve(await stream.finish())
    resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
-  p.stdin.end(JSON.stringify({role,text,session,choice,...(role==='claw'&&publicReview?{publicReview}:{})}))
+  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,...(role==='claw'&&publicReview?{publicReview}:{})}))
  })
 }
 import {parse} from './intent.mjs'
@@ -226,7 +226,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
        ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
-    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview)
+    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true)
    })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
@@ -545,10 +545,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
       !Array.isArray(a.jobs)||superseded(old.message,m.channelId)||!numeric(old.message)||
       BigInt(m.id)<=BigInt(a.retryVoteId||old.message)||(a.voteRetries||0)>=2)return noop
    const missing=a.jobs.filter(j=>d.fail[j.key])
-   if(!missing.length||missing.some(j=>!['codex','antigravity'].includes(j.role)||
+   if(!missing.length||missing.some(j=>!['codex','antigravity','dot','dot2','muse'].includes(j.role)||
       d.sent[j.key]||d.answers[j.key]||!a.participants.includes(j.role)||
       !j.text.includes(a.proposals.at(-1).text)))return noop
-   // Same frozen prompts, deadline, roles and receipts. Retry only unanswered local CLI calls.
+   // Reuse frozen prompts, deadline, roles and receipts. Remote adapters may only read.
+   a.recoverOnly=missing.filter(j=>['dot','dot2','muse'].includes(j.role)).map(j=>id(old.message+':'+j.key))
    for(const j of missing)delete d.fail[j.key]
    a.retryVoteId=m.id
    a.voteRetries=(a.voteRetries||0)+1

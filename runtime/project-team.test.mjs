@@ -31,8 +31,8 @@ function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,ex
  const operations=[],criteria=[],decisions=[]
  const sequence=()=>operations.map(q=>q.op)
  const data=m=>JSON.parse(row(m).payload)
- async function invoke(role,prompt,sid,choice,progress,proof){
-  if(prompt.includes('独立审查上述冻结提案')&&miss?.(role))return {error:'cli_timeout'}
+ async function invoke(role,prompt,sid,choice,progress,proof,recoverOnly){
+  if(prompt.includes('独立审查上述冻结提案')&&miss?.(role,recoverOnly))return {error:'cli_timeout'}
   let answer='测试空输入。'
   if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
   else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
@@ -294,10 +294,16 @@ test('the initiator can retry only a missing local vote on the identical proposa
  assert.equal(calls.at(-1),'antigravity')
  assert.deepEqual(f.sequence(),['inspect'])
 })
-test('a missing remote response cannot be dispatched twice through a local retry',async t=>{
- const f=fixture(t,{miss:role=>role==='dot'})
+test('a remote retry can only look up the original response',async t=>{
+ const recoveries=[]
+ const f=fixture(t,{miss:(role,recoverOnly)=>{
+  if(role!=='dot')return false
+  recoveries.push(recoverOnly)
+  return !recoverOnly
+ }})
  const m=await f.send()
- const before=f.row(m).payload
+ assert.equal(f.data(m).adaptive.reason,'missing_answer')
  await f.send('重试表决',m)
- assert.equal(f.row(m).payload,before)
+ assert.deepEqual(recoveries,[false,true])
+ assert.equal(f.row(m).state,'pending')
 })
