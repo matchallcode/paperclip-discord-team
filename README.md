@@ -1,5 +1,7 @@
 # Paperclip Discord Team
 
+[Mac 本机开发、原生会话接手与逐次审批](runtime/DEPLOYMENT.md#直接操作本机项目) · 支持 Codex App Server 和 Antigravity ACP。
+
 ## 多 Bot 团队运行版
 
 [部署与配置](runtime/DEPLOYMENT.md) · [回归工作流](.github/workflows/verify.yml)

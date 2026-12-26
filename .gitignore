@@ -22,3 +22,6 @@ __pycache__/
 /runtime/runs/
 /runtime/agy/*
 !/runtime/agy/run.py
+
+/runtime/handoffs/
+/runtime/workspace-locks/

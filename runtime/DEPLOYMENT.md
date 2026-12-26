@@ -27,3 +27,30 @@ OpenClaw 通过预先验证过主机密钥的 SSH 别名访问现有远端。远
 `python3 -B -m unittest test_deployment` 只使用离线测试数据。安装到目标目录后运行 `python3 -B bridge-team.py muse-check` 会读取钥匙串并向真实服务核对身份和配对状态，不创建 Gateway。这个检查不能替代 Dot、OpenClaw 的实际回复测试。
 
 确保已有 Gateway 停止且状态库已备份后，通过现有服务管理器启动 `start-bridge`，保持同一组 Bot 只有一个 Gateway。不要再并行运行单独的 CLI 入口。
+
+## 直接操作本机项目
+
+本机模式与 GitHub 双人流程分开。它仅在管理员将别名映射到真实工作区后生效。用当前用户创建权限 0600 的 `projects.json`，内容例如 `{"notes":"/absolute/path/to/notes"}`。不能使用软链接目录、主目录、根目录或 /Volumes 下的目录。只登记可信项目，项目级配置、指令、构建脚本和原生工具可能影响执行。部署者需按本机情况检查各 CLI 的工具权限。
+
+在私有频道发送「本机项目」列出别名。单独点名一个受支持的 Bot，例如：
+
+- @Codex 本机 notes 修改解析器和相关测试，运行测试并汇报。
+- @Antigravity 本机 notes 补充边界测试，运行 `python3 -B -m unittest test_notes`。
+- 在原串发送「继续 增加空输入测试」或再次点名原 Bot。每轮都需要原发起人确认。切换项目或角色请另开一串。
+
+确认后直接写入已有目录，没有自动 GitHub 推送。停止不会撤销已完成的文件操作。每个项目同一时间只允许一个桥接写入进程，请避免与桌面客户端同时修改同一文件。异常中断不会自动重放写操作。
+
+### 原生权限与实时进度
+
+运行目录应同时部署 team.mjs、live.mjs、launch.mjs、workspace.mjs、workspace.py、codex_native.py、agy_native.py 和 handoff.py，保留现有运行时依赖。使用客户端内置 Codex app-server 和支持 ACP 的 agy，必要时通过 PDT_CODEX_BIN 和 PDT_AGY_BIN 指定可信的绝对路径。更新前等待执行中的任务结束。
+
+- Codex 使用 workspace-write、untrusted 和 user 审批。反重力复用 agy acp --sandbox、default 模式、session/load 和 session/request_permission。原生策略决定何时询问。安全工具可能直接执行。
+- 按原生请求逐次确认命令或编辑，不从提示词提取授权。命令卡显示单行命令，编辑卡显示相对路径与摘要。文件内容不会作为补丁发送。凭据、长命令、未知请求、越界路径和提权请求会被拦截。过滤不能识别所有隐私内容，务必在私有频道中使用，切勿把密钥放进命令。
+- 卡片绑定发起人、频道、项目、任务及进程。165 秒过期，每轮最多记录 20 个决定。拒绝、超时、重启均不会产生持续授权。若流程中断，先检查本机文件再决定是否续聊。
+- 原生工作区每轮最多展示 120 个工具事件，每 14 行分页。进度消息按 Bot 身份编辑。调用不等同于成功。团队讨论展示成员请求、回执和公开发言。远端成员没有提供的内部步骤不会被推断。不会传送私有推理。
+
+### 回到 Mac
+
+在 handoffs/<讨论串 ID>/ 双击启动器。Codex desktop 使用原线程深链，resume 使用 CLI。反重力 resume 按 UUID 恢复原会话。desktop 通过 ACP 回放原会话的工具记录，复制项目交接摘要到剪贴板，打开桌面应用，需手动粘贴并确认。不会写入桌面数据库。
+
+[反重力官方 Hub](https://antigravity.google/docs/cli/hub/) 可用本机浏览器查看 CLI 工作区，历史与桌面应用分开。hub 启动器只供本人按需运行。请勿分享带认证片段的本地链接。Hub 按上游规则信任打开的项目，不继承桥接进程的沙箱和审批。只打开可信工作区。结束后按 Ctrl+C。另见[官方会话导入文档](https://antigravity.google/docs/search/)。

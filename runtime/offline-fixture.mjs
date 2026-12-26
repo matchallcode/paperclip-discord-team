@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {install} from './team.mjs'
 
-export function harness({task='开发一个 Python 加法函数 add', expected}={}){
+export function harness({task='开发一个 Python 加法函数 add', expected,projectFile}={}){
   let seq=121123456789012345n
   const id=()=>String(++seq)
   const guildId=id(),parentChannelId=id(),owner=id(),other=id()
@@ -34,7 +34,7 @@ export function harness({task='开发一个 Python 加法函数 add', expected}=
   }
   const router={handleInboundMessage:async()=>{}}
   const coordinator={inboundRouter:router,handleInteraction:async x=>fallback.push(x)}
-  const runtime={config,discord,store:{db,getThreadBindingByThreadId:()=>null},coordinator}
+  const runtime={projectFile,config,discord,store:{db,getThreadBindingByThreadId:()=>null},coordinator}
   const team={developer:'codex',tester:'antigravity',assignments:{codex:'实现加法',antigravity:'边界与异常测试'}}
   const flags={veto:false}
   const selected=[]
@@ -49,9 +49,11 @@ export function harness({task='开发一个 Python 加法函数 add', expected}=
    selected.push([role,choice]);return {...await raw(role,prompt),confirmed:choice}
   }
 
-  async function execute(input,{stopped}){
+  async function execute(input,{stopped,permission,post}){
     executions.push({input,stopped})
+    if(flags.onExecute)await flags.onExecute({permission,post})
     if(flags.latch)await flags.latch.promise
+    if(input.op==='workspace')return {ok:true,session:'00000000-0000-4000-8000-000000000123',answer:'done',events:{test:1}}
     return {ok:true,tests:5,digest:'a'.repeat(64)}
   }
   install(runtime,invoke,execute,ops)
