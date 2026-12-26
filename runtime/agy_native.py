@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import threading
+import sys
 import uuid
 
 
@@ -211,7 +212,7 @@ class _ACP:
 
 
 def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
-        allowed_commands=(), permission=None, read_only=False):
+        allowed_commands=(), permission=None, read_only=False, desktop=False):
     # The legacy keyword is accepted for compatibility. It confers no permission.
     del allowed_commands
     cwd = Path(cwd).resolve(strict=True)
@@ -222,16 +223,18 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
             'none', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
-    with _client(cwd, session, event, None if read_only else permission, read_only=read_only) as client:
+    if desktop and (not session or read_only):
+        raise AgyError('desktop_binding_required')
+    with _client(cwd, session, event, None if read_only else permission, read_only=read_only, desktop=desktop) as client:
         return client.turn(target, prompt, read_only=read_only)
 
 
-def replay_project(cwd, session, binary, visible=None):
+def replay_project(cwd, session, binary, visible=None, *, desktop=False):
     """Read only an exact CLI conversation in this project. No model requests."""
     cwd = Path(cwd).resolve(strict=True)
     if not _valid_id(session) or not Path(binary).is_absolute():
         raise AgyError('invalid_request')
-    with _client(cwd, session, None, None, binary) as client:
+    with _client(cwd, session, None, None, binary, desktop=desktop) as client:
         init = client.rpc(1, 'initialize', protocolVersion=1, clientCapabilities={},
                           clientInfo={'name': 'paperclip-discord-team', 'version': '1'})
         if init.get('protocolVersion') != 1 or not init['agentCapabilities'].get('loadSession'):
@@ -265,11 +268,19 @@ def history(cwd, session, *, binary=None):
 
 
 @contextmanager
-def _client(cwd, session, event, permission, binary=None, *, read_only=False):
+def _client(cwd, session, event, permission, binary=None, *, read_only=False, desktop=False):
     env = dict(HOME=str(Path.home()), USER=os.getenv('USER', ''), LANG='en_US.UTF-8',
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
                AGY_CLI_DISABLE_AUTO_UPDATE='1')
     cmd=[binary or _binary(), 'acp', '--sandbox', '--stdio']
+    if desktop:
+        # App 2.43 caches an open thread in its language server. Never start
+        # writing that history with the desktop process already running.
+        if sys.platform != 'darwin' or subprocess.run(
+                ['/usr/bin/pgrep', '-x', 'Antigravity'], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5).returncode != 1:
+            raise AgyError('close_antigravity_desktop')
+        cmd += ['--app-data-dir', 'antigravity', '--cli_dir_name', 'cli']
     if read_only:
         cmd.append('--include-default-customizations=false')
     with subprocess.Popen(cmd, cwd=cwd, env=env,
