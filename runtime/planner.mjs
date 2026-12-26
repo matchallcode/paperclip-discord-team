@@ -5,7 +5,7 @@ const labels={codex:'Codex',antigravity:'Antigravity',claw:'OpenClaw',muse:'Muse
 const coders=['codex','antigravity']
 export function isBuild(text){
   const s=String(text||'').normalize('NFKC').trim()
-  if(/(?:只(?:是|想|要|需)?(?:讨论|聊聊|咨询|分析|评估|解释|给方案)|(?:不要|不需要|无需|别|暂不|禁止|先不)(?:写|动手|开发|实现|执行|编程)|discussion only|do not (?:code|implement|build))/i.test(s))return false
+  if(/(?:只(?:是|想|要|需)?(?:讨论|聊聊|咨询|分析|评估|解释|给方案)|(?:不要|不需要|无需|(?<!分)别|暂不|禁止|先不)(?:写|动手|开发|实现|执行|编程)|discussion only|do not (?:code|implement|build))/i.test(s))return false
   return /(?:开发|实现|编写|重构|修复|写(?:个|一|出|代码|程序|脚本|函数|模块|测试|工具)|做(?:个|一(?:个|款|套)|出)|新增.{0,20}(?:功能|接口|模块)|(?:创建|搭建|制作|构建|生成|补充|添加|增加|设计).{0,32}(?:功能|程序|脚本|工具|函数|接口|应用|测试|模块|代码|python)|\b(?:build|implement|develop|refactor|fix|write|code|create)\b)/i.test(s)
 }
 function parseRoster(answer,a,required){
