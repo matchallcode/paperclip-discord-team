@@ -11,7 +11,7 @@ for(const role of ['muse','dot','dot2','claw'])test('owner explicitly summons '+
  const {guildId,parentChannelId}=h.runtime.config.discord
  const router=install({...h.runtime,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},invoke,assert.fail,assert.fail).coordinator.inboundRouter
  const tag=h.bots[role].botUserId
- const message={id:h.id(),author:{id:h.owner,bot:false},mentions:[{id:tag}],guildId,channelId:parentChannelId,timestamp:new Date().toISOString(),content:'<@'+tag+'> 联网查看网页标题，不委派'}
+ const message={id:h.id(),author:{id:h.owner,bot:false},mentions:[{id:tag}],guildId,channelId:parentChannelId,timestamp:new Date().toISOString(),content:'<@'+tag+'> '+(role==='claw'?'云端实验 写一个 Python 函数并测试':'联网查看网页标题，不委派')}
  await router.handleInboundMessage({receivedByBot:role,message})
  await h.tick()
  assert.equal(calls[0].owner,true)

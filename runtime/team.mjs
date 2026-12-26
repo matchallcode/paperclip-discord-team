@@ -698,7 +698,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    try{target=projectTarget(text,runtime.projectFile);if(!target)throw Error()}
    catch{if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'请使用本机团队 项目别名 需求，核对绑定与文件清单。');return noop}
   }else target=steer&&h.repo?.multi?null:parseRepo(text)
-  const build=multi||isBuild(text)||!!(steer&&h.build)
+  // A directly requested cloud experiment never enters the repository runner.
+  const remote=['muse','dot','dot2','claw']
+  const direct=root&&!m.editedTimestamp&&!m.edited_timestamp
+  const experiment=direct&&roles.length===1&&remote.includes(roles[0])&&
+    /^云端(?:实验|实测)[：:\s]+\S/u.test(text)&&!target?.repo
+  const build=multi||(!experiment&&isBuild(text))||!!(steer&&h.build)
   const gitTarget=build&&!!(target||steer&&h.gitTarget)
   if(steer&&h.build){
    // Keep the full approved scope. An explicit, complete new target is
@@ -713,8 +718,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
   }
-  const cloudRoles=root&&!build&&!m.editedTimestamp&&!m.edited_timestamp?
-   roles.filter(r=>['muse','dot','dot2','claw'].includes(r)):[]
+  const cloudRoles=direct&&!build?roles.filter(r=>remote.includes(r)):[]
   const data={...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{}}
   const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
