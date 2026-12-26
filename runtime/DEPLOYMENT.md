@@ -341,3 +341,45 @@ or administrator privileges. Never put credentials in Discord.
   capability or change GitHub protections. Remove the flag to revoke automatic
   integration. Existing administrator credentials remain powerful outside
   this workflow.
+
+### Mobile project controls and optional local-first classification
+
+Use `项目状态` in the existing project thread. The project card includes
+private detail, change summary and test views. `撤回排队` removes the newest
+undelivered queued input. `暂停合并` persists a veto against the current
+autonomous team task before integration starts. This controls the bridge's
+own merge path. Native author tools still run with their existing user
+permissions and are not isolated by this setting.
+
+Single-author requests keep their native path. For a project-scoped pair,
+mention both authors or send `协调 只读检查登录模块`. The optional classifier
+can narrow scope or request a merge hold. It cannot grant a new permission.
+With no classifier, the new coordination shortcut falls back to analysis for
+ordinary team work. Explicitly local-only edits route to one native author with
+the original restrictions. Native execution still depends on the actual
+tool permissions. Review history, delivery receipts and local model input
+are separate. The classifier gets short task text, not repository snapshots.
+
+Run `python3 -B coordinator-setup.py` in the installed Mac runtime. Settings
+are private and hot-reloaded. Use a dedicated trusted wired link. The local
+adapter currently assumes the Mac and peer addresses in coordinator.mjs and
+coordinator-setup.py. It uses plain HTTP with no redirect. Never expose that
+listener publicly. Configure its actual port and model alias. The endpoints
+are GET /v1/models and POST /v1/chat/completions with strict JSON output.
+The local and OpenAI credentials are distinct Keychain entries. No key is
+written to the JSON file. Disabling a provider keeps its Keychain entry.
+
+OpenAI fallback requires an explicit project allowlist and UTC monthly request
+cap. Counted attempts include timeouts. This is not a monetary billing cap.
+Eligible short instructions may leave the machine. Keep private projects off
+the allowlist. Text filters alone cannot guarantee confidentiality. Do not
+put credentials in messages. No idle probing runs. After a failure the next
+request after cooldown first checks availability twice. Models do not run
+tools. A classification result only applies to its own active task.
+
+Run `python3 -B resource_snapshot.py` to sample local usage. The optional
+`rotate_logs.py --apply` hook belongs before opening server.log in the
+Paperclip launcher. It archives idle large logs after digest verification
+and never prunes existing archives. It does not cap a running log. Backfill
+only recovers recent eligible project requests and follow-ups, not an
+arbitrary backlog or interrupted side effects.

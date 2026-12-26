@@ -1,4 +1,7 @@
 """Run approved project commands against a fresh, disposable snapshot on macOS."""
+from contextlib import contextmanager
+import fcntl
+import time
 import json
 import os
 from pathlib import Path
@@ -377,6 +380,31 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False,changed=()):
                 counts.append(_run(wd,argv,env,index,sealed=False,files=files,timeout=timeout))
 
 
+@contextmanager
+def build_slot(wait=900, *, directory=None):
+    """One suite at a time per installed bridge. No lockfile or stale PID.
+
+    All task subprocesses share the runtime directory, never the checked-out
+    candidate. A native test of the bridge itself has its own disposable copy.
+    """
+    target=Path(__file__).resolve().parent if directory is None else directory
+    fd=os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        deadline=time.monotonic()+wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left=deadline-time.monotonic()
+                if left<=0:
+                    raise SuiteFailure('suite_slot_timeout') from None
+                time.sleep(min(0.25,left))
+        yield
+    finally:
+        os.close(fd)
+
+
 def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT,changed=()):
     """Call only after verifying the pinned local plan and separate native consent.
 
@@ -395,10 +423,11 @@ def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT,changed=()):
         check(len(commands)==1 and not native,'invalid_scope')
     try:
         counts=[]
-        _phase(Path(tree),commands,counts,timeout,changed=changed)
-        if native:
-            _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=(
-                FLUTTER_INSTALL if flutter_plan(commands,native) else commands[0]==INSTALL))
+        with build_slot():
+            _phase(Path(tree),commands,counts,timeout,changed=changed)
+            if native:
+                _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=(
+                    FLUTTER_INSTALL if flutter_plan(commands,native) else commands[0]==INSTALL))
     except (OSError,subprocess.TimeoutExpired):
         raise SuiteFailure('suite_io_failed') from None
     result=dict(ok=True,suites=len(commands)+len(native))

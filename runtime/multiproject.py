@@ -49,7 +49,27 @@ def project(q,root):
         # delivery branch is ahead. Never stage local changes or contact GitHub.
         from exploration import explore
         base=local_snapshot.inspect(cwd)['baseSha']
-        return dict(ok=True,baseSha=base,**explore(cwd,base,q['brief']))
+        if 'find' in q:
+            # Never let a discussion request source rows or inject Git options.
+            # Reuse candidate lookup against bounded committed blobs, not files
+            # on disk. Only matching paths and line numbers leave the reader.
+            from exploration import _files,_hits,_read,_safe
+            from reviewer_index import ReviewIndex
+            check(q.get('baseSha')==base,'base_changed')
+            needle=q['find']
+            check(isinstance(needle,str) and re.fullmatch(r'[A-Za-z_]\w{1,69}',needle)
+                  and _safe(needle),'invalid_symbol')
+            files=_files(cwd,base)
+            candidates=[p for p,(_,size) in files.items() if size<=400_000]
+            matches=sorted(_hits(cwd,base,candidates,[needle]))
+            blobs=dict(_read(cwd,files,matches,4_000_000))
+            index=ReviewIndex(cwd,{},blobs)
+            found=index.query(json.dumps(dict(find=needle)))
+            locations=[[name,line] for name,line in found['matches'] if line]
+            check(local_snapshot.inspect(cwd)['baseSha']==base,'base_changed')
+            return dict(ok=True,baseSha=base,locations=locations)
+        hints=explore(cwd,base,q['brief'])
+        return dict(ok=True,baseSha=base,outline=hints['outline'])
     copy_id=None
     if not (cwd/'.git').exists() or (cwd/'Cargo.toml').is_file():
         from detached_project import eligible,snapshot

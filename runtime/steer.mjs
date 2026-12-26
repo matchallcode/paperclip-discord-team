@@ -40,9 +40,16 @@ export function steering(runtime,schedule,send){
   const payload=JSON.stringify({guild:g,parent,initiator:u,local:{...l,session:null},models:{[role]:choice}})
   if(db.prepare('INSERT OR IGNORE INTO team_steer VALUES (?,?,?,?,?)')
      .run(m.id,t,old.message,instant?'steer':'queued',payload).changes){
-   await notify(t,instant?'已收到补充指令。优先追加到 Codex 当前轮，未投递则排队。':'已排队，当前轮成功后自动接续本项目。')
+   await notify(t,instant?'已收到补充指令。优先追加到 Codex 当前轮，未投递则排队。':'已排队，第 '+db.prepare("select count(*) n from team_steer where thread=? and state='queued' and cast(message as integer)<=cast(? as integer)").get(t,m.id).n+' 位，当前轮成功后自动接续。发「撤回排队」取消最后一条未投递项。')
   }
   return true
+ }
+ function withdraw(m){
+  const row=latest(m.channelId)
+  if(!row||!snow(m.id)||!snow(m.author.id))return false
+  const item=db.prepare("SELECT * FROM team_steer WHERE thread=? AND state='queued' AND cast(message as integer)<cast(? as integer) AND json_extract(payload,'$.initiator')=? ORDER BY cast(message as integer) DESC LIMIT 1").get(m.channelId,m.id,m.author.id)
+  if(!item||!valid(JSON.parse(row.payload),m.author.id,JSON.parse(item.payload).local))return false
+  return db.prepare("UPDATE team_steer SET state='withdrawn' WHERE message=? AND state='queued'").run(item.message).changes===1
  }
  function cancel(id,scope){
   if(!snow(id))return
@@ -82,5 +89,5 @@ export function steering(runtime,schedule,send){
  function recover(){
   for(const {thread} of db.prepare(`SELECT DISTINCT thread FROM team_steer WHERE state IN ${waiting}`).all())drain(thread)
  }
- return {seen,add,drain,cancel,recover}
+ return {seen,add,drain,cancel,recover,withdraw}
 }

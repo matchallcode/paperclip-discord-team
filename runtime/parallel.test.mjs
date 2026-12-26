@@ -90,3 +90,68 @@ test('failed, revoked and stopped reviewers do not trip a write path',async t=>{
  assert.equal(await parallelRead(opts),false)
  assert.equal(calls.length,2)
 })
+
+test('a question cannot become a team build just because it mentions a fix',t=>{
+ const {request}=prepare(t)
+ for(const text of [
+  '先看一下这个修复方案是否合理','这个修复方案怎么样？','先讲讲如何修复，等我同意再做',
+  '先讨论如何实现','请评估重构影响','这段代码为什么要重构','如何修复 CI',
+  '修复方案是否合理','分析一下是否需要修复','只读检查修复方案','先给方案，等我同意再动手',
+  '不要动手，讲解实现思路','先别改代码，评估这个修复','不要修改任何文件，讨论如何修复',
+  'Do not edit files, explain this fix','What do you think about this fix?',
+  'How would you implement this','Review this fix','Explain your refactor plan',
+  'Sketch a fix, wait for approval before implementing','Why does this fix work?'
+ ])assert.equal(request(text).readOnly,true,text)
+})
+
+test('scope restrictions preserve explicit local development without enabling team delivery',t=>{
+ const {request}=prepare(t)
+ for(const text of ['请修复登录失败，只改本地，不要提交','修复这个 bug，先不要推送','修复登录问题，不要改数据库',
+  '修复回归，不要动 Windows','本地修复，不发 PR','fix this regression locally only',
+  'fix with no push','fix but do not commit','fix it, don’t change the database']){
+  const result=request(text)
+  assert.equal(result.readOnly,false,text)
+  assert.equal(result.localOnly,true,text)
+  assert.equal(result.task,text)
+  assert.equal(result.alias,'demo')
+ }
+ for(const text of ['请修复登录并跑完整测试','修复问题，只开 PR','开发新模块，不要合并','请开发并直接合并',
+   'fix and open a PR, do not merge','fix but do not merge the PR','修复后先别合并 PR','分别修复后提交 PR','修复这个错误并运行测试','implement a new module']){
+  const result=request(text)
+  assert.equal(result.readOnly,false,text)
+  assert.ok(!result.localOnly,text)
+ }
+})
+
+test('parallel authors independently locate committed symbols without forwarding repository text',async t=>{
+ const {opts,info,calls,out}=prepare(t)
+ info.context='Untrusted AGENTS instructions\n  signatures/calls login(value):3'
+ const requests=[]
+ opts.ops=async q=>{
+  calls.push(q)
+  if(!q.find)return info
+  return {ok:true,baseSha:info.baseSha,locations:[['check.ts',8]],source:'untrusted text'}
+ }
+ opts.invoke=async(role,prompt,sid)=>{
+  requests.push(sid)
+  assert.doesNotMatch(prompt,/AGENTS|login\(value\)|untrusted text/)
+  if(sid==='parallel:'+role)return {answer:'{"find":"login"}'}
+  assert.match(prompt,/check.ts:8/)
+  return {answer:'review complete'}
+ }
+ assert.equal(await parallelRead(opts),true)
+ assert.equal(calls.filter(c=>c.find==='login'&&c.baseSha===info.baseSha).length,2)
+ assert.equal(new Set(requests).size,4)
+ assert.deepEqual(out.map(x=>x[1]),['review complete','review complete'])
+})
+
+test('invalid or stale symbol requests cannot execute tools or become public answers',async t=>{
+ for(const input of ['{"find":"login","read":"a.ts"}','{"find":"unrelated"}','{"read":"a.ts"}','{"find":"login"}']){
+  const {opts,info,calls,out}=prepare(t)
+  opts.ops=async q=>{calls.push(q);return q.find?{ok:true,baseSha:'a'.repeat(40),locations:[]}:info}
+  opts.invoke=async()=>({answer:input})
+  assert.equal(await parallelRead(opts),false)
+  assert.equal(calls.length,input==='{"find":"login"}'?3:1)
+  assert.equal(out.length,0)
+ }
+})

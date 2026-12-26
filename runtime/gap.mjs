@@ -4,15 +4,22 @@ import {RequestMethod} from '@discordjs/rest'
 import {Routes} from 'discord-api-types/v10'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
 import {parse} from './intent.mjs'
+import {bind,nativeOwner} from './workspace.mjs'
+import {locate} from './project-context.mjs'
 
 import {inRecoveryWindow} from './recovery-window.mjs'
 
 const controls=/^(?:[!/]|(?:停止|叫停|停止讨论|停止本串|停止全部|全部停止|stop|approve|reject|批准|同意|确认|拒绝|开工|合并|模型设置|设置模型|继续|续聊|调整|改为|重试发布|本机项目|项目列表)(?:$|[\s!！。:：]))/iu
 
-function plain(raw,afterMs,readyMs){
-  return raw.type===0&&raw.edited_timestamp===null&&!raw.thread&&!raw.message_reference&&!raw.referenced_message&&
+function plain(raw,afterMs,readyMs,project=false){
+  const ref=raw.message_reference,target=raw.referenced_message
+  const direct=raw.type===0&&!ref&&!target
+  const reply=project&&raw.type===19&&(ref?.type??0)===0&&snowflake(ref?.message_id)&&
+    ref.channel_id===raw.channel_id&&target?.id===ref.message_id&&target.channel_id===raw.channel_id&&
+    BigInt(ref.message_id)<BigInt(raw.id)
+  return (direct||reply)&&raw.edited_timestamp===null&&!raw.thread&&
     !raw.application_id&&!raw.poll&&!raw.sticker_items?.length&&!raw.components?.length&&
-    Array.isArray(raw.attachments)&&!raw.attachments.length&&!raw.mention_everyone&&!raw.mention_roles?.length&&
+    Array.isArray(raw.attachments)&&(project||!raw.attachments.length)&&!raw.mention_everyone&&!raw.mention_roles?.length&&
     Array.isArray(raw.mentions)&&typeof raw.content==='string'&&typeof raw.timestamp==='string'&&
     inRecoveryWindow(Date.parse(raw.timestamp),afterMs,readyMs)
 }
@@ -65,7 +72,7 @@ const snowflake=value=>typeof value==='string'&&/^\d{17,20}$/.test(value)
 const threadStop=/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i
 function recoverable(row,d,now){
   if(row.state==='running')return true
-  if(row.state==='done')return d.adaptive?.status==='paused'&&now-row.at<86400000
+  if(row.state==='done')return d.adaptive?.status==='paused'&&now-row.at<86400000||!!(d.local?.pin||d.target?.pin)
   if(row.state==='pending')return (d.merge||d.development)?.expires>now
   return row.state==='attention'&&d.repo&&!d.merge&&
     d.development?.status==='resumable'&&d.development.approvedBy===d.initiator&&d.development.expires>now
@@ -73,9 +80,45 @@ function recoverable(row,d,now){
 function threadRows(runtime){
   const db=runtime.store.db
   return db.prepare(`select * from team_discussion d where d.thread is not null
-    and (state in ('running','pending','attention') or (state='done' and at>? and json_extract(payload,'$.adaptive.status')='paused'))
+    and (state in ('running','pending','attention') or (state='done' and (
+      (at>? and json_extract(payload,'$.adaptive.status')='paused') or
+      json_extract(payload,'$.local.pin') is not null or json_extract(payload,'$.target.pin') is not null)))
     and d.rowid=(select rowid from team_discussion where thread=d.thread order by at desc,rowid desc limit 1)
     order by at desc`).all(Date.now()-86400000)
+}
+
+// A completed discussion is a live project home only while the exact directory,
+// owner and latest canonical thread still match. Do not replay a previous
+// workspace's commands after an alias moves.
+function projectHome(runtime,t,d){
+  const project=d.target||d.local
+  try{
+    return project?.pin&&nativeOwner(d,'codex',runtime.ownerFile)&&
+      bind(project.alias,runtime.projectFile)===project.pin&&
+      locate(runtime.store.db,d,project)?.thread===t
+  }catch{return false}
+}
+
+function projectRequest(raw,config,d,start,end){
+  if(!plain(raw,start,end,true)||raw.attachments.length>10||
+     !raw.mentions.every(u=>snowflake(u?.id)))return
+  const message=normalizeWireDiscordMessage({...raw,guild_id:d.guild})
+  const {roles,text,fixedRoles}=parse(message,config.bots)
+  if(raw.type===19){
+    const target=raw.referenced_message
+    if(!roles.length||target.webhook_id||target.author?.bot!==true||
+       target.author.id!==config.bots[roles[0]].botUserId||
+       [target,raw.message_reference].some(ref=>ref.guild_id!=null&&ref.guild_id!==d.guild))return
+  }
+  const queue=/^(?:追加|补充|排队)[\s:：]+(\S[\s\S]*)$/u.exec(text)
+  const prompt=(queue?.[1]??text).normalize('NFKC').replace(/^\[[^\]]+\]\s*/,'')
+  if(fixedRoles||roles.length!==raw.mentions.length||roles.length>1||
+     roles.some(role=>!['codex','antigravity'].includes(role))||
+     (!roles.length&&(!d.local?.ownerTools||(!raw.attachments.length&&!queue)))||
+     (queue&&!d.local?.ownerTools)||(!prompt&&!raw.attachments.length)||
+     /<[@#]/.test(prompt)||controls.test(prompt)||
+     /^(?:确认|开工|批准|同意|允许|审批|拒绝|合并|仅允许|重试|补证|本机团队|团队|讨论|回答|暂停|撤回|继续开发|停止|叫停|排队|追加|补充|approve|reject|merge)/iu.test(prompt))return
+  return {message,queue:!!queue}
 }
 
 async function recentThreadPage(discord,t,afterMs,closed){
@@ -112,6 +155,8 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
     const t=row.thread,d=JSON.parse(row.payload)
     if(!snowflake(t)||!snowflake(row.message)||d.guild!==guildId||d.parent!==parent||
        !owners.includes(d.initiator)||!recoverable(row,d,Date.now()))continue
+    const project=row.state==='done'&&projectHome(runtime,t,d)
+    if(row.state==='done'&&!project&&!(d.adaptive?.status==='paused'&&Date.now()-row.at<86400000))continue
     let page
     try{
       const channel=await discord.request(role,RequestMethod.Get,Routes.channel(t))
@@ -125,14 +170,44 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
     }
     // An owner correction or edit supersedes an earlier retry, even if the
     // correction isn't itself eligible for recovery. A stop always wins.
+    const ownerPage=[]
     let latest,stop
     for(const raw of page){
       if(!snowflake(raw?.id)||raw.channel_id!==t||raw.guild_id!=null&&raw.guild_id!==guildId||
          raw.author?.id!==d.initiator||raw.author.bot||raw.author.system||raw.webhook_id||
          BigInt(raw.id)<=BigInt(row.message))continue
+      if(project)ownerPage.push(raw)
       if(!latest||BigInt(raw.id)>BigInt(latest.id))latest=raw
       if(plain(raw,afterMs,readyMs)&&raw.mentions.length===0&&threadStop.test(raw.content.trim())&&
          (!stop||BigInt(raw.id)>BigInt(stop.id)))stop=raw
+    }
+    // Only an explicit queue suffix may accompany a fresh owner request.
+    // A later edit, unsupported message or stop suppresses any older request.
+    if(project&&!stop&&latest){
+      const pending=[]
+      const start=Math.max(afterMs,Date.now()-300000,row.at-1)
+      for(const raw of ownerPage.sort((a,b)=>Number(BigInt(b.id)-BigInt(a.id)))){
+        const request=projectRequest(raw,config,d,start,readyMs)
+        if(!request)break
+        pending.unshift(request)
+        if(!request.queue)break
+      }
+      if(pending.length){
+        const queued=db.prepare('select 1 from team_steer where message=?')
+        let expected=row.message
+        for(const {message} of pending){
+          const live=current.get(t)
+          if(closed()||live?.message!==expected||!projectHome(runtime,t,d)||
+             expected===row.message&&(live.state!==row.state||live.payload!==row.payload)||
+             !['running','done'].includes(live.state)||Date.parse(message.timestamp)<=Date.now()-300000||
+             seen.get(message.id,message.id)||queued.get(message.id))break
+          await coordinator.handleInboundMessage({receivedByBot:role,receiverHasMessageContentIntent:true,message})
+          if(current.get(t)?.message===message.id)expected=message.id
+          else if(!queued.get(message.id))break
+          count++
+        }
+        continue
+      }
     }
     const raw=stop||latest
     if(!raw||!plain(raw,Math.max(afterMs,Date.now()-300000),readyMs)||raw.mentions.length||closed()||
@@ -147,7 +222,7 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
       }else if(row.state==='pending'){
         if(d.merge||g?.status!=='pending'||!/^(?:!steer|调整|改为)[\s:：]+\S/i.test(text)||
            g.card&&(!snowflake(g.card)||BigInt(raw.id)<=BigInt(g.card)))continue
-      }else if(row.state!=='done'||!/^(?:!continue|继续|继续讨论)$/i.test(text))continue
+      }else if(row.state!=='done'||d.adaptive?.status!=='paused'||Date.now()-row.at>=86400000||!/^(?:!continue|继续|继续讨论)$/i.test(text))continue
     }
     const message=normalizeWireDiscordMessage({...raw,guild_id:guildId})
     await coordinator.handleInboundMessage({receivedByBot:role,receiverHasMessageContentIntent:true,message})

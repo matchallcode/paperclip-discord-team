@@ -1,3 +1,4 @@
+import {holdMerge} from './task-policy.mjs'
 import {projects} from './workspace.mjs'
 import {checkCI} from './ci-watch.mjs'
 import {finalReport} from './progress-card.mjs'
@@ -79,8 +80,8 @@ export function agentApproval(d,file,now=Date.now()){
    g?.authorization==='owner-project-policy'&&g.status==='passed'&&g.expires>now&&
    g.approvedBy===d.initiator&&result?.ok&&/^[a-f0-9]{40}$/.test(result.head)&&
    Number.isSafeInteger(result.number)&&result.number>0&&result.url==='https://github.com/'+d.repo.repo+'/pull/'+result.number&&
-   ci?.status==='passed'&&ci.head===result.head&&review?.suite&&review.candidate?.digest&&
+   ci?.status==='passed'&&ci.head===result.head&&review?.suite?.ok===true&&review.candidate?.digest&&review.suite.digest===review.candidate.digest&&
    Array.isArray(reviewers)&&reviewers.length&&reviewers.every(r=>['claw','muse','dot','dot2'].includes(r)&&
    d.adaptive?.participants?.includes(r)&&review.decisions?.[r]==='PASS')&&
-   !/(?:不(?:要|许|得|能)?|禁止|暂缓|先别|暂不|不要自动|勿|别)\s*(?:自动)?合并|只(?:创建|提|发)\s*PR|(?:我|本人).{0,8}(?:确认|批准|合并)|do not merge|no merge/i.test(d.text))
+   !d.mergeHeld&&!holdMerge(d.text)&&!holdMerge(d.rawText))
 }

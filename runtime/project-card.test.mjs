@@ -188,3 +188,71 @@ test('authorized parallel successor keeps the same card only on the original pin
  await h.click(a,'stop',id)
  assert.equal(h.stops.length,1)
 })
+
+function teamTask(h) {
+ const data=JSON.parse(h.db.prepare('select payload from team_discussion').get().payload)
+ h.db.prepare("update team_discussion set state='done'").run()
+ const id=h.id(), repo={alias:data.local.alias,pin:data.local.pin,multi:true}
+ const digest='7'.repeat(64)
+ const task={...data,local:undefined,repo,roles:['codex','antigravity'],development:{status:'executing'},
+  autonomy:{agentMerge:true},plan:{paths:{codex:['src/one.ts','secrets/keys.json']},reviewers:['dot']},
+  moduleReview:{candidate:{digest,hashes:{'src/one.ts':digest,'secrets/keys.json':digest}},
+   decisions:{dot:'PASS'},suite:{ok:true,suites:1,digest,counts:[{vitest:[24],logs:'private_log'}]}},
+  ci:{status:'pending',summary:'private_error'}}
+ h.db.prepare("insert into team_discussion values(?,?,'running',?,2)").run(id,h.thread,JSON.stringify(task))
+ return {task,id,save:()=>h.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(task),id)}
+}
+
+test('mobile summary and private details reuse verified receipts, omit secrets and reject stale rounds',async t=>{
+ const h=setup(t),a=h.open(),team=teamTask(h)
+ h.runtime.coordinatorStatus=()=>'本地推理'
+ h.runtime.holdMerge=()=>{}
+ await a.show(h.thread,h.initiator,true)
+ const card=h.sent[0]
+ assert.match(card.content,/本地推理/)
+ assert.match(card.content,/独立通过 1\/1/)
+ assert.match(card.content,/CI 等待中/)
+ assert.ok(card.content.length<=1950)
+ const ids=card.components.flatMap(r=>r.components.map(b=>b.custom_id))
+ for(const action of ['tests','diff','details','hold','view','queue','sync','stop']){
+  assert.ok(ids.includes('team:project:'+action+':'+team.id))
+ }
+ assert.ok(card.components.every(r=>r.components.length<=5))
+ for(const [action,expected] of [['tests',/Vitest 通过 24/],['diff',/src\/one.ts/],['details',/独立通过 1\/1/]]){
+  await h.click(a,action,team.id)
+  assert.match(h.acks.at(-1).content,expected)
+  await h.click(a,action,h.first)
+  assert.match(h.acks.at(-1).content,/过期/)
+ }
+ assert.ok(h.acks.every(a=>a.ephemeral))
+ assert.doesNotMatch(JSON.stringify([card,h.acks]),/private_|keys.json/)
+ assert.equal(h.edits.length,0)
+ team.task.moduleReview.suite.digest='4'.repeat(64)
+ team.save()
+ await h.click(a,'tests',team.id)
+ assert.match(h.acks.at(-1).content,/暂无已核验/)
+ for(let i=0;i<100;i++)await a.refresh()
+ assert.ok(h.edits.length<=1)
+})
+
+test('only a live authorized owner may pause the current project merge',async t=>{
+ const h=setup(t),a=h.open(),team=teamTask(h),calls=[]
+ h.runtime.isMergeHeld=message=>calls.some(c=>c[2]===message)
+ h.runtime.holdMerge=(thread,user,message)=>{calls.push([thread,user,message]);return '本轮已暂停合并。'}
+ await a.show(h.thread,h.initiator,true)
+ for(const bad of [{userId:h.other},{channelId:h.id()},{messageId:h.id()},{guildId:h.id()},{receivedByBot:'dot'}]){
+  await h.click(a,'hold',team.id,bad)
+ }
+ await h.click(a,'hold',h.first)
+ assert.equal(calls.length,0)
+ await h.click(a,'hold',team.id)
+ assert.match(h.acks.at(-1).content,/本轮已暂停合并/)
+ assert.deepEqual(calls,[[h.thread,h.initiator,team.id]])
+ assert.match(h.edits.at(-1).content,/已暂停合并/)
+ await h.click(a,'hold',team.id)
+ h.runtime.isMergeHeld=()=>false
+ h.db.prepare("update team_discussion set state='done'").run()
+ await h.click(a,'hold',team.id)
+ assert.equal(calls.length,1)
+ assert.equal(h.stops.length,0)
+})

@@ -71,7 +71,11 @@ class TestGit(TestCase):
         if '/check-runs' in p:return dict(total_count=0,check_runs=[])
         if '/status' in p:return dict(total_count=int(self.failed),state='failure')
         if '/actions/runs' in p:return dict(total_count=len(self.runs),workflow_runs=self.runs)
-        if '/reviews' in p:return []
+        if '/reviews' in p:
+            if not hasattr(self,'review_pages'):return []
+            page=int(p.partition('&page=')[2] or '1')
+            self.assertEqual(p.split('&')[0],'/pulls/4/reviews?per_page=100')
+            return self.review_pages[page-1]
         if p.endswith('/merge'):
             self.assertEqual(method,'PUT')
             self.assertEqual(body,dict(sha=self.setup_git('rev-parse',self.q['branch']),merge_method='merge'))
@@ -272,6 +276,33 @@ class TestGit(TestCase):
         self.assertFalse(self.merged)
         self.assertTrue(g.dispatch(dict(self.q,action='merge'))['merged'])
         with self.assertRaises(g.Refused): g.dispatch(dict(self.q,action='merge'))
+
+    def test_latest_review_per_user_across_pages(self):
+        self.q.update(g.dispatch(dict(self.q,action='publish')))
+        def review(i,actor,state):
+            return dict(id=i,user=dict(id=actor),state=state)
+        deny=review(1,42,'CHANGES_REQUESTED')
+        approve=review(101,42,'APPROVED')
+        first=[deny]+[review(i,42,'COMMENTED') for i in range(2,101)]
+        for later in ([],[review(101,43,'APPROVED')],[review(101,42,'PENDING')],
+                      [approve,review(102,43,'CHANGES_REQUESTED')],
+                      [approve,review(102,42,'CHANGES_REQUESTED')]):
+            self.review_pages=[first,later]
+            with self.assertRaisesRegex(g.Refused,'changes_requested'):
+                g.dispatch(dict(self.q,action='merge'))
+            self.assertFalse(self.merged)
+        self.review_pages=[first,[approve,review(102,42,'COMMENTED'),review(103,43,'DISMISSED')]]
+        self.assertTrue(g.dispatch(dict(self.q,action='merge'))['merged'])
+
+    def test_incomplete_review_history_fails_closed(self):
+        self.q.update(g.dispatch(dict(self.q,action='publish')))
+        page=[dict(id=i,user=dict(id=42),state='COMMENTED') for i in range(1,101)]
+        for tail in (page,{},[dict(id=101,user=None,state='CHANGES_REQUESTED')],
+                     [dict(id=101,user=dict(id=42),state='UNKNOWN')]):
+            self.review_pages=[page,tail]
+            with self.assertRaisesRegex(g.Refused,'invalid_review_history'):
+                g.dispatch(dict(self.q,action='merge'))
+            self.assertFalse(self.merged)
 
     def test_frozen(self):
         self.q.update(g.dispatch(dict(self.q,action='publish')))
