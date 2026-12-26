@@ -536,6 +536,27 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
    return noop
   }
+  if(old&&text==='重试表决'){
+   if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id))return noop
+   const d=JSON.parse(old.payload),a=d.adaptive
+   if(d.initiator!==m.author.id||!d.repo?.multi||!d.build||d.development||old.state!=='done'||
+      a?.status!=='paused'||a.phase!=='vote'||a.reason!=='missing_answer'||
+      !(Date.now()-a.startedAt<45*60*1000)||!(a.proposals?.at(-1)?.version===a.version)||
+      !Array.isArray(a.jobs)||superseded(old.message,m.channelId)||!numeric(old.message)||
+      BigInt(m.id)<=BigInt(a.retryVoteId||old.message)||(a.voteRetries||0)>=2)return noop
+   const missing=a.jobs.filter(j=>d.fail[j.key])
+   if(!missing.length||missing.some(j=>!['codex','antigravity'].includes(j.role)||
+      d.sent[j.key]||d.answers[j.key]||!a.participants.includes(j.role)||
+      !j.text.includes(a.proposals.at(-1).text)))return noop
+   // Same frozen prompts, deadline, roles and receipts. Retry only unanswered local CLI calls.
+   for(const j of missing)delete d.fail[j.key]
+   a.retryVoteId=m.id
+   a.voteRetries=(a.voteRetries||0)+1
+   a.status='running';delete a.reason;delete a.finishedAt;delete a.notice
+   if(db.prepare("update team_discussion set state='running',payload=? where state='done' and message=? and payload=?")
+      .run(JSON.stringify(d),old.message,old.payload).changes)schedule({...old,state:'running',data:d})
+   return noop
+  }
   const steer=old&&text.match(/^(?:!steer|调整|改为)[\s:：]+([\s\S]+)/i)
   const again=old&&/^(?:!continue|继续|继续讨论)$/i.test(text)
   if(old&&/^(?:重试发布|!retry publish)$/i.test(text)){

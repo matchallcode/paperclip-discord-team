@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain,suite,wait,refresh}={}){
+function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -32,6 +32,7 @@ function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain
  const sequence=()=>operations.map(q=>q.op)
  const data=m=>JSON.parse(row(m).payload)
  async function invoke(role,prompt,sid,choice,progress,proof){
+  if(prompt.includes('独立审查上述冻结提案')&&miss?.(role))return {error:'cli_timeout'}
   let answer='测试空输入。'
   if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
   else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
@@ -278,4 +279,25 @@ for(const revoked of [true,false])test('public diff retry refreshes scope and pr
   assert.equal(f.decisions.at(-1).proof,fresh)
   assert.equal(f.sequence().at(-1),'deliver')
  }
+})
+
+test('the initiator can retry only a missing local vote on the identical proposal',async t=>{
+ const calls=[]
+ const f=fixture(t,{miss:role=>{calls.push(role);return role==='antigravity'&&calls.filter(x=>x===role).length===1}})
+ const m=await f.send()
+ const before=f.data(m).adaptive
+ assert.equal(before.reason,'missing_answer')
+ await f.send('重试表决',m)
+ assert.equal(f.row(m).state,'pending')
+ assert.deepEqual(f.data(m).adaptive.proposals,before.proposals)
+ assert.equal(calls.length,7)
+ assert.equal(calls.at(-1),'antigravity')
+ assert.deepEqual(f.sequence(),['inspect'])
+})
+test('a missing remote response cannot be dispatched twice through a local retry',async t=>{
+ const f=fixture(t,{miss:role=>role==='dot'})
+ const m=await f.send()
+ const before=f.row(m).payload
+ await f.send('重试表决',m)
+ assert.equal(f.row(m).payload,before)
 })
