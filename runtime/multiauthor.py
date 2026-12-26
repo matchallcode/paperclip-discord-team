@@ -128,6 +128,8 @@ def _develop(tree, assignments, proposal, models, criteria, staging):
             'per path. Such edits are mandatory for objects containing excerpts. '
             'Keep changes minimal. Follow the agreed interface across modules. '
             'When writing tests import the real implementation. '
+            'Use separate, clearly labelled tests for each required input category, '
+            'with concrete expected results, never skip or mark pending. '
         )
         if reviews:
             instruction += 'Repair the blocking findings from the peer review. '
@@ -172,6 +174,10 @@ def _develop(tree, assignments, proposal, models, criteria, staging):
             'space then a concise Chinese explanation. Identify the specific '
             'acceptance criteria covered by the tests in this diff including '
             'edge cases and imports, distinguishing inspection from execution. '
+            'Include a compact acceptance matrix listing scenario labels, '
+            'input categories, expected results and exact test counts per '
+            'category based on the diff. This helps independent reviewers '
+            'interpret the later pass/fail/skip counts. Limit to 450 characters. '
             'No source quotations or private details.'
         )
         peer_diff = '\n'.join(_diff(n, original[n], current[n]) for n in assignments[peer])
