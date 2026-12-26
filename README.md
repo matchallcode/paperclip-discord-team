@@ -1,14 +1,37 @@
 # Paperclip Discord Team
 
+## 多 Bot 团队运行版
+
+[部署与配置](runtime/DEPLOYMENT.md) · [回归工作流](.github/workflows/verify.yml)
+
+单个 Discord Gateway 复用现有 TypeScript 协调器和 SQLite 存储。Paperclip 提供任务与审批入口，Codex、Antigravity、Muse、OpenClaw 和两个 Dot 身份可分别参与讨论。开发执行和独立测试由 Codex 与 Antigravity 分担。先审计划，再对指定提交确认合并。原有四 Bot 文档描述基础模式，扩展身份按需启用。
+
+使用 Node 24、pnpm 10 和 Python 3。在干净的 Git 工作区执行以下命令。
+
+```sh
+pnpm install --frozen-lockfile
+pnpm verify
+# Apple Silicon macOS 上额外验证 Seatbelt、Xcode Python 与 Homebrew node@24
+pnpm test:mac
+scripts/stage-team.sh ../team-release
+```
+
+- 直接点名可指定「@反重力 负责实现，@Codex 负责测试」。普通同串追问保留原审批。「调整 增加空输入测试」继承目标，新计划需重新确认。「无需委派」禁止自动派单。
+- 远程仓库示例为「@Codex 请开发：owner/demo src/example.mjs tests/example.test.mjs …」。当前自动发布限定一对实现和测试文件。独立文件验证需至少两个测试能检出失效实现，项目 CI 由 GitHub Actions 另行检查。副作用型函数和依赖完整工程的变更应单独审查。
+- 参照 `runtime/github-policy.example.json` 配置私有 `github-policy.json`。用 `workflowPaths` 将仓库全名映射到 `.github/workflows/verify.yml` 可强制同提交检查。发布中断后在原串发送「重试发布」，只恢复已审查的原始提交。合并通知失败只重发通知。
+- 使用 `PDT_CODEX_BIN`、`PDT_AGY_BIN` 指定 CLI 绝对路径。模型面板按模型列出可用档位，NEON 的「极高」和「超高」都指 xhigh。
+
+## 基础适配器与历史验收
+
 在一个 Discord 讨论串里，看到不同 Agent 如何提出方案、质疑证据、修复问题并交给人验收。
 
-**阶段 · 设计与开发交接**　仓库目前包含方案、开发提示词和验收用例。优先使用现有 Paperclip 部署和社区组件，未做真实平台联调。中文为默认交互语言。
+**第五轮候选 · 等待独立审查**　目标版本 Paperclip `v2026.1221.0`。适配层依赖 @discordjs/rest、@discordjs/ws、discord-api-types，持久化使用 Node 内置 SQLite。当前证据覆盖离线测试及三项固定版本路由测试。本机另已验证 Paperclip、Codex 和 Antigravity 的私有 Discord 讨论、两轮互评与网关恢复。Muse 原生配对、开发审批和整机重启待验证。参阅[第五轮交接](docs/codex-review-handoff.md)。
 
-[交给 Antigravity 开发](ANTIGRAVITY.md) · [实现约定](DESIGN.md) · [验收矩阵](ACCEPTANCE.md)
+[交给 Antigravity 开发](ANTIGRAVITY.md) · [实现约定](DESIGN.md) · [验收矩阵](ACCEPTANCE.md) · [运维与真机联调手册](docs/operations.md)
 
 ## 实现原则
 
-[复用清单与源码入口](docs/compatibility.md) · [开发约定](AGENTS.md)
+[上游复用台账与缺口记录](docs/compatibility.md) · [开发约定](AGENTS.md) · [上游基线校验脚本](scripts/verify-upstream-baseline.sh) · [配置与提示词模板](configs/paperclip-team.example.json)
 
 先配原生连接器和 Runner，跑现有测试，再用本仓库的验收场景找差距。能用配置完成就只交付配置和测试。四个身份是产品要求，进程数、框架和数据库按已验证的缺口决定。
 
@@ -58,3 +81,11 @@ flowchart TD
 [原生连接器](https://docs.paperclip.ing/connectors/discord/)适合用频道提及开启任务。一个连接绑定一个服务器和一个回答 Agent。文档没有保证所有跨 Agent 评论都回到原讨论串，社区还有[多阶段委派后缺失回报的个案](https://github.com/paperclipai/paperclip/issues/25170)。先验证当前版本。若仅缺跨身份回传，就只补该项，保留原生建单、授权与线程管理。
 
 **首个里程碑**只做一条真实链路。创建任务 → 两名 Agent 留下可见评论 → 人在原串补充要求 → 重启相关进程后补齐遗漏。通过后再接自动返工、验收按钮与 Muse。完整约束见 [DESIGN.md](DESIGN.md)。
+
+## 运维文档、模板与基线校验
+
+- **兼容性与缺口台账**：[docs/compatibility.md](docs/compatibility.md)（已核验 `v2026.1221.0` 契约、283/283 官方离线测试证据、社区评估与最小 P4 适配层 7 项移除记录）
+- **部署与真机联调手册**：[docs/operations.md](docs/operations.md)（四 Bot 最小权限矩阵、macOS 隔离配置、`#22494`/`#25976`/`#14819` 缓解、LaunchAgent 边界、Muse 门禁与 `UNTESTED LIVE` 清单）
+- **配置与环境变量模板**：[.env.example](.env.example) · [configs/paperclip-team.example.json](configs/paperclip-team.example.json) · [configs/paperclip-agents.example.json](configs/paperclip-agents.example.json) · [com.example.paperclip-discord-team.plist.example](configs/launchd/com.example.paperclip-discord-team.plist.example)
+- **角色提示词模板**：[antigravity-dev.md](prompts/antigravity-dev.md) · [codex-review.md](prompts/codex-review.md) · [discuss-participant.md](prompts/discuss-participant.md) · [muse-research.md](prompts/muse-research.md)
+- **上游离线基线校验**：[`scripts/verify-upstream-baseline.sh`](scripts/verify-upstream-baseline.sh)（隔离临时克隆复现 Paperclip `v2026.1221.0` 官方 Discord 测试）

@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+for ((i=0;i<75;i++)); do
+ if curl -fs --max-time 1 -o /dev/null http://127.0.0.1:43121/api/health && curl -fs --max-time 1 -o /dev/null http://127.0.0.1:43122/api/health && curl -fs --max-time 1 -o /dev/null http://127.0.0.1:43124/ready; then break; fi
+ sleep 1
+done
+exec /opt/homebrew/bin/python3 -u bridge-team.py muse-start

@@ -1,0 +1,92 @@
+{
+  "paperclip": {
+    "baseUrl": "http://127.0.0.1:3100",
+    "boardTokenEnv": "PAPERCLIP_BOARD_TOKEN",
+    "publicBaseUrl": null,
+    "deploymentMode": "local_trusted"
+  },
+  "discord": {
+    "guildId": "1000000000000000001",
+    "parentChannelId": "2000000000000000001",
+    "allowedHumanDiscordUserIds": [
+      "3000000000000000001"
+    ],
+    "humanUserMap": {
+      "3000000000000000001": {
+        "paperclipUserId": "00000000-0000-4000-8000-000000000001",
+        "displayName": "Owner",
+        "personalTokenEnv": "PAPERCLIP_HUMAN_OWNER_TOKEN"
+      }
+    }
+  },
+  "bots": {
+    "paperclip": {
+      "role": "paperclip",
+      "displayName": "Paperclip",
+      "applicationId": "4000000000000000001",
+      "botUserId": "5000000000000000001",
+      "tokenEnv": "DISCORD_BOT_TOKEN_PAPERCLIP",
+      "enabled": true,
+      "hasMessageContentIntent": true
+    },
+    "codex": {
+      "role": "codex",
+      "displayName": "Codex",
+      "applicationId": "4000000000000000002",
+      "botUserId": "5000000000000000002",
+      "tokenEnv": "DISCORD_BOT_TOKEN_CODEX",
+      "paperclipAgentId": "00000000-0000-4000-8000-000000000102",
+      "enabled": true,
+      "hasMessageContentIntent": false
+    },
+    "antigravity": {
+      "role": "antigravity",
+      "displayName": "Antigravity",
+      "applicationId": "4000000000000000003",
+      "botUserId": "5000000000000000003",
+      "tokenEnv": "DISCORD_BOT_TOKEN_ANTIGRAVITY",
+      "paperclipAgentId": "00000000-0000-4000-8000-000000000103",
+      "enabled": true,
+      "hasMessageContentIntent": false
+    },
+    "muse": {
+      "role": "muse",
+      "displayName": "Muse",
+      "applicationId": "4000000000000000004",
+      "botUserId": "5000000000000000004",
+      "tokenEnv": "DISCORD_BOT_TOKEN_MUSE",
+      "paperclipAgentId": "00000000-0000-4000-8000-000000000104",
+      "enabled": false,
+      "hasMessageContentIntent": false
+    }
+  },
+  "projects": {
+    "demo": {
+      "companyId": "00000000-0000-4000-8000-000000000201",
+      "projectId": "00000000-0000-4000-8000-000000000301",
+      "repoAlias": "demo-repo",
+      "allowedAgentIds": [
+        "00000000-0000-4000-8000-000000000103",
+        "00000000-0000-4000-8000-000000000102"
+      ],
+      "defaultDeveloperAgentId": "00000000-0000-4000-8000-000000000103",
+      "defaultReviewerAgentId": "00000000-0000-4000-8000-000000000102",
+      "requireSharePrefix": true
+    }
+  },
+  "muse": {
+    "enabled": false,
+    "requireVerifiedReply": true,
+    "enableMuseFlag": false,
+    "enableNativeRunnerFlag": false
+  },
+  "reliability": {
+    "pollIntervalMs": 5000,
+    "rescanWindowSize": 50,
+    "maxConcurrentTasks": 4,
+    "approvalTtlSeconds": 900,
+    "maxDiscussRounds": 2,
+    "maxSubtaskDepth": 3,
+    "stateDbPath": ".local/paperclip-discord-team.sqlite"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "paperclip-discord-team",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal upstream-first multi-bot Discord gap adapter for Paperclip v2026.1221.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.11.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "self-check": "tsx src/cli.ts self-check",
+    "verify-bindings": "tsx src/cli.ts verify-bindings",
+    "start": "tsx src/cli.ts start",
+    "build:team": "tsc -p tsconfig.build.json --outDir runtime/build",
+    "test:team": "node --test runtime/*.test.mjs runtime/*-check.mjs",
+    "test:project": "node --test --test-reporter=spec \"tests/**/*.test.mjs\"",
+    "test:mac": "python3 -B -m unittest discover -s runtime",
+    "verify": "pnpm typecheck && pnpm build:team && pnpm test && pnpm test:team && pnpm test:project"
+  },
+  "dependencies": {
+    "@discordjs/rest": "2.6.3",
+    "@discordjs/ws": "2.0.4",
+    "discord-api-types": "0.38.55"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "packageManager": "pnpm@10.34.10"
+}

@@ -1,0 +1,120 @@
+{
+  "$schemaComment": "Paperclip v2026.1221.0 Agent Runner 配置参考模板（仅含占位符，严禁写入真实 Token 或本机私有路径）。在 Paperclip 控制台或 API 创建 Agent 时按需选用。",
+  "verifiedUpstreamBaseline": {
+    "paperclipTag": "v2026.1221.0",
+    "paperclipSha": "f5ed6c430eaae358e0312eaaebfc5c9ea036c9d7",
+    "verifiedDate": "2026-12-25",
+    "liveQualificationStatus": "UNTESTED_LIVE"
+  },
+  "agents": [
+    {
+      "roleAlias": "antigravity-dev",
+      "displayName": "Antigravity（默认开发）",
+      "promptTemplateRef": "prompts/antigravity-dev.md",
+      "adapterType": "paperclip_runner",
+      "adapterConfig": {
+        "provider": "acpx",
+        "acpxAgent": "antigravity",
+        "model": "gemini-4-neon-high",
+        "lifecycleMode": "per_turn"
+      },
+      "notes": [
+        "Paperclip v2026.1221.0 已合格接入 ACPX Antigravity（revision 3），免开 enableNativeRunner。",
+        "model 必须显式指定精确模型 ID（例如 gemini-4-neon-high 或 gemini-3.8-flash-high），空值/auto/default 会触发 paperclip_runner_acpx_model_required。",
+        "lifecycleMode 必须为 per_turn（不支持 warm）。",
+        "自托管前置：先执行 `paperclipai runtime setup antigravity` 安装固定版本 agy acp 1.5.19，并完成 Google Antigravity sign-in 或付费 GEMINI_API_KEY 授权。",
+        "受上游 #27106 影响，请保持该 Agent 绑定的外部 MCP 工具名简短（含 mcp_paperclip_ 前缀不超过 50 字符）。",
+        "保持 enableAntigravitySwarm 为默认关闭（false），避免非沙箱子 Shell 越界。"
+      ]
+    },
+    {
+      "roleAlias": "codex-dev",
+      "displayName": "Codex（可选开发，支持与 Antigravity 互换）",
+      "promptTemplateRef": "prompts/antigravity-dev.md",
+      "adapterType": "paperclip_runner",
+      "adapterConfig": {
+        "provider": "codex",
+        "model": "gpt-6.1-sol",
+        "codexPermissionMode": "never",
+        "lifecycleMode": "per_turn",
+        "homeMode": "isolated"
+      },
+      "notes": [
+        "适用于需要由 Codex 担任开发者、Antigravity 担任审查者的任务。",
+        "Paperclip v2026.1221.0 Runner 固定 Codex CLI 0.177.4，免开 enableNativeRunner；codexPermissionMode 仅接受 never。"
+      ]
+    },
+    {
+      "roleAlias": "codex-review",
+      "displayName": "Codex（默认独立审查 · #22494 缓解配置）",
+      "promptTemplateRef": "prompts/codex-review.md",
+      "adapterType": "codex_local",
+      "adapterConfig": {
+        "runner": "legacy",
+        "model": "gpt-6.1-sol",
+        "codexPermissionMode": "never"
+      },
+      "upstreamBugMitigation": {
+        "issue": "https://github.com/paperclipai/paperclip/issues/22494",
+        "statusOnBaseline": "OPEN on v2026.1221.0 and master HEAD (2026-12-25)",
+        "reason": "Native paperclip_runner 审查者在调用 PATCH { status: 'in_progress', comment } 退回修改（request_changes）或审批非终态阶段时会失败返回 409 native_run_status_reported_by_finish，导致 A06 返工流程阻断。",
+        "workaround": "在上游修复 #22494 前，为承担 executionPolicy 审查者的 Codex 使用 adapterType='codex_local' 且 runner='legacy'；上游修复后可改回 adapterType='paperclip_runner'（provider='codex'）。"
+      }
+    },
+    {
+      "roleAlias": "muse-research",
+      "displayName": "Meta Muse（可选外部研究助手 · 默认禁用）",
+      "enabled": false,
+      "promptTemplateRef": "prompts/muse-research.md",
+      "adapterType": "paperclip_runner",
+      "adapterConfig": {
+        "provider": "muse",
+        "museBindingId": "00000000-0000-4000-8000-000000000000"
+      },
+      "requiredRuntimeGates": {
+        "deploymentMode": "authenticated",
+        "publicOriginEnv": "PAPERCLIP_PUBLIC_URL (必须为裸 HTTPS 源，无路径/查询/userinfo)",
+        "enableMuse": true,
+        "enableNativeRunner": true,
+        "readinessInvariant": "status === 'ready' && receiverContactAt != null && verifiedReplyAt != null && credentialState === 'active'"
+      },
+      "notes": [
+        "实验性能力且未针对真实 muse.ai 联调，默认严禁启用（enabled: false）。",
+        "仅允许下发脱敏研究简报，严禁提供源码、私有路径或凭据。",
+        "usage 与 cost 恒为 null，无法在 Paperclip 内精确限制外部费用。",
+        "撤权（POST .../revoke）后 externalStopConfirmed 恒为 false，必须另行登记 attest-stop 与 attest-detector-cleanup。"
+      ]
+    }
+  ],
+  "defaultExecutionPolicyTemplate": {
+    "mode": "normal",
+    "commentRequired": true,
+    "maxReviewRounds": 3,
+    "stages": [
+      {
+        "type": "review",
+        "approvalsNeeded": 1,
+        "participants": [
+          {
+            "type": "agent",
+            "agentId": "<codex-review-agent-uuid>"
+          }
+        ]
+      },
+      {
+        "type": "approval",
+        "approvalsNeeded": 1,
+        "participants": [
+          {
+            "type": "user",
+            "userId": "<authorized-human-paperclip-user-uuid>"
+          }
+        ]
+      }
+    ],
+    "notes": [
+      "必须确保任务的 responsibleUserId 或 createdByUserId 非空，否则连续第 3 次审查打回不会升级给人类而会回弹执行者。",
+      "受上游 #25976 影响，人类验收阶段在 v2026.1221.0 Web UI 中可能操作死锁，详见 docs/operations.md 中的已认证 CLI/API PATCH 缓解步骤。"
+    ]
+  }
+}

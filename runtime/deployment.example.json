@@ -1,0 +1,29 @@
+{
+  "guild": "<guild id>",
+  "channel": "<channel id>",
+  "apps": {
+    "paperclip": "<paperclip user id>",
+    "codex": "<codex user id>",
+    "antigravity": "<antigravity user id>",
+    "muse": "<muse user id>"
+  },
+  "guildName": "Private Lab",
+  "channelName": "team",
+  "keychainService": "Discord Team",
+  "clawSshHost": "openclaw-host",
+  "dotScopes": {
+    "dot": [
+      "<company uuid>",
+      "<agent uuid>",
+      "<project uuid>"
+    ],
+    "dot2": [
+      "<company uuid>",
+      "<agent uuid>",
+      "<project uuid>"
+    ]
+  },
+  "dotResource": "https://dot.example.org/mcp/runner",
+  "clawProvider": "example",
+  "clawEnvName": "EXAMPLE_API_KEY"
+}
