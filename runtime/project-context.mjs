@@ -121,20 +121,23 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
  const team=`${scope} and json_type(payload,'$.local') is null
    and json_extract(payload,'$.target.alias')=? and json_extract(payload,'$.target.pin')=?
    and json_extract(payload,'$.target.multi')=1`
+ const shared=team+" and json_type(payload,'$.projectDiscussion') is null"
  const peer=local.role==='codex'?'antigravity':'codex'
  // Explicit links to older owner tasks can recover them outside the window.
  const linked=d.reply?.message??local.prompt?.match(/(?<!\d)\d{17,20}(?!\d)/g)?.at(-1)??''
- const history=teamOnly?db.prepare(`select rowid as rid,message ${team}
+ const history=teamOnly?db.prepare(`select rowid as rid,message ${shared}
     order by at desc,rowid desc limit 2`).all(...args).reverse():db.prepare(`with
     recent as (select rowid as rid ${native} order by at desc,rowid desc limit 12),
     first as (select rowid as rid ${native} order by at,rowid limit 1),
     other as (select rowid as rid ${native} and json_extract(payload,'$.local.role')=?
               order by at desc,rowid desc limit 1),
-    shared as (select rowid as rid ${team} order by at desc,rowid desc limit 2),
+    shared as (select rowid as rid ${shared} order by at desc,rowid desc limit 2),
+    discussions as (select rowid as rid ${team} and json_extract(payload,'$.projectDiscussion')=1
+      order by at desc,rowid desc limit 2),
     linked as (select rowid as rid ${scope} and message=?)
     select rowid as rid,message from team_discussion where rowid in
-      (select rid from recent union select rid from first union select rid from other union select rid from shared union select rid from linked)
-      order by at,rowid`).all(...args,initiator,...args,initiator,...args,initiator,peer,...args,
+      (select rid from recent union select rid from first union select rid from other union select rid from shared union select rid from discussions union select rid from linked)
+      order by at,rowid`).all(...args,initiator,...args,initiator,...args,initiator,peer,...args,...args,
         thread,guild,parent,initiator,linked)
  if(!history.length)return
  const load=db.prepare("select payload from team_discussion where rowid=? and message=? and thread=? and state='done'")
@@ -191,7 +194,10 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
      ['codex','antigravity'].every(r=>h.roles?.includes(r))
    const reviewed=bound(h.repo)&&h.development?.approvedBy===initiator&&
      h.development.status==='passed'&&h.development.result?.ok===true
-   const planning=(h.planningOnly===true||h.projectConsult&&h.roles?.includes('grok'))&&!h.repo&&!h.development
+   // Remote text returns through the actual public Discord receipt. Do not
+   // include a project consultation in another cloud agent's brief.
+   const discussion=!teamOnly&&h.projectDiscussion===true&&!h.build&&!h.projectConsult&&h.roles?.length===1
+   const planning=(discussion||h.planningOnly===true||h.projectConsult&&h.roles?.includes('grok'))&&!h.repo&&!h.development
    if(!joint&&!parallel&&!reviewed&&!planning)continue
    for(const [key,sent] of Object.entries(h.sent||{})){
     if(sent!==true)continue
@@ -200,7 +206,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
      /^\d+:(codex|antigravity|claw|muse|dot|dot2|grok)$/.exec(key)
     if(!match)continue
     const role=match[1],bot=config.bots[role],receipts=receiptIds(h,key)
-    if(joint&&!h.roles?.includes(role))continue
+    if((joint||discussion)&&!h.roles?.includes(role))continue
     if(!joint&&!parallel&&!h.adaptive?.participants?.includes(role))continue
     if(reviewed&&Number(match[2])!==h.moduleReview?.attempt)continue
     if(!joint&&planning&&!h.adaptive?.posts?.[key]?.body?.startsWith('**观点**'))continue

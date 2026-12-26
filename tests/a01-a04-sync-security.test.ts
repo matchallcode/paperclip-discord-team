@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { TeamCoordinator } from "../src/coordinator.js";
 import { PaperclipHttpClient } from "../src/paperclip-client.js";
 import { redactText } from "../src/redaction.js";
@@ -40,6 +40,57 @@ describe("A01-A04: Sync isolation, Replay/Tombstone, Anti-Loop & Security", () =
     while (storesToClose.length > 0) {
       storesToClose.pop()?.close();
     }
+  });
+
+  it("defers idle discussion scans only until the next rescan and never defers new activity", async () => {
+    const { clock, config, fakePaperclip, coordinator, store } = makeHarness();
+    storesToClose.push(store);
+    config.reliability.idleDiscussionRescan = true;
+    config.reliability.rescanEveryNTicks = 6;
+    config.reliability.pollIntervalMs = 5000;
+    const created = await coordinator.handleInteraction({
+      kind: "command", interactionId: "idle-test", interactionToken: "tok",
+      receivedByBot: "paperclip", guildId: TEST_IDS.guildId, channelId: TEST_IDS.parentChannelId,
+      userId: TEST_IDS.ownerDiscordUserId, commandName: "task",
+      options: { project: "demo", mode: "discuss", request: "Idle thread" }
+    });
+    const thread = created.threadId!;
+    expect(store.getThreadBindingByThreadId(thread)?.status).toBe("active");
+    clock.advanceMs(3600001);
+    const poll = vi.spyOn(fakePaperclip, "listChildIssues");
+    await coordinator.syncAllThreads({ forceRescan: true });
+    expect(poll).toHaveBeenCalledTimes(1);
+    // Pending work stays live even without new comments. Use the old
+    // timestamp so this exercises state, not the normal one-hour window.
+    const old = store.getThreadBindingByThreadId(thread)!.updatedAt;
+    for (const status of ["pending_verification", "awaiting_approval", "unstarted"] as const) {
+      store.updateThreadBindingState(thread, {status}, old);
+      expect(store.listPollBindings(clock.nowIso()).map(b => b.threadId)).toContain(thread);
+    }
+    store.updateThreadBindingState(thread, {status: "active"}, old);
+    expect(store.listPollBindings(clock.nowIso())).toHaveLength(0);
+    expect(store.listPollBindings("unknown")).toHaveLength(1);
+    for (let i = 0; i < 4; i++) {
+      clock.advanceMs(5000);
+      await coordinator.syncAllThreads();
+    }
+    expect(poll).toHaveBeenCalledTimes(1);
+    fakePaperclip.addServerComment(created.issueId!, {
+      body: "[share] new activity", authorAgentId: TEST_IDS.bots.codex.agentId
+    });
+    clock.advanceMs(5000);
+    await coordinator.syncAllThreads();
+    expect(poll).toHaveBeenCalledTimes(2);
+    await coordinator.syncAllThreads();
+    expect(poll).toHaveBeenCalledTimes(3);
+    clock.advanceMs(3600001);
+    await coordinator.syncAllThreads();
+    expect(poll).toHaveBeenCalledTimes(4);
+    await coordinator.syncAllThreads({ forceRescan: true });
+    expect(poll).toHaveBeenCalledTimes(5);
+    config.reliability.idleDiscussionRescan = false;
+    await coordinator.syncAllThreads();
+    expect(poll).toHaveBeenCalledTimes(6);
   });
 
   it("A01: isolates two interleaved tasks, rolls up valid subtasks, rejects invalid subtasks & unshared/internal comments, and splits long comments without attachments", async () => {

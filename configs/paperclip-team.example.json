@@ -82,6 +82,7 @@
   },
   "reliability": {
     "pollIntervalMs": 5000,
+    "idleDiscussionRescan": true,
     "rescanWindowSize": 50,
     "maxConcurrentTasks": 4,
     "approvalTtlSeconds": 900,

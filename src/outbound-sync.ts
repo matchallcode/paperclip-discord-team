@@ -255,7 +255,14 @@ export class OutboundSync implements OutboundSyncContract {
     this.pollTickCount += 1;
     const rescanEvery = this.ctx.config.reliability.rescanEveryNTicks ?? 6;
     const shouldRescan = options.forceRescan === true || this.pollTickCount % rescanEvery === 0;
-    const bindings = this.ctx.store.listThreadBindings();
+    // Do not change startup, forced recovery, explicit syncThread, approvals,
+    // inbound, outbox or reconnect cadence. A stale rescan always fails open
+    // to a full live check. No cached result can authorize a delivery.
+    const deferIdle = this.ctx.config.reliability.idleDiscussionRescan === true &&
+      this.pollTickCount > 1 && !shouldRescan;
+    const bindings = deferIdle
+      ? this.ctx.store.listPollBindings(this.ctx.nowIso())
+      : this.ctx.store.listThreadBindings();
     const maxConcurrency = this.ctx.config.reliability.maxConcurrentTasks;
 
     // Bounded cross-task concurrency pool

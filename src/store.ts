@@ -866,6 +866,31 @@ export class StateStore {
     return row ? mapThreadBindingRow(row) : null;
   }
 
+  /** Use existing per-issue watermarks. One query, no retained timer or per-thread cache. */
+  listPollBindings(nowIso: string): ThreadBinding[] {
+    const now = Date.parse(nowIso);
+    if (!Number.isFinite(now)) return this.listThreadBindings();
+    const hourAgo = new Date(now - 3600000).toISOString();
+    const cutoff = new Date(now - 30000).toISOString();
+    const rows = this.db.prepare(`
+      SELECT b.* FROM thread_bindings b
+      WHERE b.mode <> 'discuss' OR b.status <> 'active'
+        OR b.active_hold_id IS NOT NULL OR b.candidate_head_sha IS NOT NULL
+        OR b.updated_at >= ? OR b.created_at >= ?
+        OR b.root_issue_id NOT IN (
+          SELECT issue_id FROM issue_cursors WHERE issue_id IS NOT NULL AND last_rescan_at > ? AND last_rescan_at <= ?
+        )
+        OR b.root_issue_id IN (
+          SELECT root_issue_id FROM issue_cursors WHERE last_comment_created_at >= ?
+        )
+        OR b.thread_id IN (SELECT thread_id FROM discuss_round_dispatches WHERE status IN ('failed','pending','dispatched'))
+        OR b.thread_id IN (SELECT thread_id FROM approval_challenges WHERE consumed_at IS NULL)
+        OR b.thread_id IN (SELECT thread_id FROM outbox_deliveries WHERE status IN ('pending','delivery_unknown','in_flight'))
+        OR b.thread_id IN (SELECT channel_id FROM inbound_events WHERE status IN ('claimed','in_progress','processing','failed','needs_manual_recovery'))
+      ORDER BY b.created_at ASC`).all(hourAgo, hourAgo, cutoff, nowIso, hourAgo) as Record<string, unknown>[];
+    return rows.map(mapThreadBindingRow);
+  }
+
   listThreadBindings(): ThreadBinding[] {
     const rows = this.db
       .prepare("SELECT * FROM thread_bindings ORDER BY created_at ASC")

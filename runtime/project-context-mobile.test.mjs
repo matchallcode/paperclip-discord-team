@@ -228,3 +228,21 @@ test('merge notices can race summary generation, Mac-only requests never leave',
  await write('检查')
  assert.match(locate(db,scope,target).memory,/checked/)
 })
+
+test('a verified project discussion follows the owner locally without evicting project work or leaking into cloud briefs',async t=>{
+ const {next,scope,read,target,insert,parallel,reply}=fixture(t)
+ const first=next()
+ reply(first,parallel,'parallel:codex','codex','independent work')
+ insert(first,parallel)
+ for(let i=0;i<3;i++){
+  const msg=next(),key='1:dot'
+  const d={...scope,target,roles:['dot'],text:'user',projectDiscussion:true,answers:{},receipts:{},sent:{},
+   adaptive:{participants:['dot'],posts:{[key]:{body:'**观点** cached text'}}}}
+  reply(msg,d,key,'dot','**观点** result '+i)
+  insert(msg,d)
+ }
+ const result=JSON.parse((await read()).text)
+ assert.deepEqual(result.map(r=>r.answer),['independent work','**观点** result 1','**观点** result 2'])
+ const brief=await read({teamOnly:true,d:{...scope,target,roles:['grok'],projectConsult:{}}})
+ assert.doesNotMatch(brief?.text??'',/result|cached text/)
+})
