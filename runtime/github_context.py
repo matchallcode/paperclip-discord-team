@@ -196,23 +196,28 @@ def contextual_parts(items,blocks,budget):
     return parts
 
 
+def resolve_pr(repo,number,fetch):
+    route='repos/'+repo+'/pulls'
+    if number is None:
+        for state in ('open','all'):
+            latest=fetch(route+'?state='+state+'&sort=created&direction=desc&per_page=1')
+            if latest:
+                number=latest[0]['number']
+                break
+        check(number is not None,'github_no_pr')
+    check(type(number) in (str,int) and re.fullmatch('[1-9][0-9]{0,9}',str(number)),'github_number')
+    number=int(number)
+    route+='/'+str(number)
+    info=fetch(route)
+    identity=_identity(info,repo,number)
+    return route,number,info,identity
+
+
 def snapshot(cwd,number=None,budget=_BUDGET,*,context=False):
     try:
         repo=_origin(cwd)
         prefix='repos/'+repo
-        route=prefix+'/pulls'
-        if number is None:
-            for state in ('open','all'):
-                latest=api(route+'?state='+state+'&sort=created&direction=desc&per_page=1')
-                if latest:
-                    number=latest[0]['number']
-                    break
-            check(number is not None,'github_no_pr')
-        check(type(number) in (str,int) and re.fullmatch('[1-9][0-9]{0,9}',str(number)),'github_number')
-        number=int(number)
-        route+='/'+str(number)
-        info=api(route)
-        identity=_identity(info,repo,number)
+        route,number,info,identity=resolve_pr(repo,number,api)
         head,base,state,count=identity
         with ThreadPoolExecutor(max_workers=4) as pool:
             checks=[pool.submit(_ci,prefix,head,k) for k in ('check-runs','status')]
