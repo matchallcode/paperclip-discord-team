@@ -42,10 +42,30 @@ def project(q,root):
         from project_profiles import inventory
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
+    copy_id=None
+    if not (cwd/'.git').exists():
+        from detached_project import eligible,snapshot
+        if eligible(cwd):
+            try:
+                check(_profile(q['alias']) is None,'requires_git')
+            except FileNotFoundError:
+                pass
+            root.mkdir(mode=0o700,exist_ok=True)
+            cwd=snapshot(cwd,root,q['alias'])
+            copy_id=cwd.name
+    if q['op']!='inspect':
+        check(q.get('copyId')==copy_id,'project_changed')
+    if q['op']=='inspect' and q.get('brief') and not q.get('paths'):
+        from project_profiles import planning
+        plan=planning(cwd,q['alias'])
+        if plan is not None:
+            return dict(ok=True,planning=True,**plan)
     conf=config(q['alias'],cwd)
     local=local_snapshot.inspect(cwd)
     if q['op']=='inspect':
         result=dict(ok=True,visibility='local',**local,**conf)
+        if copy_id:
+            result['copyId']=copy_id
         if conf['github']:
             from repoexec import main
             remote=main(dict(repo=conf['repo'],op='inspect'))
@@ -68,6 +88,8 @@ def project(q,root):
     paths=q['paths']
     check(set(paths)==set(AUTHORS) and all(isinstance(x,list) and x for x in paths.values()),'assignment')
     names=[source_path(f) for files in paths.values() for f in files]
+    if copy_id:
+        check(all(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*[.]py',n) for n in names),'detached_scope')
     check(len(set(f.lower() for f in names))==len(names),'overlapping_files')
     reviewers=set(q.get('reviewers',REVIEWERS))
     check(reviewers and reviewers<=REVIEWERS and set(q['criteria'])==reviewers,'criteria')
@@ -143,8 +165,22 @@ def project(q,root):
     if q['op']=='suite':
         from full_suite import verify,SuiteFailure
         check(not conf['native'] or q.get('nativeApproved') is True,'native_denied')
+        def receipt():
+            from review_evidence import build
+            # The original approval binds the sharing setting. Recheck remote
+            # identity and visibility even when replaying a saved suite result.
+            share=(conf['github'] and q.get('visibility')=='public' and
+                   q.get('reviewEvidence')=='public-diff-v1' and 'claw' in reviewers)
+            if share:
+                live=Job(dict(meta,action='prepare',root=str(root)))
+                check(live.public and all(live.identity[k]==meta.get(k)
+                      for k in ('repoId','base','baseSha')),'visibility_changed')
+            before=json.loads((folder/'base.json').read_text())
+            evidence=build(cwd,tree,q['baseSha'],before,state,reviewers,share)
+            return dict(ok=True,suites=state['suites'],digest=digest,
+                        counts=state.get('counts',[]),evidence=evidence)
         if state.get('suites'):
-            return dict(ok=True,suites=state['suites'],digest=digest,counts=state.get('counts',[]))
+            return receipt()
         try:
             result=verify(tree,conf['commands'],native=conf['native'])
         except SuiteFailure as exc:
@@ -161,7 +197,7 @@ def project(q,root):
         state['counts']=result.get('counts',[])
         state.pop('diagnostic',None)
         save(record,state)
-        return dict(ok=True,suites=state['suites'],digest=digest,counts=result.get('counts',[]))
+        return receipt()
     check(state.get('suites') and set(q['decisions'])==reviewers and all(x=='PASS' for x in q['decisions'].values()),'review_incomplete')
     if q['op']=='deliver':
         if not conf['github']:

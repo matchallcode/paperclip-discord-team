@@ -24,7 +24,7 @@ scripts/stage-team.sh ../team-release
 
 > @Codex 本机团队 demo 为校验结果增加 TypeScript 汇总与 Python 报告，约定 JSON 格式，分别补测试并运行完整项目检查。
 
-1. 省略文件清单时，本机负责人可参考 Git 提交中的相关路径提出分工。也可自行指定 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。原工作区未提交的改动不进入团队候选。
+1. 省略文件清单时，本机作者可在固定 Git 提交中查找相关符号、测试和依赖，补查后提出分工。也可自行指定 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。原工作区未提交的改动不进入团队候选。
 2. Codex 和 Antigravity 固定担任两位作者。负责人按范围和风险从 OpenClaw、两个 Dot 和 Muse 中邀请独立评审。要全部参加，在需求中写「全员」。参与者同意同版计划后，由发起人核对文件、测试命令和交付目标并确认开工。
 3. 两位作者并行开发、交叉审查。可修复的测试失败最多自动返修两轮，每轮重新互审和测试。原生命令需单独批准。独立评审按验收标准和结果摘要投票，全部通过后交付本机分支。显式配置 GitHub 的项目可发布 PR，合并另行确认。测试范围由探测到的脚本或[项目配置](runtime/team-projects.example.json)决定。
 

@@ -268,11 +268,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    d.sent[key]=true;save(row)
   }
-  const opts={d,invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
+  const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
-    const summary=approvalSummary(d,t)
-    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?'\n基于本机已提交版本，保留原工作区。'+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
+    const summary=approvalSummary(d,t)+(d.repo?.copyId?'\n无 Git 工程，仅在根目录 Python 源码独立副本中交付。':'')+(d.repo?.reviewEvidence==='public-diff-v1'?'\n同意将公开候选脱敏差异片段交给入选的 OpenClaw 只读审查，其他评审仅接收结构化证据。':'')
+    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?(d.repo.copyId?'\n保留原工作区。':'\n基于本机已提交版本，保留原工作区。')+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card);return
@@ -334,7 +334,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(target.multi&&outline)opts.outline=outline
    if(stopped())return
    if(!info.ok){await notify(target.multi?'本机团队配置或 Git 基线未通过校验 · '+(info.error||'unknown'):'无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
+   if(target.multi&&info.planning){
+    await notify('只读团队规划 · '+target.alias+' · '+info.stack+' · '+info.reason+'。本次不创建开发审批，不操作工作区。')
+    d.build=false;d.gitTarget=false;d.planningOnly=true
+    d.text='仅讨论项目准备和实现计划，不执行、不申请开工。工程 '+info.stack+'，'+info.reason+'。'+d.text
+    save(row)
+   }else{
+   if(target.multi&&info.github&&info.visibility==='public')info.reviewEvidence='public-diff-v1'
    d.repo=target.multi?{...target,...info}:{...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
+   }
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
@@ -392,7 +400,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!r){row.state='attention';save(row);return}
     g.result=r;g.status='passed';save(row)
     if(!d.repo.github){
-     await notify('已交付本机分支 '+r.branch+' · '+r.head+'，原工作区保持不变。')
+     await notify('已交付本机分支 '+r.branch+' · '+r.head+(d.repo.copyId?' · projects/.detached/'+d.repo.copyId:'')+'，原工作区保持不变。')
      row.state='done';save(row);return
     }
     if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')

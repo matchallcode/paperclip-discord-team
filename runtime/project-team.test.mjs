@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,wait}={}){
+function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain,suite,wait}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -31,7 +31,7 @@ function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,w
  const operations=[],criteria=[],decisions=[]
  const sequence=()=>operations.map(q=>q.op)
  const data=m=>JSON.parse(row(m).payload)
- async function invoke(role,prompt,sid,choice){
+ async function invoke(role,prompt,sid,choice,progress,proof){
   let answer='测试空输入。'
   if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
   else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
@@ -40,8 +40,8 @@ function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,w
    criteria.push(role)
    answer=role+' 检查空输入'
   }else if(prompt.includes('独立判断')){
-   decisions.push({role,prompt})
-   answer=role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':'PASS'
+   decisions.push({role,prompt,proof})
+   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':'PASS')
   }
   return {answer,confirmed:choice}
  }
@@ -215,4 +215,32 @@ test('a repaired tree needs its own native permission and independent votes',asy
  assert.ok(f.operations.slice(-2).every(q=>q.candidate==='e'.repeat(64)))
  assert.equal(f.decisions.length,4)
  assert.ok(f.decisions.every(d=>d.prompt.includes('e'.repeat(12))))
+})
+
+const byRole=Object.fromEntries(reviewers.map(r=>[r,'unique-check-'+r+'-end']))
+const evidence={digest,mode:'public-diff',byRole}
+test('scoped public review binds read receipt and role-specific reasons to the candidate',async t=>{
+ const f=fixture(t,{suite:{evidence},verdict:'PASS '+digest.slice(0,12)+' 已核对空输入边界的断言'})
+ const m=await f.send()
+ assert.match(f.cards(m)[0].content,/脱敏差异/)
+ await f.click(m,0)
+ assert.equal(f.decisions.length,4)
+ for(const {role,prompt,proof} of f.decisions){
+  assert.equal(proof,role==='claw'?byRole.claw:undefined)
+  for(const key of reviewers)assert.equal(prompt.includes(byRole[key]),key===role&&role!=='claw')
+ }
+ assert.equal(f.data(m).moduleReview.findings.claw.readDiff,true)
+ assert.equal(f.sequence().at(-1),'deliver')
+})
+for(const [title,options] of [
+ ['private target',{github:false}],
+ ['wrong evidence digest',{suite:{evidence:{...evidence,digest:'0'.repeat(64)}}}],
+ ['bare approval',{}],
+ ['mixed veto',{verdict:'PASS '+digest.slice(0,12)+' FIX 请检查边界'}]
+])test('review blocks '+title,async t=>{
+ const f=fixture(t,{suite:{evidence},...options})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.sequence().at(-1),'suite')
+ if(options.github===false||options.suite)assert.equal(f.decisions.length,0)
 })
