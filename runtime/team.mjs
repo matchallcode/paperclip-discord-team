@@ -273,7 +273,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
-    const summary=approvalSummary(d,t)+(d.repo?.copyId?'\n无 Git 工程，仅在根目录 Python 源码独立副本中交付。':'')+(d.repo?.reviewEvidence==='public-diff-v1'?'\n同意将公开候选脱敏差异片段交给入选的 OpenClaw 只读审查，其他评审仅接收结构化证据。':'')
+    const summary=approvalSummary(d,t)+(d.repo?.copyId?'\n未建库或无提交工程，基于源文件快照在独立分支交付，不回写原目录。':'')+(d.repo?.reviewEvidence==='public-diff-v1'?'\n同意将公开候选脱敏差异片段交给入选的 OpenClaw 只读审查，其他评审仅接收结构化证据。':'')
     const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?(d.repo.copyId?'\n保留原工作区。':'\n基于本机已提交版本，保留原工作区。')+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
@@ -286,8 +286,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
        bind(l.alias,runtime.projectFile)!==l.pin){row.state='attention';save(row);return}
     d.development={status:'reading'};save(row)
     await notify('只读审查 · '+l.alias+' · '+(l.githubReview.number?'PR #'+l.githubReview.number:'最新 PR')+' · 正在核对 GitHub 差异与 CI，不执行仓库代码。')
+    const updates=timeline(discord,l.role,t,active[l.role],stopped)
     const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
-      {post:async()=>{},stopped,permission:async()=>false})
+      {post:(_role,_key,text)=>updates(text),stopped,permission:async()=>false})
+    await updates(stopped()?'已停止':result.ok?'已收到审查报告':'审查中断',true)
     if(stopped())return
     if(!result.ok||!result.session||!result.answer){
      d.development.status='attention';row.state='attention';save(row)
@@ -334,6 +336,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     {post:(_role,_key,text)=>progress(text),stopped,permission})
    await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
+   if(!result.ok&&l.role==='antigravity'){
+    if(result.error==='close_antigravity_desktop')return fail('请先保存并完全退出 Antigravity 桌面应用，再从本串续聊')
+    if(result.error==='desktop_binding_required')return fail('原串属于 CLI，请先绑定桌面对话，或在主频道新建桌面原会话')
+    if(result.error==='desktop_busy')return fail('桌面会话正在交接，待交接结束后再继续')
+    if(result.error==='desktop_replay_unverified')return fail('原会话回读未通过，任务可能已经执行。请先在桌面核对最新一轮和文件，勿重复执行')
+   }
    if(!result.ok&&result.error==='permission_required'){
     if(result.session)g.result={session:result.session}
     return fail('原生权限未通过，请检查本机状态后再续聊')
@@ -700,7 +708,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }else target=steer&&h.repo?.multi?null:parseRepo(text)
   // A directly requested cloud experiment never enters the repository runner.
   const remote=['muse','dot','dot2','claw']
-  const direct=root&&!m.editedTimestamp&&!m.edited_timestamp
+  // Discord message threads share their starter's ID. A later speaker cannot
+  // take ownership by becoming the latest row, or inherit tools via !continue.
+  const starter=old&&!again&&!steer&&!fixedRoles&&roles.length===1&&remote.includes(roles[0])&&get(m.channelId)
+  const origin=starter?.thread===m.channelId&&JSON.parse(starter.payload)
+  const ownDiscussion=origin&&origin.initiator===m.author.id&&origin.guild===guildId&&origin.parent===parent&&
+    numeric(m.id)&&BigInt(m.id)>BigInt(m.channelId)&&!db.prepare(`select 1 from team_discussion where thread=? and
+      (json_extract(payload,'$.build') or json_type(payload,'$.local') is not null) limit 1`).get(m.channelId)
+  const direct=(root||ownDiscussion)&&!m.editedTimestamp&&!m.edited_timestamp
   const experiment=direct&&roles.length===1&&remote.includes(roles[0])&&
     /^云端(?:实验|实测)[：:\s]+\S/u.test(text)&&!target?.repo
   const build=multi||(!experiment&&isBuild(text))||!!(steer&&h.build)

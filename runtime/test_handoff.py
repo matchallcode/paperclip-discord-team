@@ -198,21 +198,113 @@ class Handoff(unittest.TestCase):
         def replay(cwd,selected,binary,collect,desktop):
             self.assertTrue(desktop)
             self.assertEqual(selected,new)
-            collect('agent_message_chunk','ignored',marker)
-            collect('user_message_chunk','first',marker[:4])
-            collect('user_message_chunk','first',marker[4:])
+            # Actual agy 1.6.4 user chunks have no ID, including earlier turns.
+            collect('user_message_chunk',None,'previous request')
+            collect('agent_message_chunk','step-1',marker)
+            collect('user_message_chunk',None,marker[:4])
+            collect('user_message_chunk',None,marker[4:])
+            collect('agent_message_chunk','step-3','ack')
         with patch('agy_native.replay_project',side_effect=replay):
             with self.assertRaisesRegex(ValueError,'desktop_confirmation_missing'):
                 _bind(*args,new,'/fake',lambda:True,marker='PDT-'+'0'*32)
             self.assertEqual(binding(*args),(SESSION,False))
             self.assertTrue(_bind(*args,new,'/fake',lambda:True,marker=marker))
         self.assertEqual(binding(*args),(new,True))
-        write_handoff(self.root,self.project,'antigravity',new,'demo','','',THREAD,desktop_bound=True)
+        # The very first launch after binding must already resolve to the App.
+        from sync_legacy import _open_desktop
+        with patch('sync_legacy.subprocess.run') as launch:
+            with self.assertRaisesRegex(ValueError,'stale_handoff'):
+                _open_desktop(*args)
+            launch.assert_not_called()
+            _open_desktop(self.root,self.project,THREAD,new)
+            self.assertEqual(launch.call_args_list[0].kwargs['input'],new)
+            self.assertEqual(launch.call_args_list[1].args[0],['/usr/bin/open','-W','-a','Antigravity'])
         for mode in ('desktop','hub','resume'):
             body=(self.dir/f'antigravity-{mode}.command').read_text()
             self.assertIn(new,body)
             self.assertNotIn('--conversation',body)
             self.assertNotIn(marker,body)
+
+    def test_workspace_native_creation_is_explicit_then_automatic_for_same_thread(self):
+        import json, workspace
+        from execute import Stop
+        from sync_legacy import _identity, binding, bind_created
+        config = self.root/'projects.json'
+        config.write_text(json.dumps({'demo':str(self.project)}))
+        config.chmod(0o600)
+        pin = _identity(self.project,THREAD,SESSION)['pin']
+        local = dict(alias='demo',role='antigravity',pin=pin,session=None,network=True,prompt='ordinary')
+        request = dict(thread=THREAD,local=local,models=dict(antigravity=dict(model='gemini-4-neon',effort='xhigh')))
+        def run(cwd,prompt,choice,sid,event,**options):
+            if 'on_created' in options:
+                self.assertIsNone(sid)
+                self.assertTrue(options['desktop'])
+                self.assertTrue(prompt.endswith('User request:\nhello'))
+                options['on_created'](SESSION)
+            return SESSION,'ok'
+        with patch.object(workspace,'ROOT',self.root), patch('agy_native.run',side_effect=run) as native:
+            self.assertTrue(workspace.main(request)['ok'])
+            self.assertNotIn('desktop',native.call_args.kwargs)
+            local.update(session=SESSION,prompt='桌面原会话 hello')
+            with self.assertRaises(Stop):
+                workspace.main(request)  # never reinterpret an existing CLI ID
+            local.update(session=None)
+            self.assertTrue(workspace.main(request)['handoff'])
+            self.assertEqual(binding(self.root,self.project,THREAD,SESSION),(SESSION,True))
+            with self.assertRaises(ValueError):
+                bind_created(self.root,self.project,THREAD,SESSION,pin)
+            local.update(session=SESSION,prompt='continue')
+            self.assertTrue(workspace.main(request)['ok'])
+            self.assertTrue(native.call_args.kwargs['desktop'])
+            self.assertNotIn('on_created',native.call_args.kwargs)
+
+    def test_guard_covers_projects_sharing_the_native_app(self):
+        from agy_native import desktop_guard, AgyError
+        with desktop_guard(self.root):
+            with self.assertRaisesRegex(AgyError, 'desktop_busy'):
+                with desktop_guard(self.root):
+                    self.fail('second desktop owner')
+        with desktop_guard(self.root):
+            pass
+
+    def test_desktop_turn_requires_new_durable_matching_prompt_and_answer(self):
+        import agy_native as a
+        from contextlib import nullcontext
+        choice = dict(model='gemini-4-neon', effort='xhigh')
+        with patch.object(a,'desktop_guard',return_value=nullcontext()), \
+             patch.object(a,'_binary',return_value='/fake'), patch.object(a,'_client') as client, \
+             patch.object(a,'replay_project') as replay:
+            writer=client.return_value.__enter__.return_value
+            def old_turn(collect):
+                collect('user_message_chunk',None,'question')
+                collect('agent_message_chunk','step-1','answer')
+            def turn(*args,**kwargs):
+                old_turn(writer.visible)
+                return SESSION,'answer'
+            writer.turn.side_effect=turn
+            def run():
+                return a.run(self.project,'question',choice,SESSION,None,desktop=True)
+            for prompt,answer in [(None,None),('different','answer'),('question','stale'),('question','answer')]:
+                def read(cwd,sid,binary,collect,desktop):
+                    self.assertTrue(desktop)
+                    self.assertEqual((cwd,sid,binary),(self.project,SESSION,'/fake'))
+                    self.assertEqual(client.return_value.__exit__.call_count,writer.turn.call_count)
+                    old_turn(collect)
+                    if prompt:
+                        collect('user_message_chunk',None,'/plan')
+                        collect('user_message_chunk',None,' '+prompt)
+                        collect('agent_message_chunk','step-3',answer[:1])
+                        collect('agent_message_chunk','step-3',answer[1:])
+                replay.side_effect=read
+                if (prompt,answer)==('question','answer'):
+                    self.assertEqual(run(),(SESSION,'answer'))
+                else:
+                    with self.assertRaisesRegex(a.AgyError,'desktop_replay_unverified'):
+                        run()
+            replay.side_effect=a.AgyError('session_not_in_project')
+            with self.assertRaisesRegex(a.AgyError,'desktop_replay_unverified'):
+                run()
+            self.assertEqual(writer.turn.call_count,5)  # no implicit prompt retry
 
     def test_running_app_blocks_desktop_writer_without_affecting_cli(self):
         import agy_native

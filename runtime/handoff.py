@@ -30,7 +30,7 @@ def _write(path, text):
 
 
 def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
-                  prompt: str, answer: str, thread: str, *, events=None, team=False, desktop_bound=False) -> None:
+                  prompt: str, answer: str, thread: str, *, events=None, team=False, desktop_bound=False, agy_bin=None) -> None:
     # Never copy private chat text, tool output or model-generated commands.
     del prompt, answer
     if (role not in ('codex', 'antigravity') or not re.fullmatch('[0-9]{17,20}', thread)
@@ -63,6 +63,8 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
         summary = shlex.join([sys.executable, '-I', '-B', str(Path(__file__).resolve()),
                               session, thread, *metrics])
     configured = os.environ.get('PDT_' + ('AGY' if role == 'antigravity' else 'CODEX') + '_BIN')
+    if role == 'antigravity' and agy_bin:
+        configured = agy_bin
     if not configured and not program.is_file():
         program = shutil.which('agy' if role == 'antigravity' else 'codex') or program
     path = Path(configured or program)
@@ -90,8 +92,9 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
         if desktop_bound:
             if team:
                 raise ValueError('desktop_team')
-            desktop = ("echo '已复制原桌面会话 ID，请在应用中按 Command+K 粘贴。切回 Discord 前需退出应用。'\n"
-                       + "printf '%s' " + session + " | /usr/bin/pbcopy\nexec /usr/bin/open -a Antigravity")
+            script = Path(__file__).resolve().with_name('sync_legacy.py')
+            desktop = 'exec ' + shlex.join([sys.executable, '-I', '-B', str(script),
+                                            'desktop', thread, session, str(path)])
             hub = command = desktop
         _write(target / 'antigravity-hub.command', before + hub)
         # Single-user bindings must not redirect a team author mid-review.

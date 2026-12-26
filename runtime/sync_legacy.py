@@ -1,4 +1,4 @@
-"""Owner-initiated CLI transcript export and rebind of a desktop-imported copy."""
+"""Owner-initiated ACP transcript export and native App or CLI handoff."""
 from pathlib import Path
 from contextlib import closing
 import fcntl
@@ -74,6 +74,16 @@ def resolve_session(root, cwd, thread, original_sid):
     return binding(root, cwd, thread, original_sid)[0]
 
 
+def bind_created(root, cwd, thread, sid, pin):
+    """Called under workspace and desktop locks after ACP session/new, before prompt."""
+    identity = _identity(cwd, thread, sid)
+    target = _directory(root, thread)
+    if identity['pin'] != pin or (target/'antigravity-binding.json').exists():
+        raise ValueError('stale_handoff')
+    _save(target, 'antigravity-binding.json',
+          json.dumps(dict(identity, selected=sid, desktop=True)))
+
+
 def _bind(root, cwd, thread, original, selected, binary, confirm, *, marker=None):
     from agy_native import replay_project
     identity = _identity(cwd, thread, original)
@@ -93,14 +103,11 @@ def _bind(root, cwd, thread, original, selected, binary, confirm, *, marker=None
             # Verify a fresh explicit user message as well, never just cwd.
             if not re.fullmatch(r'PDT-[a-f0-9]{32}', marker):
                 raise ValueError('challenge')
-            latest = []
-            def collect(kind, key, text):
-                if kind == 'user_message_chunk':
-                    if not latest or latest[0] != key:
-                        latest[:] = [key, '']
-                    latest[1] = (latest[1]+text)[-512:]
-            replay_project(cwd, selected, binary, collect, desktop=True)
-            if not latest or latest[1].strip() != marker:
+            from agy_native import _DesktopReplay, desktop_guard
+            latest = _DesktopReplay()
+            with desktop_guard(root):
+                replay_project(cwd, selected, binary, latest, desktop=True)
+            if latest.user.strip() != marker:
                 raise ValueError('desktop_confirmation_missing')
         if not confirm():
             return False
@@ -123,7 +130,24 @@ def _bind(root, cwd, thread, original, selected, binary, confirm, *, marker=None
                 raise ValueError('stale_handoff')
             _save(_directory(root, thread), 'antigravity-binding.json',
                   json.dumps(dict(identity, selected=selected, desktop=marker is not None)))
+        if marker is not None:
+            # Do not leave launchers pointing at the old CLI session until
+            # the first successful Discord turn on the new binding.
+            from handoff import write_handoff
+            write_handoff(root, cwd, 'antigravity', selected, '', '', '', thread,
+                          desktop_bound=True, agy_bin=binary)
         return True
+
+
+def _open_desktop(root, cwd, thread, sid):
+    from agy_native import desktop_guard
+    with desktop_guard(root):
+        if binding(root, cwd, thread, sid) != (sid, True):
+            raise ValueError('stale_handoff')
+        subprocess.run(['/usr/bin/pbcopy'], input=sid, text=True, check=True)
+        print('已复制原桌面会话 ID，请在应用中按 Command+K 粘贴。切回 Discord 前需退出应用。', flush=True)
+        # Hold the shared guard across LaunchServices startup and App lifetime.
+        subprocess.run(['/usr/bin/open', '-W', '-a', 'Antigravity'], check=True)
 
 
 def _transcript(cwd, sid, binary, *, desktop=False):
@@ -169,7 +193,9 @@ def main():
     _identity(cwd, thread, original)
     if not sys.stdin.isatty():
         raise ValueError('interactive_only')
-    if mode == 'transcript':
+    if mode == 'desktop':
+        _open_desktop(root, cwd, thread, original)
+    elif mode == 'transcript':
         print(f'仅供本人查看。会话 {original} 的用户消息和公开回复可含私密内容，自动遮盖可能有遗漏。')
         if input('输入 EXPORT 生成本机纯文本快照并在文本编辑中打开，其他输入取消：').strip() != 'EXPORT':
             return

@@ -81,7 +81,8 @@ class MultiProjectTests(TestCase):
                 self.dispatch('suite',nativeApproved=value)
         self.verify.assert_not_called()
         self.assertEqual(self.dispatch('suite',nativeApproved=True)['suites'],2)
-        self.verify.assert_called_once_with(self.tree,self.settings['commands'],native=self.settings['native'])
+        self.verify.assert_called_once_with(self.tree,self.settings['commands'],native=self.settings['native'],
+                                            changed=['a.ts','a.test.ts','b.py','test_b.py'])
         for votes in ({},dict(self.accept,dot='FIX')):
             with self.assertRaisesRegex(Stop,'review_incomplete'):
                 self.dispatch('deliver',decisions=votes)

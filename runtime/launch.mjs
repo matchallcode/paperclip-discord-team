@@ -19,7 +19,7 @@ export async function launch(input,{post,stopped,permission}) {
  const managed=local||input.multi===true
  const path=fileURLToPath(new URL(local?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
  if(stopped())throw Error('stopped')
- const timeout=input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):input.models?2700000:1500000
+ const timeout=input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):local&&input.local?.githubReview?6*3600000:input.models?2700000:1500000
  const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:managed?0:timeout})
  const lifetime=new AbortController()
  const exit=new Promise(resolve=>{child.on('error',()=>resolve(-1));child.on('close',resolve)})
@@ -45,7 +45,7 @@ export async function launch(input,{post,stopped,permission}) {
    if(local&&event.permission){
     const {id,kind,detail}=event.permission
     if(event.role!==input.local.role||event.role!==input.developer||
-       typeof id!=='string'||!/^[0-9a-f]{32}$/.test(id)||seen.has(id)||seen.size>=40||
+       typeof id!=='string'||!/^[0-9a-f]{32}$/.test(id)||seen.has(id)||
        typeof kind!=='string'||!kind.trim()||kind.length>48||
        typeof detail!=='string'||!detail.trim()||detail.length>1200)throw Error('bad_permission')
     seen.add(id)
@@ -54,7 +54,7 @@ export async function launch(input,{post,stopped,permission}) {
     child.stdin.write(JSON.stringify({id,allow})+'\n')
     continue
    }
-   if(!(local?event.role===input.local.role:[input.developer,input.tester].includes(event.role))||typeof event.text!=='string'||++seq>(local?121:40))throw Error('bad_event')
+   if(!(local?event.role===input.local.role:[input.developer,input.tester].includes(event.role))||typeof event.text!=='string'||++seq>(local?210:40))throw Error('bad_event')
    await post(event.role,'dev'+seq+':'+event.role,event.text.slice(0,1500))
   }
   if(await exit!==0||!result)return {ok:false}
