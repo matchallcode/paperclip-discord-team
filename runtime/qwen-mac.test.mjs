@@ -42,3 +42,14 @@ test('a dialog cannot stall unrelated capabilities or ordinary chat',async()=>{
  assert.match(await macScope({prompt:'桌面有什么'},{run}),/等待系统授权.*Downloads 未探测/)
  assert.equal(calls,1)
 })
+
+test('only select a capable native Peekaboo daemon in the user directory',async()=>{
+ const {homedir}=await import('node:os')
+ const path=homedir()+'/Library/Application Support/Peekaboo/daemon.sock'
+ const host=(socketPath,granted)=>({socketPath,result:{success:{_0:{hostIdentity:{bundleIdentifier:'boo.peekaboo.peekaboo'},
+  permissions:{screenRecording:granted,accessibility:true,postEvent:true},enabledOperations:['listWindows']}}}})
+ const run=async()=>({stdout:JSON.stringify({data:{candidates:[host('/tmp/daemon.sock',true),host(path.replace('daemon.', 'daemon-ab.'),false),host(path,true)]}})})
+ let selected
+ await macScope({prompt:'Safari',selectHost:s=>{selected=s}},{run})
+ assert.equal(selected,path)
+})
