@@ -73,8 +73,19 @@ def _counts(data):
     rules={'vitest':rb'^\s*Tests\s+(\d{1,8}) passed',
            'node':rb'^(?:#|\xe2\x84\xb9) pass (\d{1,8})\s*$',
            'unittest':rb'^Ran (\d{1,8}) tests? in '}
-    return {kind:[int(n) for n in hits[:16]] for kind,rule in rules.items()
+    counts={kind:[int(n) for n in hits[:16]] for kind,rule in rules.items()
             if (hits:=re.findall(rule,data,re.M))}
+    # Only report zero where the framework actually supplied evidence.
+    for metric in ('fail','skipped','cancelled','todo'):
+        hits=re.findall(rb'^(?:#|\xe2\x84\xb9) '+metric.encode()+rb' (\d{1,8})\s*$',data,re.M)
+        if hits:
+            counts['node_'+metric]=[int(n) for n in hits[:16]]
+    for row in re.finditer(rb'^\s*Tests\s+(\d{1,8}) passed\s+\((\d{1,8})\)\s*$',data,re.M):
+        if row[1]==row[2]:
+            counts['vitest_all_passed']=int(row[1])
+    if 'unittest' in counts and re.search(rb'^OK\s*$',data,re.M):
+        counts['unittest_ok']=True
+    return counts
 
 
 def _run(wd, argv, env, index, *, sealed=True):
