@@ -2,7 +2,8 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {watchRemote} from './remote-stop.mjs'
+import {randomUUID} from 'node:crypto'
+import {watchRemote,stopGrok} from './remote-stop.mjs'
 
 async function launch(code,stopped=true,timeout=3000){
  const events=[]
@@ -29,4 +30,36 @@ test('normal completion never notifies and stuck workers have a bounded grace pe
  const [events]=await launch('import time;time.sleep(4)',true,80)
  assert.equal(events.length,1)
  assert.match(events[0],/未能确认/)
+})
+
+test('Grok fences one run with an authenticated operator and never claims remote termination',async()=>{
+ const [company,agent,binding,issue,run,user]=Array.from({length:6},()=>randomUUID())
+ const target={company,agent,binding,issue,run,user}
+ const path='/companies/'+company+'/agents/'+agent+'/grok-binding'
+ const state={currentTask:{id:issue},binding:{id:binding,companyId:company,agentId:agent,
+  providerKind:'grok_bot',assignment:{runId:run}}}
+ const posts=[]
+ let logged=false,receipt={stopped:true,remoteTerminationConfirmed:false}
+ const operator={login:async()=>{logged=true},call:async(p,method,data)=>{
+  assert.ok(logged)
+  if(p==='/auth/get-session')return {value:{user:{id:user}}}
+  if(p===path)return {value:state}
+  posts.push([p,method,data])
+  return {value:receipt}
+ }}
+ for(const changes of [{issue:randomUUID()},{user:'other'},{binding:randomUUID()},{run:null}]){
+  assert.equal(await stopGrok({...target,...changes},operator),'unknown')
+ }
+ assert.deepEqual(posts,[])
+ assert.equal(await stopGrok(target,operator),'grok')
+ assert.deepEqual(posts,[[path+'/stop','POST',{expectedRunId:run}]])
+ state.binding.assignment=null
+ state.currentTask=null
+ assert.equal(await stopGrok(target,operator),'grok') // queued before assignment
+ receipt={stopped:true}
+ assert.equal(await stopGrok(target,operator),'unknown')
+ const [events]=await launch("import remote_stop as r; assert r.requested(2); r.receipt('grok')")
+ assert.equal(events.length,1)
+ assert.match(events[0],/无法确认 Grok 云电脑已停止/)
+ assert.match(events[0],/重新验证/)
 })

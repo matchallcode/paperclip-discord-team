@@ -7,7 +7,8 @@ from workspace import directory
 
 HERE=Path(__file__).resolve().parent
 AUTHORS=('codex','antigravity')
-REVIEWERS={'muse','claw','dot','dot2'}
+REVIEWERS={'muse','claw','dot','dot2'}  # Existing plans without a roster
+SUPPORTED_REVIEWERS=REVIEWERS | {'grok'}
 
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
@@ -44,6 +45,18 @@ def project(q,root):
         from project_profiles import inventory
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
+    if q['op']=='grok-permission':
+        from github_context import _origin
+        profile=_profile(q['alias'])
+        check(profile and profile.get('grokReview') is True and
+              _origin(cwd)==profile.get('repo') and directory(q)==cwd,'grok_pr_disabled')
+        return dict(ok=True,scope=fingerprint(profile))
+    if q['op']=='grok-pr':
+        from grok_context import review
+        profile=_profile(q['alias'])
+        result=review(q,cwd,profile)
+        check(directory(q)==cwd and _profile(q['alias'])==profile,'grok_pr_scope_changed')
+        return dict(result,scope=fingerprint(profile))
     if q['op']=='parallel-read':
         # Read the owner's committed local state, even when the configured
         # delivery branch is ahead. Never stage local changes or contact GitHub.
@@ -121,7 +134,7 @@ def project(q,root):
         check(all(editable(cwd,n) for n in names),'detached_scope')
     check(len(set(f.lower() for f in names))==len(names),'overlapping_files')
     reviewers=set(q.get('reviewers',REVIEWERS))
-    check(reviewers and reviewers<=REVIEWERS and set(q['criteria'])==reviewers,'criteria')
+    check(reviewers and reviewers <= SUPPORTED_REVIEWERS and set(q['criteria'])==reviewers,'criteria')
     key=fingerprint({k:v for k,v in q.items() if k not in ('op','candidate','decisions','nativeApproved','delivery','feedback')})
     folder=root/'.authors'/session
     for directory_path in (folder.parent,folder):

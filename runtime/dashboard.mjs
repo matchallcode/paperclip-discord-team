@@ -7,7 +7,7 @@ const commands=new Map([
  ['任务状态','status'],['!status','status'],['测试结果','tests'],['!tests','tests'],
  ['差异摘要','diff'],['!diff','diff'],['会话接手','handoff'],['!handoff','handoff']
 ])
-const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',dot:'Dot',dot2:'Dot 2',claw:'OpenClaw'}
+const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',dot:'Dot',dot2:'Dot 2',claw:'OpenClaw',grok:'Grok'}
 const snowflake=s=>typeof s==='string'&&/^\d{17,20}$/.test(s)
 const short=s=>typeof s==='string'&&/^[a-f0-9]{40,64}$/.test(s)?s.slice(0,12):''
 const label=x=>typeof x==='string'&&/^[\p{L}\p{N}_.-]{1,64}$/u.test(x)&&!redactText(x).redacted?x:''

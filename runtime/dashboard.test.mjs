@@ -46,6 +46,10 @@ test('vote, repair and approval status are derived from verified event fields',t
  assert.match(show('任务面板'),/返修/)
  put({adaptive,plan:{reviewers:['muse']},moduleReview:{criteria:{muse:'hidden'},decisions:{muse:'FIX'}}},'attention')
  assert.match(show('状态'),/需修订 · Muse/)
+ put({adaptive:{...adaptive,participants:['codex','antigravity','grok']},plan:{reviewers:['grok']},
+   moduleReview:{criteria:{grok:'hidden'},decisions:{grok:'FIX'}}},'attention')
+ assert.match(show('状态'),/需修订 · Grok/)
+ assert.doesNotMatch(show('状态'),/hidden/)
  put({merge:{status:'pending'}},'pending')
  assert.match(show('状态'),/等待合并确认/)
  put({merge:{status:'merged',result:{mergeSha:'f'.repeat(40)}}},'done')

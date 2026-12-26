@@ -5,7 +5,7 @@ import {redactText} from './build/redaction.js'
 import {progress,tests,diff,handoff} from './dashboard.mjs'
 import {describe} from './modelprefs.mjs'
 
-const names={codex:'Codex',antigravity:'Antigravity',claw:'OpenClaw',muse:'Muse',dot:'Dot',dot2:'Dot 2'}
+const names={codex:'Codex',antigravity:'Antigravity',claw:'OpenClaw',muse:'Muse',dot:'Dot',dot2:'Dot 2',grok:'Grok'}
 const line=value=>typeof value==='string'?redactText(value).text
  .replace(/(?:https?|file|ssh):\/\/\S+|(?:\/(?:Users|home|private|var|tmp|Volumes)\/|~\/|[a-z]:\\)\S+/gi,'[已隐藏]')
  .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g,' ')

@@ -233,6 +233,19 @@ class MultiProjectTests(TestCase):
         self.assertTrue(self.dispatch('suite')['ok'])
         self.assertTrue(self.dispatch('deliver',decisions={'dot':'PASS'})['ok'])
 
+    def test_grok_only_requires_its_own_evidence_and_vote(self):
+        self.q.update(reviewers=['grok'],criteria={'grok':'Check dependency assumptions'})
+        self.candidate()
+        ev=self.dispatch('suite',nativeApproved=True)['evidence']
+        self.assertEqual(set(ev['byRole']),{'grok'})
+        self.assertEqual(ev['mode'],'metadata')
+        self.assertIn('dependency assumptions',ev['byRole']['grok'])
+        self.assertNotIn('a.ts',str(ev))
+        for votes in ({'claw':'PASS'},{'grok':'FIX'}):
+            with self.assertRaisesRegex(Stop,'review_incomplete'):
+                self.dispatch('deliver',decisions=votes)
+        self.assertTrue(self.dispatch('deliver',decisions={'grok':'PASS'})['ok'])
+
     def test_metadata_review_stays_private_even_when_request_claims_public(self):
         self.q.update(visibility='public',reviewEvidence='public-diff-v1')
         self.candidate()

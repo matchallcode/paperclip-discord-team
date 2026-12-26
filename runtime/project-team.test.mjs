@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{automatic=false,github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
+function fixture(t,{grok=false,automatic=false,github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -31,6 +31,7 @@ function fixture(t,{automatic=false,github=true,native=false,repair=false,miss,v
  }
  const {db,id,bots,owner,tick,row,cards}=h
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true})})
+ if(grok)bots.grok={role:'grok',botUserId:id(),enabled:true}
  bots.dot2={role:'dot2',botUserId:id(),enabled:true}
  const {guildId,parentChannelId}=h.runtime.config.discord
  const operations=[],criteria=[],decisions=[]
@@ -39,7 +40,7 @@ function fixture(t,{automatic=false,github=true,native=false,repair=false,miss,v
  async function invoke(role,prompt,sid,choice,progress,proof,recoverOnly){
   if(prompt.includes('独立审查上述冻结提案')&&miss?.(role,recoverOnly))return {error:'cli_timeout'}
   let answer='测试空输入。'
-  if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
+  if(prompt.includes('你是负责人'))answer=JSON.stringify(grok?{...team,assignments:{...team.assignments,grok:"异步异常"}}:team)
   else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
   else if(prompt.includes('独立审查上述冻结提案'))answer='【同意 P1】'
   else if(prompt.includes('请提出一项')){
@@ -421,3 +422,20 @@ test('project policy uses one thread across owner requests and stops at new merg
  assert.notEqual(h.data(next).merge.nonce,h.data(first).merge.nonce)
  assert.ok(!h.sequence().includes('integrate'))
 })
+
+for(const reject of [undefined,'grok']){
+ test('Grok independent review is bound to a seven-member candidate, veto='+!!reject,async t=>{
+  const evidence={digest,mode:'metadata',byRole:{...byRole,grok:'async-check'}}
+  const f=fixture(t,{grok:true,reject,suite:{evidence}})
+  const m=await f.send(task+' 七人协作')
+  assert.equal(f.data(m).adaptive.ballots.filter(b=>b.vote==='yes').length,7)
+  await f.click(m,0)
+  const review=f.decisions.find(d=>d.role==='grok')
+  assert.ok(review.prompt.includes(digest.slice(0,12)))
+  assert.match(review.prompt,/async-check/)
+  assert.doesNotMatch(review.prompt,/unique-check-/)
+  assert.equal(review.proof,undefined)
+  assert.equal(f.data(m).moduleReview.decisions.grok,reject?'FIX':'PASS')
+  assert.equal(f.sequence().includes('deliver'),!reject)
+ })
+}

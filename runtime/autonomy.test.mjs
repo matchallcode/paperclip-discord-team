@@ -63,6 +63,14 @@ test('agent merge is opt-in, reviewer-bound, head-bound and revocable',()=>{
    development:{authorization:'owner-project-policy',approvedBy:'user',expires:Date.now()+50000,status:'passed',
     result:{ok:true,number:1,head,url:'https://github.com/org/repo/pull/1'}}}
   assert.ok(agentApproval(d,file))
+  const invited=structuredClone(d)
+  invited.plan.reviewers.push('grok')
+  invited.adaptive.participants.push('grok')
+  assert.equal(agentApproval(invited,file),false)
+  invited.moduleReview.decisions.grok='FIX'
+  assert.equal(agentApproval(invited,file),false)
+  invited.moduleReview.decisions.grok='PASS'
+  assert.ok(agentApproval(invited,file))
   for(const text of ['修复并自动合并','开发并测试','请帮我开发，CI 通过后合并','fix and merge after CI','等测试通过后合并','开发并等待 CI 通过后合并'])
    assert.ok(agentApproval({...d,text},file),text)
   for(const text of ['先不要直接合并','只开 PR','等人工确认后再合并','禁止自行合并','暂时不允许合并',

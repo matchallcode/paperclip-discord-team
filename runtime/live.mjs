@@ -105,7 +105,7 @@ const remoteLabels=Object.freeze({
 })
 const issueId=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
 export function clawStream(progress,role='claw'){
- const remote=['muse','dot','dot2'].includes(role)
+ const remote=['muse','dot','dot2','grok'].includes(role)
  if(!remote&&role!=='claw')throw Error('invalid_role')
  const labels=remote?remoteLabels:clawLabels
  let pending

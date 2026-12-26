@@ -1,0 +1,260 @@
+diff --git a/dist/index.mjs b/dist/index.mjs
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -574,4 +574,6 @@
+   }
+   connection = null;
++  connectionEpoch = 0;
++  destroyPromise = null;
+   nativeInflate = null;
+   zLibSyncInflate = null;
+@@ -634,4 +636,5 @@
+   }
+   async internalConnect() {
++    const epoch = this.connectionEpoch;
+     if (this.#status !== 0 /* Idle */) {
+       throw new Error("Tried to connect a shard that wasn't idle");
+@@ -691,4 +694,5 @@
+     }
+     const session = await this.strategy.retrieveSessionInfo(this.id);
++    if (epoch !== this.connectionEpoch) return;
+     const url = `${session?.resumeURL ?? this.strategy.options.gatewayInformation.url}?${params.toString()}`;
+     this.debug([`Connecting to ${url}`]);
+@@ -698,13 +702,17 @@
+     connection.binaryType = "arraybuffer";
+     connection.onmessage = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       void this.onMessage(event.data, event.data instanceof ArrayBuffer);
+     };
+     connection.onerror = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       this.onError(event.error);
+     };
+     connection.onclose = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       void this.onClose(event.code);
+     };
+     connection.onopen = () => {
++      if (epoch !== this.connectionEpoch) return;
+       this.sendRateLimitState = getInitialSendRateLimitState();
+     };
+@@ -712,5 +720,5 @@
+     this.#status = 1 /* Connecting */;
+     const { ok } = await this.waitForEvent("hello" /* Hello */, this.strategy.options.helloTimeout);
+-    if (!ok) {
++    if (!ok || epoch !== this.connectionEpoch) {
+       return;
+     }
+@@ -722,4 +730,20 @@
+   }
+   async destroy(options = {}) {
++    const epoch = ++this.connectionEpoch;
++    if (this.destroyPromise) return this.destroyPromise;
++    if (this.#status === 0 /* Idle */) return;
++    const cleanup = this.destroyConnection(options);
++    this.destroyPromise = cleanup;
++    try {
++      await cleanup;
++    } finally {
++      this.destroyPromise = null;
++    }
++    if (options.recover !== void 0 && epoch === this.connectionEpoch) {
++      await sleep2(500);
++      if (epoch === this.connectionEpoch) return this.internalConnect();
++    }
++  }
++  async destroyConnection(options) {
+     if (this.#status === 0 /* Idle */) {
+       this.debug(["Tried to destroy a shard that was idle"]);
+@@ -752,34 +776,24 @@
+       await this.strategy.updateSessionInfo(this.id, null);
+     }
+-    if (this.connection) {
+-      this.connection.onmessage = null;
+-      this.connection.onclose = null;
+-      const shouldClose = this.connection.readyState === WebSocket.OPEN;
+-      this.debug([
+-        "Connection status during destroy",
+-        `Needs closing: ${shouldClose}`,
+-        `Ready state: ${this.connection.readyState}`
+-      ]);
+-      if (shouldClose) {
+-        let outerResolve;
+-        const promise = new Promise((resolve2) => {
+-          outerResolve = resolve2;
+-        });
+-        this.connection.onclose = outerResolve;
+-        this.connection.close(options.code, options.reason);
+-        await promise;
++    const connection = this.connection;
++    if (connection) {
++      connection.onmessage = null;
++      connection.onopen = null;
++      connection.onclose = null;
++      // Keep the epoch-bound error listener until ws finishes the TLS abort.
++      if (connection.readyState !== 3 /* CLOSED */) {
++        const closed = new Promise((resolve) => { connection.onclose = resolve; });
++        if (connection.readyState === 0 /* CONNECTING */) connection.terminate();
++        else if (connection.readyState === 1 /* OPEN */) connection.close(options.code, options.reason);
++        await closed;
+         this.emit("closed" /* Closed */, options.code);
+       }
+-      this.connection.onerror = null;
+-    } else {
+-      this.debug(["Destroying a shard that has no connection; please open an issue on GitHub"]);
++      connection.onerror = null;
++      if (this.connection === connection) this.connection = null;
+     }
+     this.#status = 0 /* Idle */;
+-    if (options.recover !== void 0) {
+-      await sleep2(500);
+-      return this.internalConnect();
+-    }
+   }
+   async waitForEvent(event, timeoutDuration) {
++    const epoch = this.connectionEpoch;
+     this.debug([`Waiting for event ${event} ${timeoutDuration ? `for ${timeoutDuration}ms` : "indefinitely"}`]);
+     const timeoutController = new AbortController();
+@@ -794,4 +808,5 @@
+       return { ok: !closed };
+     } catch {
++      if (epoch !== this.connectionEpoch) return { ok: false };
+       void this.destroy({
+         code: 1e3 /* Normal */,
+@@ -804,5 +819,5 @@
+         clearTimeout(timeout);
+       }
+-      this.timeoutAbortControllers.delete(event);
++      if (this.timeoutAbortControllers.get(event) === timeoutController) this.timeoutAbortControllers.delete(event);
+       if (!closeController.signal.aborted) {
+         closeController.abort();
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -613,4 +613,6 @@
+   }
+   connection = null;
++  connectionEpoch = 0;
++  destroyPromise = null;
+   nativeInflate = null;
+   zLibSyncInflate = null;
+@@ -673,4 +675,5 @@
+   }
+   async internalConnect() {
++    const epoch = this.connectionEpoch;
+     if (this.#status !== 0 /* Idle */) {
+       throw new Error("Tried to connect a shard that wasn't idle");
+@@ -730,4 +733,5 @@
+     }
+     const session = await this.strategy.retrieveSessionInfo(this.id);
++    if (epoch !== this.connectionEpoch) return;
+     const url = `${session?.resumeURL ?? this.strategy.options.gatewayInformation.url}?${params.toString()}`;
+     this.debug([`Connecting to ${url}`]);
+@@ -737,13 +741,17 @@
+     connection.binaryType = "arraybuffer";
+     connection.onmessage = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       void this.onMessage(event.data, event.data instanceof ArrayBuffer);
+     };
+     connection.onerror = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       this.onError(event.error);
+     };
+     connection.onclose = (event) => {
++      if (epoch !== this.connectionEpoch) return;
+       void this.onClose(event.code);
+     };
+     connection.onopen = () => {
++      if (epoch !== this.connectionEpoch) return;
+       this.sendRateLimitState = getInitialSendRateLimitState();
+     };
+@@ -751,5 +759,5 @@
+     this.#status = 1 /* Connecting */;
+     const { ok } = await this.waitForEvent("hello" /* Hello */, this.strategy.options.helloTimeout);
+-    if (!ok) {
++    if (!ok || epoch !== this.connectionEpoch) {
+       return;
+     }
+@@ -761,4 +769,20 @@
+   }
+   async destroy(options = {}) {
++    const epoch = ++this.connectionEpoch;
++    if (this.destroyPromise) return this.destroyPromise;
++    if (this.#status === 0 /* Idle */) return;
++    const cleanup = this.destroyConnection(options);
++    this.destroyPromise = cleanup;
++    try {
++      await cleanup;
++    } finally {
++      this.destroyPromise = null;
++    }
++    if (options.recover !== void 0 && epoch === this.connectionEpoch) {
++      await (0, import_promises2.setTimeout)(500);
++      if (epoch === this.connectionEpoch) return this.internalConnect();
++    }
++  }
++  async destroyConnection(options) {
+     if (this.#status === 0 /* Idle */) {
+       this.debug(["Tried to destroy a shard that was idle"]);
+@@ -791,34 +815,24 @@
+       await this.strategy.updateSessionInfo(this.id, null);
+     }
+-    if (this.connection) {
+-      this.connection.onmessage = null;
+-      this.connection.onclose = null;
+-      const shouldClose = this.connection.readyState === import_ws.WebSocket.OPEN;
+-      this.debug([
+-        "Connection status during destroy",
+-        `Needs closing: ${shouldClose}`,
+-        `Ready state: ${this.connection.readyState}`
+-      ]);
+-      if (shouldClose) {
+-        let outerResolve;
+-        const promise = new Promise((resolve2) => {
+-          outerResolve = resolve2;
+-        });
+-        this.connection.onclose = outerResolve;
+-        this.connection.close(options.code, options.reason);
+-        await promise;
++    const connection = this.connection;
++    if (connection) {
++      connection.onmessage = null;
++      connection.onopen = null;
++      connection.onclose = null;
++      // Keep the epoch-bound error listener until ws finishes the TLS abort.
++      if (connection.readyState !== 3 /* CLOSED */) {
++        const closed = new Promise((resolve) => { connection.onclose = resolve; });
++        if (connection.readyState === 0 /* CONNECTING */) connection.terminate();
++        else if (connection.readyState === 1 /* OPEN */) connection.close(options.code, options.reason);
++        await closed;
+         this.emit("closed" /* Closed */, options.code);
+       }
+-      this.connection.onerror = null;
+-    } else {
+-      this.debug(["Destroying a shard that has no connection; please open an issue on GitHub"]);
++      connection.onerror = null;
++      if (this.connection === connection) this.connection = null;
+     }
+     this.#status = 0 /* Idle */;
+-    if (options.recover !== void 0) {
+-      await (0, import_promises2.setTimeout)(500);
+-      return this.internalConnect();
+-    }
+   }
+   async waitForEvent(event, timeoutDuration) {
++    const epoch = this.connectionEpoch;
+     this.debug([`Waiting for event ${event} ${timeoutDuration ? `for ${timeoutDuration}ms` : "indefinitely"}`]);
+     const timeoutController = new AbortController();
+@@ -833,4 +847,5 @@
+       return { ok: !closed };
+     } catch {
++      if (epoch !== this.connectionEpoch) return { ok: false };
+       void this.destroy({
+         code: 1e3 /* Normal */,
+@@ -843,5 +858,5 @@
+         (0, import_node_timers.clearTimeout)(timeout);
+       }
+-      this.timeoutAbortControllers.delete(event);
++      if (this.timeoutAbortControllers.get(event) === timeoutController) this.timeoutAbortControllers.delete(event);
+       if (!closeController.signal.aborted) {
+         closeController.abort();

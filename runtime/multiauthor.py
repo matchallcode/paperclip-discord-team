@@ -165,7 +165,7 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
     check(isinstance(assignments, dict) and set(assignments) == set(AUTHORS) and
           all(isinstance(v, list) and v for v in assignments.values()), 'assignments')
     check(isinstance(criteria, dict) and criteria and
-          criteria.keys() <= {'claw','muse','dot','dot2'}, 'criteria')
+          criteria.keys() <= {'claw','muse','dot','dot2','grok'}, 'criteria')
     for text in [proposal, *criteria.values()]:
         public_text(text, 16000)
     names = [source_path(n) for role in AUTHORS for n in assignments[role]]

@@ -3,6 +3,7 @@
 import {RequestMethod} from '@discordjs/rest'
 import {Routes} from 'discord-api-types/v10'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
+import {prLookup,contextualPR} from './pr-lookup.mjs'
 import {parse} from './intent.mjs'
 import {bind,nativeOwner} from './workspace.mjs'
 import {locate} from './project-context.mjs'
@@ -112,8 +113,13 @@ function projectRequest(raw,config,d,start,end){
   }
   const queue=/^(?:追加|补充|排队)[\s:：]+(\S[\s\S]*)$/u.exec(text)
   const prompt=(queue?.[1]??text).normalize('NFKC').replace(/^\[[^\]]+\]\s*/,'')
+  // On restart only recover an explicit single-bot PR lookup. Never
+  // reinterpret cloud tools, attachments or a follow-up as review consent.
+  const alias=(d.target||d.local)?.alias
+  if(roles[0]==='grok'&&(queue||raw.attachments.length||!alias||
+     !(prLookup(text,[alias])??contextualPR(text,alias))))return
   if(fixedRoles||roles.length!==raw.mentions.length||roles.length>1||
-     roles.some(role=>!['codex','antigravity'].includes(role))||
+     roles.some(role=>!['codex','antigravity','grok'].includes(role))||
      (!roles.length&&(!d.local?.ownerTools||(!raw.attachments.length&&!queue)))||
      (queue&&!d.local?.ownerTools)||(!prompt&&!raw.attachments.length)||
      /<[@#]/.test(prompt)||controls.test(prompt)||

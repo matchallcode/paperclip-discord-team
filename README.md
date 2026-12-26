@@ -6,7 +6,7 @@
 
 [部署与配置](runtime/DEPLOYMENT.md) · [回归工作流](.github/workflows/verify.yml)
 
-单个 Discord Gateway 复用现有 TypeScript 协调器和 SQLite 存储。Paperclip 提供任务与审批入口，Codex、Antigravity、Muse、OpenClaw 和两个 Dot 身份可分别参与讨论。开发执行和独立测试由 Codex 与 Antigravity 分担。先审计划，再对指定提交确认合并。原有四 Bot 文档描述基础模式，扩展身份按需启用。
+单个 Discord Gateway 复用现有 TypeScript 协调器和 SQLite 存储。Paperclip 提供任务与审批入口，Codex、Antigravity、Muse、OpenClaw、两个 Dot 身份和可选的 [Grok Bot](runtime/DEPLOYMENT.md#接入-grok-bot)可分别参与讨论。开发执行和独立测试由 Codex 与 Antigravity 分担。先审计划，再对指定提交确认合并。原有四 Bot 文档描述基础模式，扩展身份按需启用。
 
 使用 Node 24、pnpm 10 和 Python 3。在干净的 Git 工作区执行以下命令。
 

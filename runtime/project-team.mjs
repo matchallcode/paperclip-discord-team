@@ -1,5 +1,6 @@
 import {bind} from './workspace.mjs'
-const allReviewers=['muse','claw','dot','dot2']
+const legacyReviewers=['muse','claw','dot','dot2']
+const allReviewers=[...legacyReviewers,'grok']
 export function projectTarget(text,file){
  const m=text.match(/^本机团队\s+(\S+)\s+([\s\S]+)$/)
  if(!m)return
@@ -32,7 +33,7 @@ function withoutPatch(e){
 export async function modules(options){
  const {d,ops,post,ask,session,message,save,stopped,notify,permission,resume,receipt,ciFailure}=options
  const auto=d.autonomy?.enabled===true
- const reviewers=d.plan.reviewers??allReviewers
+ const reviewers=d.plan.reviewers??legacyReviewers
  if(!reviewers.length||reviewers.some(r=>!allReviewers.includes(r)||!d.adaptive.participants.includes(r))||
     d.adaptive.participants.some(r=>allReviewers.includes(r)&&!reviewers.includes(r)))throw Error('review_scope')
  const g=d.development

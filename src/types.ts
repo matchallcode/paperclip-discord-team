@@ -1,4 +1,4 @@
-export type BotRole = "paperclip" | "codex" | "antigravity" | "muse" | "claw" | "dot" | "dot2";
+export type BotRole = "paperclip" | "codex" | "antigravity" | "muse" | "claw" | "dot" | "dot2" | "grok";
 
 export type TaskMode = "discuss" | "develop" | "review";
 export type SourceTag = "[原文]" | "[脱敏]" | "[系统摘要]";
@@ -78,6 +78,7 @@ export interface AdapterConfig {
     claw?: BotConfig;
     dot?: BotConfig;
     dot2?: BotConfig;
+    grok?: BotConfig;
   };
   projects: Record<string, ProjectConfig>;
   muse: MuseConfig;

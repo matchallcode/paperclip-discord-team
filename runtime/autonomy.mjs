@@ -81,7 +81,7 @@ export function agentApproval(d,file,now=Date.now()){
    g.approvedBy===d.initiator&&result?.ok&&/^[a-f0-9]{40}$/.test(result.head)&&
    Number.isSafeInteger(result.number)&&result.number>0&&result.url==='https://github.com/'+d.repo.repo+'/pull/'+result.number&&
    ci?.status==='passed'&&ci.head===result.head&&review?.suite?.ok===true&&review.candidate?.digest&&review.suite.digest===review.candidate.digest&&
-   Array.isArray(reviewers)&&reviewers.length&&reviewers.every(r=>['claw','muse','dot','dot2'].includes(r)&&
+   Array.isArray(reviewers)&&reviewers.length&&reviewers.every(r=>['claw','muse','dot','dot2','grok'].includes(r)&&
    d.adaptive?.participants?.includes(r)&&review.decisions?.[r]==='PASS')&&
    !d.mergeHeld&&!holdMerge(d.text)&&!holdMerge(d.rawText))
 }

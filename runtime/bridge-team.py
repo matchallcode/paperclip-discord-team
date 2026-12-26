@@ -1,6 +1,6 @@
 """Start one shared Discord gateway using the installed upstream SDK."""
-import json, os, pathlib, sys, urllib.request as ur
-from deployment import ROOT as root, deployment, read
+import json, os, sys, urllib.request as ur
+from deployment import ROOT as root, deployment, read, team_bots, check_grok
 
 class NoRedirect(ur.HTTPRedirectHandler):
  def redirect_request(self,*args): return None
@@ -51,24 +51,16 @@ for role,id in apps.items():
  if b['enabled'] or role=='muse':env[b['tokenEnv']]=token
 require(owner and all(env.get(cfg['bots'][r]['tokenEnv']) for r in ('paperclip','codex','antigravity')),'No gateway started')
 # Optional external identities are still verified by the shared BotSupervisor.
-native_path=root/'team-bots.json'
-if native_path.exists():
- require(not native_path.is_symlink() and native_path.is_file() and native_path.stat().st_uid==os.getuid(),'invalid team bot file')
- native=json.loads(native_path.read_text())
- require(isinstance(native,dict) and set(native) in ({'claw','dot'},{'claw','dot','dot2'}),'invalid team bots')
- seen_ids=set(apps.values())
- for role,display,suffix in [('claw','OpenClaw','OPENCLAW'),('dot','OpenAI Dot','DOT'),('dot2','OpenAI Dot 2','DOT2')]:
-  if role not in native:continue
-  botid=native[role]
-  require(isinstance(botid,str) and botid.isascii() and botid.isdecimal() and 17<=len(botid)<=20 and botid not in seen_ids,'invalid '+role+' identity')
-  seen_ids.add(botid)
-  token_env='DISCORD_BOT_TOKEN_'+suffix
-  token=read(token_env)
-  if not token:
-   print(role,'not enabled: missing credential')
-   continue
-  cfg['bots'][role]=dict(role=role,displayName=display,applicationId=botid,botUserId=botid,tokenEnv=token_env,enabled=True,hasMessageContentIntent=False)
-  env[token_env]=token
+for role,bot in team_bots(apps).items():
+ token=read(bot['tokenEnv'])
+ if role=='grok' and command=='muse-check':
+  check_grok(bot,token,guild,channel,dc)
+  print('Grok identity, channel and binding verified.')
+ if not token:
+  print(role,'not enabled: missing credential')
+  continue
+ cfg['bots'][role]=bot
+ env[bot['tokenEnv']]=token
 ids=json.load(open('ids.json'))
 ag=open('agy/agent').read().strip()
 for role,a in [('antigravity',ag),('codex',ids['codex'])]:

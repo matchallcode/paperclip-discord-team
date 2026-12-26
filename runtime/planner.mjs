@@ -1,7 +1,7 @@
 import {instruction,respects} from './intent.mjs'
 import { discuss } from './adaptive.mjs'
 
-const labels={codex:'Codex',antigravity:'Antigravity',claw:'OpenClaw',muse:'Muse',dot:'Dot',dot2:'Dot2'}
+const labels={codex:'Codex',antigravity:'Antigravity',claw:'OpenClaw',muse:'Muse',dot:'Dot',dot2:'Dot2',grok:'Grok'}
 const coders=['codex','antigravity']
 export function isBuild(text){
   const s=String(text||'').normalize('NFKC').trim()

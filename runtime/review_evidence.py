@@ -51,6 +51,8 @@ VIEWS = {
     'claw': ('Check compatibility, dependencies and concurrency.', ('api','imports','async','returns')),
     'muse': ('Check interface behavior and user-visible failures.', ('api','returns','validation','errors')),
     'dot': ('Check boundary cases and failure handling.', ('validation','errors','boundaries','negative')),
+    'grok': ('Check dependency assumptions, asynchronous failure modes and regression tests.',
+             ('imports','async','errors','assertions')),
     'dot2': ('Check regression coverage and weakened tests.', ('cases','assertions','negative','disabled')),
 }
 # Do not quote credentials, local paths, network addresses, chat mentions,

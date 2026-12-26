@@ -75,9 +75,13 @@ async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,mes
  if(parts.every(Boolean))return clean(parts.join('\n'))
 }
 
-export async function peerContext({db,discord,config,names,id,thread,d,stopped=()=>false}){
- const {guild,parent,initiator,local}=d
- if(!snowflake(thread)||local.ownerTools!==true||!['codex','antigravity'].includes(local.role))return
+export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=false,stopped=()=>false}){
+ const {guild,parent,initiator}=d
+ const local=teamOnly?d.target:d.local
+ if(!snowflake(thread)||!local)return
+ if(teamOnly){
+  if(!d.projectConsult||!d.roles.includes('grok')||!local.multi)return
+ }else if(local.ownerTools!==true||!['codex','antigravity'].includes(local.role))return
  // Fetch only keys first. Preserve the original brief and latest peer's
  // session even after a long run of work by the same author.
  const args=[thread,guild,parent,initiator,local.alias,local.pin]
@@ -96,7 +100,8 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
  const peer=local.role==='codex'?'antigravity':'codex'
  // Explicit links to older owner tasks can recover them outside the window.
  const linked=local.prompt?.match(/(?<!\d)\d{17,20}(?!\d)/g)?.at(-1)??''
- const history=db.prepare(`with
+ const history=teamOnly?db.prepare(`select rowid as rid,message ${team}
+    order by at desc,rowid desc limit 2`).all(...args).reverse():db.prepare(`with
     recent as (select rowid as rid ${native} order by at desc,rowid desc limit 12),
     first as (select rowid as rid ${native} order by at,rowid limit 1),
     other as (select rowid as rid ${native} and json_extract(payload,'$.local.role')=?
@@ -110,7 +115,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
  if(!history.length)return
  const load=db.prepare("select payload from team_discussion where rowid=? and message=? and thread=? and state='done'")
  const additions=new Map()
- if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_steer'").get()){
+ if(!teamOnly&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_steer'").get()){
   const list=history.map(()=>'?').join(',')
   const extra=db.prepare(`SELECT origin,json_extract(payload,'$.local.prompt') AS text FROM team_steer
     WHERE origin IN (${list}) AND thread=? AND state='sent'
@@ -147,13 +152,13 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
      ['codex','antigravity'].every(r=>h.roles?.includes(r))
    const reviewed=bound(h.repo)&&h.development?.approvedBy===initiator&&
      h.development.status==='passed'&&h.development.result?.ok===true
-   const planning=h.planningOnly===true&&!h.repo&&!h.development
+   const planning=(h.planningOnly===true||h.projectConsult&&h.roles?.includes('grok'))&&!h.repo&&!h.development
    if(!parallel&&!reviewed&&!planning)continue
    for(const [key,sent] of Object.entries(h.sent||{})){
     if(sent!==true)continue
     const match=parallel?/^parallel:(codex|antigravity)$/.exec(key):
-     reviewed?/^decision:(claw|muse|dot|dot2):(\d+)$/.exec(key):
-     /^\d+:(codex|antigravity|claw|muse|dot|dot2)$/.exec(key)
+     reviewed?/^decision:(claw|muse|dot|dot2|grok):(\d+)$/.exec(key):
+     /^\d+:(codex|antigravity|claw|muse|dot|dot2|grok)$/.exec(key)
     if(!match)continue
     const role=match[1],bot=config.bots[role],receipts=receiptIds(h,key)
     if(!parallel&&!h.adaptive?.participants?.includes(role))continue
@@ -174,7 +179,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
    }
    continue
   }
-  if(h.local.alias!==local.alias||h.local.pin!==local.pin||h.local.githubReview||
+  if(teamOnly||h.local.alias!==local.alias||h.local.pin!==local.pin||h.local.githubReview||
      h.development?.authorization!=='owner-native'||h.development.approvedBy!==initiator||
      h.development.status!=='completed')continue
   const r=h.development.result,role=h.local.role,key='native:'+role

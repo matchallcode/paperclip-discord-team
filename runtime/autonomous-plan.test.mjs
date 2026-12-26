@@ -90,3 +90,25 @@ test('a negated six-person request never dispatches extra agents',async()=>{
   assert.equal(await repoPlan(opts),'consensus')
   assert.deepEqual(d.plan.reviewers,['claw'])
 })
+
+for(const [text,roles,count] of [
+ ['全员参与',[],7],['七人协作',[],7],['7 个 Agent 参与',[],7],
+ ['六人协作',[],6],['不要七人参与',[],3],['核对依赖',['grok'],3]
+]){
+ test('optional Grok reviewer · '+text,async()=>{
+  const {opts,d,votes}=fixture()
+  opts.names.grok='Grok'
+  d.text+=' '+text
+  d.roles.push(...roles)
+  assert.equal(await repoPlan(opts),'consensus')
+  assert.equal(votes.length,count)
+  assert.equal(d.plan.reviewers.includes('grok'),count===7||roles.includes('grok'))
+  if(roles.length)assert.deepEqual(d.plan.reviewers,roles)
+ })
+}
+test('explicit seven-member requirement fails closed if Grok is unavailable',async()=>{
+ const {opts,d,votes}=fixture()
+ d.text+=' 七人协作'
+ assert.equal(await repoPlan(opts),'paused')
+ assert.deepEqual(votes,[])
+})

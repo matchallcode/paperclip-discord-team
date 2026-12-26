@@ -11,7 +11,7 @@ const SNOWFLAKE_RE = /^\d{17,20}$/;
 const SAFE_ALIAS_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const ENV_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const ALL_BOT_ROLES: readonly BotRole[] = ["paperclip", "codex", "antigravity", "muse", "claw", "dot", "dot2"];
+const ALL_BOT_ROLES: readonly BotRole[] = ["paperclip", "codex", "antigravity", "muse", "claw", "dot", "dot2", "grok"];
 
 export class ConfigValidationError extends Error {
   public readonly errors: string[];
@@ -315,7 +315,7 @@ export function validateConfigDetailed(
             seenAgentIds.set(bot.paperclipAgentId, role);
           }
         }
-      } else if (role === "claw" || role === "dot" || role === "dot2") {
+      } else if (role === "claw" || role === "dot" || role === "dot2" || role === "grok") {
         // Independent discussion transports. Never bind either to a local board agent.
         if (bot.paperclipAgentId !== undefined)
           errors.push(`bots.${role} cannot bind to a local agent`);
