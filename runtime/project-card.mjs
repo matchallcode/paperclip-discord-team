@@ -139,7 +139,7 @@ export function projectCards(runtime,names,stop){
   if(d.parallelRead&&row.state==='running')lines[0]=lines[0].replace('讨论中',d.routing?.solo?'只读分析中':'并行分析中')
   const ci=new Map([['pending','等待中'],['passed','通过'],['failed','失败'],['blocked','需核对']]).get(d.ci?.status)
   if(ci)lines.push('GitHub CI '+ci)
-  if(mergeHeld(row)&&d.merge?.status!=='merged')lines.push('已暂停合并')
+  if(!d.parallelRead&&mergeHeld(row)&&d.merge?.status!=='merged')lines.push('已暂停合并')
   return lines.join('\n')
  }
  async function show(t,u,manual=false){
