@@ -1,5 +1,7 @@
 """One sandboxed Antigravity ACP process per approved workspace turn."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import tempfile
+import stat
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ import re
 import shutil
 import subprocess
 import threading
+import sys
 import uuid
 
 
@@ -54,9 +57,9 @@ def _preview(cwd, tool):
         return None
     if name in ('run_command', 'execute_command') and tool.get('kind') == 'execute':
         command = args.get('CommandLine')
-        if (not isinstance(command, str) or not command.strip() or not command.isprintable()
+        if (args.get('BypassSandbox', False) is not False or not isinstance(command, str) or not command.strip() or not command.isprintable()
                 or '/Users/' in command or set(args) - {
-                    'CommandLine', 'Cwd', 'WaitMsBeforeAsync', 'toolSummary', 'SafeToAutoRun',
+                    'CommandLine', 'Cwd', 'BypassSandbox', 'WaitMsBeforeAsync', 'toolSummary', 'SafeToAutoRun',
                     'Blocking', 'Timeout', 'Description'}):
             return None
         location = _relative(cwd, args.get('Cwd', '.'))
@@ -189,13 +192,13 @@ class _ACP:
         self.sid = actual
         return info
 
-    def turn(self, target, prompt, *, read_only=False):
+    def turn(self, target, prompt, *, read_only=False, network=False):
         info = self.load()
         actual = self.sid
         if target not in {x['modelId'] for x in info['models']['availableModels']}:
             raise AgyError('antigravity_model_mismatch')
-        mode='plan' if read_only else 'default'
-        if read_only and mode not in {x['id'] for x in info['modes']['availableModes']}:
+        mode='plan' if read_only else 'accept-edits' if network else 'default'
+        if (read_only or network) and mode not in {x['id'] for x in info['modes']['availableModes']}:
             raise AgyError('agy_mode_unavailable', actual)
         self.rpc(3, 'session/set_mode', sessionId=actual, modeId=mode)
         self.rpc(4, 'session/set_model', sessionId=actual, modelId=target)
@@ -211,9 +214,11 @@ class _ACP:
 
 
 def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
-        allowed_commands=(), permission=None, read_only=False):
+        allowed_commands=(), permission=None, read_only=False, desktop=False, network=False):
     # The legacy keyword is accepted for compatibility. It confers no permission.
     del allowed_commands
+    if type(network) is not bool or (network and (read_only or not callable(permission))):
+        raise AgyError('agy_network_scope')
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir() or not prompt.strip() or (session is not None and not _valid_id(session)):
         raise AgyError('invalid_request')
@@ -222,16 +227,18 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
             'none', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
-    with _client(cwd, session, event, None if read_only else permission, read_only=read_only) as client:
-        return client.turn(target, prompt, read_only=read_only)
+    if desktop and (not session or read_only):
+        raise AgyError('desktop_binding_required')
+    with _client(cwd, session, event, None if read_only else permission, read_only=read_only, desktop=desktop, network=network) as client:
+        return client.turn(target, prompt, read_only=read_only, network=network)
 
 
-def replay_project(cwd, session, binary, visible=None):
+def replay_project(cwd, session, binary, visible=None, *, desktop=False):
     """Read only an exact CLI conversation in this project. No model requests."""
     cwd = Path(cwd).resolve(strict=True)
     if not _valid_id(session) or not Path(binary).is_absolute():
         raise AgyError('invalid_request')
-    with _client(cwd, session, None, None, binary) as client:
+    with _client(cwd, session, None, None, binary, desktop=desktop) as client:
         init = client.rpc(1, 'initialize', protocolVersion=1, clientCapabilities={},
                           clientInfo={'name': 'paperclip-discord-team', 'version': '1'})
         if init.get('protocolVersion') != 1 or not init['agentCapabilities'].get('loadSession'):
@@ -265,13 +272,73 @@ def history(cwd, session, *, binary=None):
 
 
 @contextmanager
-def _client(cwd, session, event, permission, binary=None, *, read_only=False):
+def _network_profile(cwd, desktop=False):
+    # ACP 1.6.4 ignores global --settings. The upstream CLI profile selector
+    # leaves app history in place and isolates this one turn's permissions.
+    base = Path.home()/'.gemini'/('antigravity' if desktop else 'antigravity-cli')
+    if base != base.resolve(strict=True) or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o022:
+        raise AgyError('agy_profile_scope')
+    source = (base/'cli' if desktop else base)/'settings.json'
+    if source.parent != source.parent.resolve():
+        raise AgyError('agy_profile_scope')
+    try:
+        fd = os.open(source, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        settings = {}
+    else:
+        with os.fdopen(fd) as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_mode & 0o022 or st.st_size > 1048576):
+                raise AgyError('agy_profile_scope')
+            settings = json.load(f)
+    if not isinstance(settings, dict):
+        raise AgyError('agy_profile_scope')
+    rules = settings.get('permissions', {})
+    if not isinstance(rules, dict) or not isinstance(rules.get('allow', []),list):
+        raise AgyError('agy_profile_scope')
+    # Keep the owner's ask/deny rules. Don't replicate saved credentials,
+    # proxy settings or automatic permission grants outside the sandbox.
+    if not cwd.is_absolute() or cwd.resolve(strict=True) != cwd or re.search(r'[()*?\\\[\]{}\x00-\x1f]',str(cwd)):
+        raise AgyError('agy_profile_scope')
+    policy = dict(rules, allow=['read_url(*)', 'write_file('+str(cwd)+')'])
+    tool = 'strict' if settings.get('toolPermission') == 'strict' else 'proceed-in-sandbox'
+    with tempfile.TemporaryDirectory(prefix='pdt-turn-', dir=base) as temp:
+        with os.fdopen(os.open(Path(temp)/'settings.json', os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600), 'w') as f:
+            json.dump(dict(toolPermission=tool,permissions=policy), f)
+        yield Path(temp).name
+
+
+@contextmanager
+def _client(cwd, session, event, permission, binary=None, *, read_only=False, desktop=False, network=False):
     env = dict(HOME=str(Path.home()), USER=os.getenv('USER', ''), LANG='en_US.UTF-8',
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
                AGY_CLI_DISABLE_AUTO_UPDATE='1')
+    if network:
+        from codex_native import _local_path
+        env['PATH'] = _local_path()
     cmd=[binary or _binary(), 'acp', '--sandbox', '--stdio']
+    if desktop:
+        # App 2.43 caches an open thread in its language server. Never start
+        # writing that history with the desktop process already running.
+        if sys.platform != 'darwin' or subprocess.run(
+                ['/usr/bin/pgrep', '-x', 'Antigravity'], stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5).returncode != 1:
+            raise AgyError('close_antigravity_desktop')
+        cmd += ['--app-data-dir', 'antigravity']
+        if not network:
+            cmd += ['--cli_dir_name', 'cli']
     if read_only:
         cmd.append('--include-default-customizations=false')
+    with (_network_profile(cwd,desktop) if network else nullcontext()) as profile:
+        if profile:
+            cmd += ['--cli_dir_name',profile]
+        with _process(cmd, cwd, env, session, event, permission) as client:
+            yield client
+
+
+@contextmanager
+def _process(cmd, cwd, env, session, event, permission):
     with subprocess.Popen(cmd, cwd=cwd, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(2500 if event else 25, child.kill)

@@ -130,3 +130,47 @@ class TestProjectProfiles(TestCase):
         self.assertEqual(settings['commands'],[['go','test','-mod=readonly','./...']])
         self.assertFalse(settings['github'])
         self.assertEqual(settings['native'],[])
+
+    def test_read_only_planning_without_git_or_tool(self):
+        (self.repo/'secret.py').write_text('raise RuntimeError()')
+        (self.repo/'package.json').symlink_to(self.repo/'secret.py')
+        info=profiles.planning(self.repo,'demo')
+        self.assertIn('Python',info['outline'])
+        self.assertNotIn('Node',info['outline'])
+        self.assertNotIn('secret',str(info))
+        self.assertNotIn('commands',info)
+        (self.repo/'package.json').unlink()
+        self.commit({'build.gradle':'anything'})
+        with patch('project_profiles.shutil.which',return_value=None):
+            self.assertIn('gradle',profiles.planning(self.repo,'demo')['reason'])
+        self.write_config('team-projects',{'demo':dict(commands=[['python3','-V']])})
+        self.assertIsNone(profiles.planning(self.repo,'demo'))
+
+    def test_locked_uv_and_optional_dev(self):
+        self.commit({'pyproject.toml':'[project.optional-dependencies]\ndev = ["pytest"]','uv.lock':'fixture'})
+        commands=profiles.discover(self.repo)['commands']
+        self.assertEqual([cmd[:2] for cmd in commands],[['uv','sync'],['uv','run']])
+        self.assertTrue(all('--offline' in cmd and '--no-python-downloads' in cmd for cmd in commands))
+        self.assertEqual(commands[0][-2:],['--extra','dev'])
+        self.assertIn('--frozen',commands[0])
+        self.assertEqual(commands[1][-1],'pytest')
+
+    def test_nested_suite_and_flutter_sdk(self):
+        self.commit({'coursework/tests/test_code.py':'from unittest import TestCase'})
+        self.assertEqual(profiles.discover(self.repo)['commands'],[
+            ['python3','-B','-m','unittest','discover','-s','coursework/tests']])
+        with patch('full_suite.flutter_sdk',return_value=self.repo),patch('project_profiles.shutil.which',return_value=None):
+            self.assertIn('套接字',profiles._missing_tools([['flutter','test']])[0])
+
+    def test_flutter_plan_needs_two_approvals_and_no_inferred_arbitrary_native(self):
+        from execute import Stop
+        self.commit({'pubspec.yaml':'sdk: flutter','test/widget_test.dart':'void main() {}'})
+        proposal=profiles.discover(self.repo)
+        self.assertEqual(proposal['native'],[['flutter','test','--no-pub']])
+        self.assertEqual(proposal['commands'],[['flutter','pub','get','--offline'],['flutter','analyze','--no-pub']])
+        self.assertEqual(multiproject.config('demo',self.repo)['native'],proposal['native'])
+        for bad in (dict(native=[['flutter','test']]),dict(native=[['flutter','test','--no-pub'],['node','test']]),
+                    dict(stack='Node'),dict(commands=[['flutter','pub','get']])):
+            with patch('project_profiles.discover',return_value=dict(proposal,**bad)):
+                with self.assertRaisesRegex(Stop,'missing_suite'):
+                    multiproject.config('demo',self.repo)

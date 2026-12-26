@@ -61,8 +61,14 @@ class Handoff(unittest.TestCase):
         with patch.dict(os.environ, {'PDT_AGY_BIN': str(fake)}):
             self.create('antigravity')
         args = [str(self.dir/'antigravity-hub.command')]
-        out = subprocess.run(args, capture_output=True, text=True, check=True)
-        self.assertEqual(out.stdout.splitlines()[-1], '--hub --add-dir ' + str(self.project))
+        text=Path(args[0]).read_text()
+        self.assertIn('agy_hub.py', text)
+        self.assertIn(SESSION + ' ' + THREAD + ' local', text)
+        self.assertNotIn('http://', text)
+        # Never print the access URL when logs are redirected.
+        out = subprocess.run(args, capture_output=True, text=True)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertNotIn('#', out.stdout)
         self.project.rename(self.root / 'moved')
         self.project.mkdir()
         self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
@@ -164,3 +170,54 @@ class Handoff(unittest.TestCase):
         path.symlink_to(self.root / 'discord.sqlite')
         with self.assertRaises(OSError):
             resolve_session(*args)
+
+    def test_hub_link_only_targets_upstream_loopback_fragment_and_exact_id(self):
+        from agy_hub import link
+        line = '  Open in your browser:  http://localhost:45678/#auth=sample_1-abc\n'
+        self.assertEqual(link(line,45678,SESSION),'http://localhost:45678/c/'+SESSION+'#auth=sample_1-abc')
+        for bad in ('localhost.evil','127.0.0.1','localhost@evil'):
+            self.assertIsNone(link(line.replace('localhost',bad),45678,SESSION))
+        self.assertIsNone(link(line,45679,SESSION))
+        self.assertIsNone(link(line.replace('#','?'),45678,SESSION))
+        with self.assertRaises(ValueError):
+            link(line,45678,SESSION+'/bad')
+
+    def test_desktop_bind_requires_exact_user_confirmation_then_reuses_uuid(self):
+        from sync_legacy import _bind, binding, _identity
+        import json, sqlite3
+        self.create('antigravity')
+        args=(self.root,self.project,THREAD,SESSION)
+        new=SESSION[:-1]+'9'
+        marker='PDT-'+'f'*32
+        db=sqlite3.connect(self.root/'discord.sqlite')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE team_discussion(thread, state, payload, at)')
+        payload=dict(local=dict(role='antigravity',pin=_identity(*args[1:])['pin'],session=SESSION))
+        db.execute("INSERT INTO team_discussion VALUES (?, 'done', ?, 1)",(THREAD,json.dumps(payload)))
+        db.commit()
+        def replay(cwd,selected,binary,collect,desktop):
+            self.assertTrue(desktop)
+            self.assertEqual(selected,new)
+            collect('agent_message_chunk','ignored',marker)
+            collect('user_message_chunk','first',marker[:4])
+            collect('user_message_chunk','first',marker[4:])
+        with patch('agy_native.replay_project',side_effect=replay):
+            with self.assertRaisesRegex(ValueError,'desktop_confirmation_missing'):
+                _bind(*args,new,'/fake',lambda:True,marker='PDT-'+'0'*32)
+            self.assertEqual(binding(*args),(SESSION,False))
+            self.assertTrue(_bind(*args,new,'/fake',lambda:True,marker=marker))
+        self.assertEqual(binding(*args),(new,True))
+        write_handoff(self.root,self.project,'antigravity',new,'demo','','',THREAD,desktop_bound=True)
+        for mode in ('desktop','hub','resume'):
+            body=(self.dir/f'antigravity-{mode}.command').read_text()
+            self.assertIn(new,body)
+            self.assertNotIn('--conversation',body)
+            self.assertNotIn(marker,body)
+
+    def test_running_app_blocks_desktop_writer_without_affecting_cli(self):
+        import agy_native
+        with patch('agy_native.sys.platform','darwin'), patch('agy_native.subprocess.run') as status:
+            status.return_value.returncode=0
+            with self.assertRaisesRegex(agy_native.AgyError,'close_antigravity_desktop'):
+                with agy_native._client(self.project,SESSION,None,None,'/fake',desktop=True):
+                    self.fail('desktop conflict')

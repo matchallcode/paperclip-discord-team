@@ -12,7 +12,7 @@ from execute import check, Stop
 
 
 def _profile(root):
-    paths=['/usr/bin','/bin','/usr/lib','/usr/share','/usr/libexec','/System/Library',
+    paths=['/usr/sbin/sysctl','/usr/bin','/bin','/usr/lib','/usr/share','/usr/libexec','/System/Library',
            '/Library/Developer/CommandLineTools','/Applications/Xcode.app',
            '/opt/homebrew/Cellar','/opt/homebrew/opt','/opt/homebrew/bin',
            str(root)]
@@ -22,6 +22,7 @@ def _profile(root):
 (allow process-info* signal (target same-sandbox))
 (allow file-read* (literal "/"))
 (allow process-fork)
+(allow file-read* (literal "/opt/homebrew/lib/python3.13/site-packages"))
 (allow file-read-metadata (literal "/")(literal "/private")(literal "/private/tmp")(literal "/etc")(literal "/tmp")(literal "/var")
     (literal "/opt")(literal "/opt/homebrew")(literal "/usr")(literal "/Applications"))
 (allow file-read* (literal "/dev/null")(literal "/dev/urandom")(literal "/dev/random")
@@ -64,12 +65,68 @@ def rust_toolchain():
     return Path.home()/'.rustup/toolchains'/('stable-'+triple)
 
 
+def flutter_sdk():
+    sdk=Path.home()/'Developer/flutter'
+    if (sdk.is_dir() and not sdk.is_symlink() and
+            all((sdk/part).is_file() for part in ('bin/cache/flutter_tools.snapshot','bin/cache/dart-sdk/bin/dart'))):
+        return sdk
+
+
+def _copy_tools(root,tools,extra):
+    # Limit the cache to public indexes. Never expose .git, auth stores,
+    # package-manager configuration, or a developer's active environment.
+    if 'uv' in tools:
+        cache=Path.home()/'.cache/uv'
+        isolated=root/'uv-cache'
+        for parent in cache.glob('*'):
+            if (parent.is_symlink() or not parent.is_dir() or
+                    not re.fullmatch(r'(archive|simple|wheels)-v[0-9]+',parent.name)):
+                continue
+            if parent.name.startswith('archive-'):
+                continue
+            index=parent/'pypi'
+            if not index.is_dir() or index.is_symlink():
+                continue
+            _cache_copy(index,isolated/parent.name/'pypi')
+            if parent.name.startswith('wheels-'):
+                for link in index.glob('*/*'):
+                    if not link.is_symlink() or link.parent.is_symlink():
+                        continue
+                    target=link.resolve()
+                    if target.parent.parent==cache and re.fullmatch(r'archive-v[0-9]+',target.parent.name):
+                        dest=isolated/target.relative_to(cache)
+                        if target.is_dir() and not dest.exists():
+                            _cache_copy(target,dest)
+        extra.update(UV_CACHE_DIR=str(isolated),UV_OFFLINE='1',UV_PYTHON_DOWNLOADS='never',
+                     UV_LINK_MODE='copy',PYTHONPATH=str(root/'project/src'))
+    if 'flutter' in tools and (sdk:=flutter_sdk()):
+        target=root/'flutter'
+        for item in ('bin/cache','bin/internal','packages','dev','examples','version'):
+            src=sdk/item
+            if src.exists() and not src.is_symlink():
+                _cache_copy(src,target/item)
+        for kind in ('hosted','hosted-hashes'):
+            src=Path.home()/'.pub-cache'/kind/'pub.dev'
+            if src.is_dir() and not src.is_symlink():
+                _cache_copy(src,root/'pub-cache'/kind/'pub.dev')
+        # Resolve the tool's cached Dart package URIs within this clone.
+        # Otherwise Flutter bootstraps its own dependencies online.
+        config=target/'packages/flutter_tools/.dart_tool/package_config.json'
+        check(config.is_file() and config.resolve()==config and config.stat().st_nlink==1,'suite_sdk_invalid')
+        config.write_text(config.read_text().replace((Path.home()/'.pub-cache').as_uri(),(root/'pub-cache').as_uri())
+                          .replace(sdk.as_uri(),target.as_uri()))
+        extra.update(FLUTTER_ROOT=str(target),PUB_CACHE=str(root/'pub-cache'),
+                     FLUTTER_SUPPRESS_ANALYTICS='true',DART_SUPPRESS_ANALYTICS='true')
+        return str(target/'bin/cache/dart-sdk/bin')+':'
+    return ''
+
+
 def _environment(root,pnpm,*,cache=True,tools=()):
     home=root/'home'
     home.mkdir()
     temp=root/'tmp'
     temp.mkdir()
-    path=SUITE_PATH
+    path=SUITE_PATH+':/usr/sbin'
     extra={}
     if pnpm:
         # Copy the package manager and store. The repository has no access
@@ -107,10 +164,20 @@ def _environment(root,pnpm,*,cache=True,tools=()):
                 for child in folder.glob('index.crates.io-*'):
                     if child.is_dir() and not child.is_symlink():
                         _cache_copy(child,home/'.cargo/registry'/kind/child.name)
+    path=_copy_tools(root,tools,extra)+path
     return dict(**extra,PATH=path,HOME=str(home),TMPDIR=str(temp),LANG='en_US.UTF-8',
                 CI='true',GOTOOLCHAIN='local',GOPROXY='off',CARGO_NET_OFFLINE='true',GIT_CONFIG_NOSYSTEM='1',GIT_TERMINAL_PROMPT='0',
                 npm_config_offline='true',npm_config_ignore_pnpmfile='true',npm_config_store_dir=str(home/'Library/pnpm/store'),
                 npm_config_manage_package_manager_versions='false',NODE_OPTIONS='--openssl-config=/dev/null')
+
+
+FLUTTER_INSTALL=['flutter','pub','get','--offline']
+FLUTTER_ANALYZE=['flutter','analyze','--no-pub']
+FLUTTER_TEST=['flutter','test','--no-pub']
+
+
+def flutter_plan(commands,native):
+    return commands==[FLUTTER_INSTALL,FLUTTER_ANALYZE] and native==[FLUTTER_TEST]
 
 
 INSTALL=['pnpm','install','--offline','--frozen-lockfile','--ignore-scripts']
@@ -136,6 +203,8 @@ def _counts(data):
         counts['unittest_ok']=True
         if len(counts['unittest'])==1:
             counts.update(unittest_pass=counts['unittest'][0],unittest_fail=0,unittest_skipped=0)
+    if hit:=re.search(rb'(?:^|[\r\n])\d{2,}:\d{2} \+(\d{1,8}): All tests passed!',data):
+        counts['flutter_pass']=int(hit[1])
     return counts
 
 
@@ -210,6 +279,12 @@ def _preflight(tree):
 
 
 def _run(wd, argv, env, index, *, sealed=True, files=(), timeout=DEFAULT_TIMEOUT):
+    install=argv==INSTALL or argv==FLUTTER_INSTALL
+    if argv[0]=='flutter' and 'FLUTTER_ROOT' in env:
+        # Use the installed upstream snapshot. The shell bootstrap would
+        # otherwise invoke Git, fetch updates and write into the user's SDK.
+        snapshot=Path(env['FLUTTER_ROOT'])/'bin/cache/flutter_tools.snapshot'
+        argv=['dart','--disable-dart-dev',str(snapshot),'--no-version-check',*argv[1:]]
     exe=shutil.which(argv[0],path=env['PATH'])
     if not exe:
         raise SuiteFailure('suite_tool_missing')
@@ -231,7 +306,7 @@ def _run(wd, argv, env, index, *, sealed=True, files=(), timeout=DEFAULT_TIMEOUT
                                                  dir='/private/tmp',delete=False) as local:
                     data=log.read(65536)
                     local.write(data)
-                raise _failure(wd,index,proc.returncode,data,files,argv==INSTALL)
+                raise _failure(wd,index,proc.returncode,data,files,install)
     except (OSError,subprocess.TimeoutExpired):
         raise SuiteFailure(f'suite_{index}_unavailable') from None
 
@@ -250,11 +325,22 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False):
             for index,argv in enumerate(commands,1):
                 counts.append(_run(wd,argv,env,index,files=files,timeout=timeout))
             return
-        if repeat:
+        if repeat==FLUTTER_INSTALL:
+            env=_environment(wd.parent,False,tools={'flutter'})
+            check('FLUTTER_ROOT' in env,'suite_tool_missing')
+            _run(wd,FLUTTER_INSTALL,env,'install',timeout=timeout)
+        elif repeat:
             _run(wd,INSTALL,_environment(wd.parent,True),'install',timeout=timeout)
         # No package-manager binary, home, temp or PATH from a previous phase.
         with tempfile.TemporaryDirectory(dir='/private/tmp') as native_home:
-            env=_environment(Path(native_home),pnpm,cache=False)
+            if repeat==FLUTTER_INSTALL:
+                # Launch a fresh, trusted SDK rather than binaries writable
+                # by the previous sandbox. Only pub outputs in the new project
+                # are used for package resolution, never the analyzed tree.
+                env=_environment(Path(native_home),False,cache=False,tools={'flutter'})
+                check('FLUTTER_ROOT' in env,'suite_tool_missing')
+            else:
+                env=_environment(Path(native_home),pnpm,cache=False)
             for index,argv in enumerate(commands,offset+1):
                 counts.append(_run(wd,argv,env,index,sealed=False,files=files,timeout=timeout))
 
@@ -277,7 +363,8 @@ def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT):
         counts=[]
         _phase(Path(tree),commands,counts,timeout)
         if native:
-            _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=commands[0]==INSTALL)
+            _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=(
+                FLUTTER_INSTALL if flutter_plan(commands,native) else commands[0]==INSTALL))
     except (OSError,subprocess.TimeoutExpired):
         raise SuiteFailure('suite_io_failed') from None
     result=dict(ok=True,suites=len(commands)+len(native))

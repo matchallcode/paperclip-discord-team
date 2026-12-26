@@ -1,3 +1,4 @@
+import {prLookup,projectMention} from './pr-lookup.mjs'
 import {dashboard} from './dashboard.mjs'
 import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
 import {accept} from './acceptance.mjs'
@@ -22,7 +23,7 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice,progress,publicReview){
+function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
@@ -42,7 +43,7 @@ function run(role,text,session,choice,progress,publicReview){
    if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
    if(stream)return resolve(await stream.finish())
    resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
-  p.stdin.end(JSON.stringify({role,text,session,choice,...(role==='claw'&&publicReview?{publicReview}:{})}))
+  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,ownerCloud,...(role==='claw'&&publicReview?{publicReview}:{})}))
  })
 }
 import {parse} from './intent.mjs'
@@ -226,7 +227,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
        ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
-    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview)
+    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true,
+      !!(d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r)))
    })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
@@ -259,7 +261,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
       if(prior.content!==content)throw Error('ambiguous_delivery')
       d.receipts[partKey]=prior.id;delete d.pendingParts[partKey];save(row);continue
      }
-     if(d.pendingParts[partKey]&&old.length>=100)throw Error('reconcile_before_resend')
+     if(d.pendingParts[partKey]&&(old.length>=100||d.adaptive?.phase==='vote'&&d.adaptive.voteRetries))throw Error('reconcile_before_resend')
     }
     if(stopped())return
     d.pendingParts[partKey]=true;save(row)
@@ -268,17 +270,35 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    d.sent[key]=true;save(row)
   }
-  const opts={d,invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
+  const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
-    const summary=approvalSummary(d,t)
-    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?'\n基于本机已提交版本，保留原工作区。'+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
+    const summary=approvalSummary(d,t)+(d.repo?.copyId?'\n无 Git 工程，仅在根目录 Python 源码独立副本中交付。':'')+(d.repo?.reviewEvidence==='public-diff-v1'?'\n同意将公开候选脱敏差异片段交给入选的 OpenClaw 只读审查，其他评审仅接收结构化证据。':'')
+    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?(d.repo.copyId?'\n保留原工作区。':'\n基于本机已提交版本，保留原工作区。')+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card);return
   }
   if(d.local){
    const l=d.local,g=d.development
+   if(!g&&l.githubReview){
+    if(row.recovering||!approvedScope(d)||!owners.includes(d.initiator)||!enabled(l.role)||l.session||
+       bind(l.alias,runtime.projectFile)!==l.pin){row.state='attention';save(row);return}
+    d.development={status:'reading'};save(row)
+    await notify('只读审查 · '+l.alias+' · '+(l.githubReview.number?'PR #'+l.githubReview.number:'最新 PR')+' · 正在核对 GitHub 差异与 CI，不执行仓库代码。')
+    const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
+      {post:async()=>{},stopped,permission:async()=>false})
+    if(stopped())return
+    if(!result.ok||!result.session||!result.answer){
+     d.development.status='attention';row.state='attention';save(row)
+     await notify('只读审查未完成 · '+String(result.error||'unknown').replace(/[^a-z0-9_]/gi,'').slice(0,48)+'。未进入开发。')
+     return
+    }
+    await post(l.role,'native:'+l.role,safeBody(result.answer))
+    d.development={status:'completed',result:{session:result.session,events:result.events,handoff:result.handoff}}
+    row.state='done';save(row)
+    return
+   }
    if(!g){
     if(row.recovering){await notify('开工卡状态需核对，未执行。');row.state='attention';save(row);return}
     return requestApproval()
@@ -302,7 +322,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     }catch{return false}
    }
    const permission=async(request,signal)=>{
-    if((g.permissions?.length||0)>=20)return false
+    if(!valid())return false
     await progress(request.kind==='edit'?'等待文件审批':'等待命令审批')
     const allowed=await commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:l.alias,name:active[l.role],
      valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},request,signal)
@@ -334,7 +354,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(target.multi&&outline)opts.outline=outline
    if(stopped())return
    if(!info.ok){await notify(target.multi?'本机团队配置或 Git 基线未通过校验 · '+(info.error||'unknown'):'无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
+   if(target.multi&&info.planning){
+    await notify('只读团队规划 · '+target.alias+' · '+info.stack+' · '+info.reason+'。本次不创建开发审批，不操作工作区。')
+    d.build=false;d.gitTarget=false;d.planningOnly=true
+    d.text='仅讨论项目准备和实现计划，不执行、不申请开工。工程 '+info.stack+'，'+info.reason+'。'+d.text
+    save(row)
+   }else{
+   if(target.multi&&info.github&&info.visibility==='public')info.reviewEvidence='public-diff-v1'
    d.repo=target.multi?{...target,...info}:{...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
+   }
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
@@ -392,7 +420,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!r){row.state='attention';save(row);return}
     g.result=r;g.status='passed';save(row)
     if(!d.repo.github){
-     await notify('已交付本机分支 '+r.branch+' · '+r.head+'，原工作区保持不变。')
+     await notify('已交付本机分支 '+r.branch+' · '+r.head+(d.repo.copyId?' · projects/.detached/'+d.repo.copyId:'')+'，原工作区保持不变。')
      row.state='done';save(row);return
     }
     if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
@@ -528,9 +556,36 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
    return noop
   }
+  if(old&&text==='重试表决'){
+   if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id))return noop
+   const d=JSON.parse(old.payload),a=d.adaptive
+   const pending=old.state==='attention'&&a?.status==='running'
+   const paused=old.state==='done'&&a?.status==='paused'&&a.reason==='missing_answer'
+   if(d.initiator!==m.author.id||!d.repo?.multi||!d.build||d.development||
+      !(pending||paused)||a.phase!=='vote'||
+      !(Date.now()-a.startedAt<45*60*1000)||!(a.proposals?.at(-1)?.version===a.version)||
+      !Array.isArray(a.jobs)||superseded(old.message,m.channelId)||!numeric(old.message)||
+      BigInt(m.id)<=BigInt(a.retryVoteId||old.message)||(a.voteRetries||0)>=2)return noop
+   const missing=a.jobs.filter(j=>d.fail[j.key])
+   const uncertain=a.jobs.filter(j=>!d.sent[j.key]&&!d.fail[j.key])
+   if(uncertain.some(j=>!pending||!d.answers[j.key]||!a.posts[j.key]||!d.pendingParts?.[j.key+':0']))return noop
+   if(!(missing.length+uncertain.length)||missing.some(j=>!['codex','antigravity','dot','dot2','muse'].includes(j.role)||
+      d.sent[j.key]||d.answers[j.key]||!a.participants.includes(j.role)||
+      !j.text.includes(a.proposals.at(-1).text)))return noop
+   // Reuse frozen prompts, deadline, roles and receipts. Remote adapters may only read.
+   a.recoverOnly=missing.filter(j=>['dot','dot2','muse'].includes(j.role)).map(j=>id(old.message+':'+j.key))
+   for(const j of missing)delete d.fail[j.key]
+   a.retryVoteId=m.id
+   a.voteRetries=(a.voteRetries||0)+1
+   a.status='running';delete a.reason;delete a.finishedAt;delete a.notice
+   if(db.prepare("update team_discussion set state='running',payload=? where state=? and message=? and payload=?")
+      .run(JSON.stringify(d),old.state,old.message,old.payload).changes)schedule({...old,state:'running',data:d})
+   return noop
+  }
   const steer=old&&text.match(/^(?:!steer|调整|改为)[\s:：]+([\s\S]+)/i)
   const again=old&&/^(?:!continue|继续|继续讨论)$/i.test(text)
-  if(old&&/^(?:重试发布|!retry publish)$/i.test(text)){
+  const supplement=text.match(/^补证复审 ([a-f0-9]{12}) 完整脱敏差异$/)
+  if(old&&(supplement||/^(?:重试发布|!retry publish)$/i.test(text))){
    if(e.receivedByBot!=='paperclip')return noop
    const failed=db.prepare(`select * from team_discussion where thread=? and state='attention'
     and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.development.status')='resumable'
@@ -539,6 +594,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     const d=JSON.parse(failed.payload),g=d.development
     if(!d.merge&&d.repo&&g.approvedBy===m.author.id&&Date.now()<g.expires&&g.hash===hashPlan(failed.message,failed.thread,d)&&
        unanimous(d)&&!superseded(failed.message,failed.thread)&&numeric(m.id)&&BigInt(m.id)>BigInt(g.retryMessage||failed.message)){
+     if(supplement){
+      const r=d.moduleReview
+      if(old.message!==failed.message||!d.repo.multi||d.repo.repo!=='matchallcode/paperclip-discord-team'||
+         d.repo.visibility!=='public'||d.repo.reviewEvidence!=='public-diff-v1'||!r?.suite||
+         r.candidate?.digest?.slice(0,12)!==supplement[1]||r.supplement||r.requested||
+         !Object.values(r.decisions).includes('FIX'))return noop
+      r.requested={message:m.id,digest:r.candidate.digest}
+     }
      g.retryMessage=m.id;g.status='resuming'
      if(db.prepare("update team_discussion set state='running',payload=? where message=? and state='attention' and payload=?")
        .run(JSON.stringify(d),failed.message,failed.payload).changes){schedule({...failed,state:'running',data:d});return noop}
@@ -568,6 +631,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return noop
   }
   const priorLocal=old&&JSON.parse(old.payload)
+  let lookup
+  if(root&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
+   let aliases=[]
+   try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
+   lookup=prLookup(text,aliases)
+   const alias=lookup?.alias||projectMention(text,aliases)
+   if(alias)text='本机 '+alias+' '+text
+  }
   if(/^(?:本机项目|项目列表)$/.test(text)){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'projects:'+m.author.id,'list',Date.now()).changes){
     let keys=[]
@@ -611,9 +682,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      l=workspaceRequest(text,roles,{...previous,session},runtime.projectFile)
     }else l=workspaceRequest(text,roles,null,runtime.projectFile)
     if(!l||!models[l.role])throw Error()
+    if(lookup)l.githubReview={number:lookup.number}
+    else l.network=true
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
    const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊'+(l.role==='antigravity'?'（如已在 Mac 确认导入，沿用该 CLI 副本）':''):' · 新会话')+'\n'+l.prompt+
-    '\n工作区沙箱。原生工具请求文件或命令权限时单独确认，不自动提权。'
+    '\n允许项目内读写、联网、运行本机工具。原生边界权限按需确认，不自动提权或合并。'
    const data={local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
    const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
    if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
@@ -625,7 +698,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    try{target=projectTarget(text,runtime.projectFile);if(!target)throw Error()}
    catch{if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'请使用本机团队 项目别名 需求，核对绑定与文件清单。');return noop}
   }else target=steer&&h.repo?.multi?null:parseRepo(text)
-  const build=multi||isBuild(text)||!!(steer&&h.build)
+  // A directly requested cloud experiment never enters the repository runner.
+  const remote=['muse','dot','dot2','claw']
+  const direct=root&&!m.editedTimestamp&&!m.edited_timestamp
+  const experiment=direct&&roles.length===1&&remote.includes(roles[0])&&
+    /^云端(?:实验|实测)[：:\s]+\S/u.test(text)&&!target?.repo
+  const build=multi||(!experiment&&isBuild(text))||!!(steer&&h.build)
   const gitTarget=build&&!!(target||steer&&h.gitTarget)
   if(steer&&h.build){
    // Keep the full approved scope. An explicit, complete new target is
@@ -640,7 +718,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
   }
-  const data={...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
+  const cloudRoles=direct&&!build?roles.filter(r=>remote.includes(r)):[]
+  const data={...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{}}
   const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
   db.exec('BEGIN IMMEDIATE')

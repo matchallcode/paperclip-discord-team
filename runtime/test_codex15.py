@@ -46,7 +46,7 @@ class NativeApproval(unittest.TestCase):
         self.assertRegex(detail,r'^add "sample" · SHA256 [a-f0-9]{64}$')
         self.assertNotIn('not-exposed',detail)
 
-    def replay(self, session=None, allow=True, cross=False, elevated=False):
+    def replay(self, session=None, allow=True, cross=False, elevated=False, network=False):
         scope = dict(threadId=SID,turnId='t')
         params = dict(**scope,**self.command,itemId='i')
         if cross:
@@ -54,7 +54,7 @@ class NativeApproval(unittest.TestCase):
         msgs = [
             dict(id=1,result={}),
             dict(id=2,result=dict(thread={'id':SID},cwd=str(self.root),
-                                   approvalPolicy='untrusted',approvalsReviewer='user',
+                                   approvalPolicy='on-request' if network else 'untrusted',approvalsReviewer='user',
                                    sandbox=dict(type='workspaceWrite',networkAccess=elevated))),
             dict(id=3,result=dict(turn={'id':'t'})),
             dict(id=101,method=CMD,params=params),
@@ -64,7 +64,7 @@ class NativeApproval(unittest.TestCase):
         proc = SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b''.join(
             (json.dumps(m)+'\n').encode() for m in msgs)))
         result = _server(proc,self.root,'test','model','medium',session,lambda e:None,
-                         self.approve if allow else lambda r:False)
+                         self.approve if allow else lambda r:False,network=network)
         return result,[json.loads(line) for line in proc.stdin.getvalue().splitlines()]
 
     def test_resume_and_once(self):
@@ -84,3 +84,24 @@ class NativeApproval(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.replay(elevated=True)
         self.assertEqual(self.requests,[])
+
+    def test_owner_workspace_uses_server_network_and_verifies_returned_boundary(self):
+        for sid in (None, SID):
+            with self.subTest(sid=sid):
+                _, sent = self.replay(sid,elevated=True,network=True)
+                req = sent[2]['params']
+                self.assertEqual(req['sandbox'],'workspace-write')
+                self.assertEqual(req['approvalPolicy'],'on-request')
+                self.assertTrue(req['config']['sandbox_workspace_write']['network_access'])
+                self.assertEqual(req['config']['web_search'],'live')
+                self.assertEqual(sent[-1]['result'],{'decision':'accept'})
+                with self.assertRaisesRegex(RuntimeError,'codex_scope_mismatch'):
+                    self.replay(sid,elevated=False,network=True)
+
+    def test_never_implicitly_grant_network_to_team_or_unattended_exec(self):
+        from codex_native import run
+        for options in (dict(network=True,read_only=True,permission=self.approve),
+                        dict(network=True),dict(network=1,permission=self.approve)):
+            with self.assertRaisesRegex(ValueError,'codex_network_scope'):
+                run(self.root,'hi',{},None,None,**options)
+        self.assertFalse(self.requests)

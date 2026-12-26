@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,wait}={}){
+function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -31,7 +31,8 @@ function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,w
  const operations=[],criteria=[],decisions=[]
  const sequence=()=>operations.map(q=>q.op)
  const data=m=>JSON.parse(row(m).payload)
- async function invoke(role,prompt,sid,choice){
+ async function invoke(role,prompt,sid,choice,progress,proof,recoverOnly){
+  if(prompt.includes('独立审查上述冻结提案')&&miss?.(role,recoverOnly))return {error:'cli_timeout'}
   let answer='测试空输入。'
   if(prompt.includes('你是负责人'))answer=JSON.stringify(team)
   else if(prompt.includes('综合问题和发言'))answer='两个模块共享相同验证规则。'
@@ -40,22 +41,26 @@ function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,w
    criteria.push(role)
    answer=role+' 检查空输入'
   }else if(prompt.includes('独立判断')){
-   decisions.push({role,prompt})
-   answer=role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':'PASS'
+   decisions.push({role,prompt,proof})
+   const expected=prompt.match(/一行 PASS ([a-f0-9]{12}) /)?.[1]
+   const pass=expected?'PASS '+expected+' 已确认空输入验证':'PASS'
+   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject&&!(supplement&&prompt.includes('补证复审'))?'FIX 缺少异常验证':pass)
   }
   return {answer,confirmed:choice}
  }
  async function ops(q){
   operations.push(structuredClone(q))
   switch(q.op){
-   case 'inspect':return {ok:true,repo:github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
+   case 'inspect':return {ok:true,repo:supplement?'matchallcode/paperclip-discord-team':github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
     commands:[['pnpm','verify']],native:native?[['pnpm','test:mac']]:[],...(github?{repoId:123}:{})}
    case 'modules':return {ok:true,digest,hashes,reviews:{codex:'PASS 通过',antigravity:'PASS 通过'}}
    case 'repair':return {ok:true,digest:'e'.repeat(64),hashes,reviews:{codex:'PASS OK',antigravity:'PASS OK'}}
    case 'suite':
     if(repair&&q.candidate===digest)return {ok:false,digest,repairable:true,error:'suite_1_failed'}
     if(wait)await wait
-    return {ok:true,digest:q.candidate,suites:native?2:1,...suite}
+    return {ok:true,digest:q.candidate,suites:native?2:1,evidence:{digest:q.candidate,mode:'metadata',byRole},...suite}
+   case 'supplement':return {ok:true,digest:q.candidate,suites:1,evidence:{...evidence,focused:[{framework:'vitest',passed:2,failed:0,skipped:0}]},...refresh}
+   case 'evidence':return {ok:true,digest:q.candidate,suites:native?2:1,evidence,...refresh}
    case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest:q.candidate}:{})}
    case 'integrate':return {ok:true,mergeSha:'d'.repeat(40)}
    default:assert.fail(q.op)
@@ -215,4 +220,182 @@ test('a repaired tree needs its own native permission and independent votes',asy
  assert.ok(f.operations.slice(-2).every(q=>q.candidate==='e'.repeat(64)))
  assert.equal(f.decisions.length,4)
  assert.ok(f.decisions.every(d=>d.prompt.includes('e'.repeat(12))))
+})
+
+const byRole=Object.fromEntries(reviewers.map(r=>[r,'unique-check-'+r+'-end']))
+const evidence={digest,mode:'public-diff',byRole}
+test('scoped public review binds read receipt and role-specific reasons to the candidate',async t=>{
+ const f=fixture(t,{suite:{evidence},verdict:'PASS '+digest.slice(0,12)+' 已核对空输入边界的断言'})
+ const m=await f.send()
+ assert.match(f.cards(m)[0].content,/脱敏差异/)
+ await f.click(m,0)
+ assert.equal(f.decisions.length,4)
+ for(const {role,prompt,proof} of f.decisions){
+  assert.equal(proof,role==='claw'?byRole.claw:undefined)
+  for(const key of reviewers)assert.equal(prompt.includes(byRole[key]),key===role&&role!=='claw')
+ }
+ assert.equal(f.data(m).moduleReview.findings.claw.readDiff,true)
+ assert.equal(f.sequence().at(-1),'deliver')
+})
+for(const [title,options] of [
+ ['private target',{github:false}],
+ ['wrong evidence digest',{suite:{evidence:{...evidence,digest:'0'.repeat(64)}}}],
+ ['bare approval',{verdict:'PASS'}],
+ ['missing evidence',{suite:{evidence:null},verdict:'PASS'}],
+ ['negative reason',{verdict:'PASS '+digest.slice(0,12)+' 证据不足，请不要合并'}],
+ ['excessive reason',{verdict:'PASS '+digest.slice(0,12)+' 核对'.repeat(60)}],
+ ['mixed veto',{verdict:'PASS '+digest.slice(0,12)+' FIX 请检查边界'}]
+])test('review blocks '+title,async t=>{
+ const f=fixture(t,{suite:{evidence},...options})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.sequence().at(-1),'suite')
+ if(options.github===false||options.suite)assert.equal(f.decisions.length,0)
+})
+
+for(const revoked of [true,false])test('public diff retry refreshes scope and preserves existing votes, revoked='+revoked,async t=>{
+ const fresh='freshly verified diff'
+ const f=fixture(t,{suite:{evidence},native:true,explain:'claw',
+   refresh:revoked?{ok:false,error:'visibility_changed'}:{evidence:{...evidence,byRole:{...byRole,claw:fresh}}}})
+ const m=await f.send()
+ await f.click(m,0)
+ await f.click(m,1)
+ assert.equal(f.row(m).state,'attention')
+ const d=f.data(m)
+ assert.equal(d.moduleReview.suite.evidence.byRole.claw,undefined)
+ // A checkpoint from the previous bridge persisted the entire packet.
+ d.moduleReview.suite.evidence=evidence
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ assert.equal(f.operations[3].op,'evidence')
+ assert.equal(f.operations[3].nativeApproved,undefined)
+ assert.equal(f.operations.filter(q=>q.op==='suite').length,1)
+ assert.equal(f.data(m).moduleReview.suite.evidence.byRole.claw,undefined)
+ assert.deepEqual(f.data(m).moduleReview.findings.dot2,d.moduleReview.findings.dot2)
+ if(revoked){
+  assert.equal(f.decisions.length,4)
+  assert.equal(f.sequence().at(-1),'evidence')
+ }else{
+  assert.equal(f.decisions.length,5)
+  assert.equal(f.decisions.at(-1).proof,fresh)
+  assert.equal(f.sequence().at(-1),'deliver')
+ }
+})
+
+test('the initiator can retry only a missing local vote on the identical proposal',async t=>{
+ const calls=[]
+ const f=fixture(t,{miss:role=>{calls.push(role);return role==='antigravity'&&calls.filter(x=>x===role).length===1}})
+ const m=await f.send()
+ const before=f.data(m).adaptive
+ assert.equal(before.reason,'missing_answer')
+ await f.send('重试表决',m)
+ assert.equal(f.row(m).state,'pending')
+ assert.deepEqual(f.data(m).adaptive.proposals,before.proposals)
+ assert.equal(calls.length,7)
+ assert.equal(calls.at(-1),'antigravity')
+ assert.deepEqual(f.sequence(),['inspect'])
+})
+test('a remote retry can only look up the original response',async t=>{
+ const recoveries=[]
+ const f=fixture(t,{miss:(role,recoverOnly)=>{
+  if(role!=='dot')return false
+  recoveries.push(recoverOnly)
+  return !recoverOnly
+ }})
+ const m=await f.send()
+ assert.equal(f.data(m).adaptive.reason,'missing_answer')
+ await f.send('重试表决',m)
+ assert.deepEqual(recoveries,[false,true])
+ assert.equal(f.row(m).state,'pending')
+})
+
+test('retry reconciles an already delivered vote and refreshes only the missing remote receipt',async t=>{
+ const f=fixture(t,{miss:(role,recovery)=>role==='dot2'&&!recovery})
+ const m=await f.send()
+ const d=f.data(m),a=d.adaptive
+ const key=a.jobs.find(j=>j.role==='claw').key
+ const receipt=d.receipts[key+':0']
+ delete d.sent[key];delete d.receipts[key+':0']
+ d.pendingParts={[key+':0']:true}
+ a.status='running';delete a.reason
+ f.db.prepare("update team_discussion set state='attention',payload=? where message=?").run(JSON.stringify(d),m)
+ await f.send('重试表决',m)
+ assert.equal(f.data(m).receipts[key+':0'],receipt)
+ assert.equal(f.row(m).state,'pending')
+})
+
+test('FIX is durable before posting to Discord and cannot be voted away',async t=>{
+ const f=fixture(t,{reject:'dot'})
+ const m=await f.send()
+ const discord=f.runtime.discord,post=discord.postMessage
+ let persisted
+ discord.postMessage=async(role,thread,payload)=>{
+  if(role==='dot'&&payload.content.includes('独立复核 · FIX'))persisted=f.data(m).moduleReview.decisions.dot
+  return post(role,thread,payload)
+ }
+ await f.click(m,0)
+ assert.equal(persisted,'FIX')
+ await f.send('重试发布',m)
+ assert.equal(f.decisions.length,4)
+ assert.equal(f.row(m).state,'attention')
+ assert.equal(f.sequence().at(-1),'suite')
+})
+
+for(const condition of ['delivered','unavailable','pending'])test('a legacy interruption after FIX cannot reopen voting: '+condition,async t=>{
+ const f=fixture(t,{reject:'dot'})
+ const m=await f.send()
+ await f.click(m,0)
+ const d=f.data(m),state=d.moduleReview
+ const key='decision:dot:'+state.attempt
+ assert.equal(state.decisions.dot,'FIX')
+ delete state.decisions.dot
+ if(condition==='unavailable')f.runtime.discord.listChannelMessages=async()=>[]
+ if(condition==='pending'){
+  delete d.receipts[key+':0']
+  delete d.sent[key]
+  d.pendingParts[key+':0']=true
+ }
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ await f.send('重试发布',m)
+ assert.equal(f.data(m).moduleReview.attempt,state.attempt)
+ assert.equal(f.data(m).moduleReview.decisions.dot,condition==='delivered'?'FIX':undefined)
+ assert.equal(f.decisions.length,4)
+ assert.equal(f.row(m).state,'attention')
+ assert.equal(f.sequence().at(-1),'suite')
+})
+
+test('an interrupted PASS receipt can trigger a fresh vote but never supplies the vote itself',async t=>{
+ const f=fixture(t,{explain:'dot'})
+ const m=await f.send()
+ await f.click(m,0)
+ const d=f.data(m)
+ delete d.moduleReview.ambiguous
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ assert.equal(f.decisions.length,5)
+ assert.equal(f.decisions.at(-1).role,'dot')
+ assert.equal(f.sequence().at(-1),'deliver')
+})
+
+for(const revoked of [true,false])test('supplement requires separate owner request, new evidence and original reviewer, revoked='+revoked,async t=>{
+ const f=fixture(t,{suite:{evidence},supplement:true,reject:'claw',refresh:revoked?{ok:false}:{}})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.data(m).moduleReview.decisions.claw,'FIX')
+ await f.send('重试发布',m)
+ await f.send('补证复审 000000000000 完整脱敏差异',m)
+ assert.equal(f.decisions.length,4)
+ await f.send('补证复审 '+digest.slice(0,12)+' 完整脱敏差异',m)
+ assert.equal(f.operations.filter(q=>q.op==='supplement').length,1)
+ assert.equal(f.operations.filter(q=>q.op==='suite').length,1)
+ if(revoked){
+  assert.equal(f.data(m).moduleReview.decisions.claw,'FIX')
+  assert.equal(f.row(m).state,'attention')
+ }else{
+  assert.equal(f.decisions.length,5)
+  assert.equal(f.decisions.at(-1).role,'claw')
+  assert.match(f.data(m).moduleReview.supplement.vetoes.claw,/^FIX/)
+  assert.equal(f.sequence().at(-1),'deliver')
+ }
 })

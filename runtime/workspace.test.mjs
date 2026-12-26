@@ -117,3 +117,18 @@ test('an explicit unknown alias or team switch never continues the previous loca
   assert.throws(()=>workspaceRequest(text,['codex'],previous,h.projectFile))
  }
 })
+
+test('natural PR lookup reads the bound GitHub project with no write grant',async t=>{
+ const h=setup(t),thread=await h.send('你来审核一下demo的最新的PR')
+ assert.equal(h.executions.length,1)
+ assert.deepEqual(h.executions[0].input.local.githubReview,{number:null})
+ assert.equal(h.executions[0].input.local.network,undefined)
+ assert.equal(h.cards(thread).length,0)
+})
+test('ordinary project mention waits for approval before native tool use',async t=>{
+ const h=setup(t),thread=await h.send('帮我改一下 demo 的前端并跑测试')
+ assert.equal(h.executions.length,0)
+ await h.click(pick(h,thread))
+ await h.tick()
+ assert.equal(h.executions[0].input.local.network,true)
+})

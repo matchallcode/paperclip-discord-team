@@ -80,3 +80,45 @@ class Exploration(TestCase):
         r=explore(self.repo,self.git('rev-parse','HEAD'),'修复连接')
         self.assertIn('lib/connection.rs establish:1',r['outline'].splitlines()[0])
         self.assertNotIn('lib/connection.py',r['outline'])
+
+    def test_follows_imports_and_discovers_reverse_test_beyond_sample(self):
+        self.write('service/codec.py','from .helpers import normalize\ndef decode(data):\n    return normalize(data)\n')
+        self.write('service/helpers.py','def normalize(value):\n    return value.strip()\n')
+        self.write('elsewhere/test_integration.py','import service.public as feature\n')
+        for n in range(142):
+            self.write(f'z{n}.py','def unrelated(): pass\n')
+        self.git('add','.')
+        self.git('commit','-m','graph')
+        r=explore(self.repo,self.git('rev-parse','HEAD'),'优化 displaySummary')
+        for p in ['service/codec.py','service/helpers.py','elsewhere/test_integration.py [test]']:
+            self.assertIn(p,r['outline'])
+        self.assertIn('service/public.py -> service/codec.py',r['context'])
+        self.assertIn('service/codec.py -> service/helpers.py',r['context'])
+        self.assertIn('displaySummary(data)',r['context'])
+        self.assertIn('normalize(data)',r['context'])
+        self.assertNotIn('displaySummary(data)',r['outline'])
+
+    def test_ecmascript_relative_js_suffix_and_no_unfiltered_excerpts(self):
+        self.write('src/front.ts','import { encodeRow } from "./lib/codec.js"\n'
+                   'export function renderBoard(value: string) {\n'
+                   '    return encodeRow(value, "never_visible") // raw_message\n}\n')
+        self.write('src/lib/codec.ts','export function encodeRow(value: string, label: string) {}\n')
+        self.write('src/secret.ts','export function encodeRow() {}\n')
+        self.git('add','.')
+        self.git('commit','-m','typescript')
+        r=explore(self.repo,self.git('rev-parse','HEAD'),'优化 renderBoard')
+        self.assertIn('src/front.ts -> src/lib/codec.ts',r['context'])
+        for marker in ['never_visible','raw_message','secret.ts']:
+            self.assertNotIn(marker,str(r))
+
+    def test_chinese_task_finds_transport_and_test_without_alias_noise(self):
+        self.write('src/video_qos.rs','pub fn update_bitrate(delay: u32) {}\n')
+        self.write('src/tests/budget.rs','use crate::video_qos::update_bitrate;\n')
+        for i in range(120):
+            self.write('demo/file%d.rs'%i,'pub fn demo() {}\n')
+        self.git('add','.')
+        self.git('commit','-m','chinese')
+        r=explore(self.repo,self.git('rev-parse','HEAD'),'本机团队 demo 优化视频弱网码率控制和延迟')
+        self.assertIn('src/video_qos.rs',r['outline'].splitlines()[0])
+        self.assertIn('src/tests/budget.rs [test]',r['outline'])
+        self.assertIn('src/tests/budget.rs -> src/video_qos.rs',r['context'])

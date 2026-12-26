@@ -11,13 +11,30 @@ from uuid import UUID
 _DEFAULT = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
 _TEST = re.compile(r'\b(?:pytest|unittest|vitest|jest|ctest|xcodebuild\s+test|(?:cargo|go|flutter|npm|pnpm|yarn)\s+(?:run\s+)?test)\b|--test\b')
 
+def _local_path():
+    # launchd supplies a minimal path. Never source shell profiles or pass
+    # through the user's credential-bearing environment to expand it.
+    roots = ('/opt/homebrew/opt/node@24/bin', '/opt/homebrew/bin', '/opt/homebrew/sbin',
+             '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
+             '/opt/homebrew/opt/go@1.26/bin', '/opt/homebrew/opt/python@3.13/libexec/bin',
+             '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin',
+             '/opt/homebrew/share/google-cloud-sdk/bin')
+    user = ('.local/bin', 'bin', '.cargo/bin', 'go/bin', '.elan/bin', '.orbstack/bin',
+            'Developer/flutter/bin', '.pub-cache/bin', 'Library/Android/sdk/platform-tools',
+            'Library/Android/sdk/cmdline-tools/latest/bin')
+    paths = [*roots, *(str(Path.home()/name) for name in user)]
+    return os.pathsep.join(path for path in paths if os.pathsep not in path and Path(path).is_dir())
+
+
 def _uuid(value):
     if not isinstance(value,str) or not re.fullmatch('[a-f0-9-]{36}',value) or str(UUID(value))!=value:
         raise ValueError('codex_bad_session')
     return value
 
-def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False):
+def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False):
     """Caller binds UUID and workspace to one initiator and serializes turns."""
+    if type(network) is not bool or (network and (read_only or not callable(permission))):
+        raise ValueError('codex_network_scope')
     root=cwd.resolve(strict=True)
     if not root.is_dir() or not prompt.strip():
         raise ValueError('codex_invalid_request')
@@ -36,6 +53,8 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         args+=[_uuid(session)]
     args+=['-']
     env={k:os.environ[k] for k in ('HOME','LANG','PATH','USER','TMPDIR','CODEX_HOME') if k in os.environ}
+    if network:
+        env['PATH']=_local_path()
     sid,answer,done=None,None,False
     if read_only:
         permission=lambda _:False
@@ -51,7 +70,7 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         timer.start()
         try:
             if permission is not None:
-                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only)
+                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network)
             proc.stdin.write(prompt.encode('utf-8'))
             proc.stdin.close()
             for line in proc.stdout:
@@ -131,7 +150,9 @@ def _review(root, method, params, changes, permission):
             and '/Users/' not in detail and permission({'kind':kind,'detail':detail}) is True)
 
 
-def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False):
+def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False):
+    if type(network) is not bool or (network and (read_only or not callable(permission))):
+        raise ValueError('codex_network_scope')
     # One official stdio connection per turn. Never grant a persistent policy amendment.
     def send(**msg):
         proc.stdin.write((json.dumps(dict(jsonrpc='2.0',**msg))+'\n').encode())
@@ -152,8 +173,8 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
 
     call(1,'initialize',{'clientInfo':{'name':'paperclip_discord_team','version':'1.0'}})
     send(method='initialized',params={})
-    options = dict(cwd=str(root),model=model,approvalPolicy='untrusted',approvalsReviewer='user',
-                   sandbox='workspace-write',config={'web_search':'disabled'})
+    options = dict(cwd=str(root),model=model,approvalPolicy='on-request' if network else 'untrusted',approvalsReviewer='user',
+                   sandbox='workspace-write',config={'web_search':'live' if network else 'disabled','sandbox_workspace_write':{'network_access':network}})
     if read_only:
         options.update(approvalPolicy='never',sandbox='read-only',
                        config={'web_search':'disabled','mcp_servers':{}},
@@ -166,7 +187,7 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
     if ((session and session != sid) or info['cwd'] != str(root)
             or info['approvalPolicy'] != options['approvalPolicy'] or info['approvalsReviewer'] != 'user'
             or (read_only and info.get('model') != model)
-            or sandbox['type'] != ('readOnly' if read_only else 'workspaceWrite') or sandbox['networkAccess'] is not False
+            or sandbox['type'] != ('readOnly' if read_only else 'workspaceWrite') or sandbox['networkAccess'] is not network
             or any(Path(x).resolve()!=root for x in sandbox.get('writableRoots',[]))):
         raise RuntimeError('codex_scope_mismatch')
     tid = call(3,'turn/start',dict(threadId=sid,effort=effort,model=model,

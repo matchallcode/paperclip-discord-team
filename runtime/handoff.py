@@ -30,7 +30,7 @@ def _write(path, text):
 
 
 def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
-                  prompt: str, answer: str, thread: str, *, events=None, team=False) -> None:
+                  prompt: str, answer: str, thread: str, *, events=None, team=False, desktop_bound=False) -> None:
     # Never copy private chat text, tool output or model-generated commands.
     del prompt, answer
     if (role not in ('codex', 'antigravity') or not re.fullmatch('[0-9]{17,20}', thread)
@@ -83,9 +83,16 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
                    "exec /usr/bin/open -a Antigravity")
         # Google disallows --conversation and --sandbox together with --hub.
         # Keep the local URL (containing a secret) in the user's terminal only.
-        hub = (checked + f"echo '原 CLI 会话 {session}，如未列出请用 resume 入口。'\n"
-               "echo '请在本机打开下方私密链接，勿转发。图形界面使用上游权限设置，按 Ctrl+C 退出。'\n"
-               'exec "$bin" --hub --add-dir "$PWD"')
+        gui = shlex.join([sys.executable, '-I', '-B', str(Path(__file__).resolve().with_name('agy_hub.py'))])
+        hub = (checked + f"echo '原 CLI 会话 {session}。仅在任务结束后打开。'\n"
+               "echo '图形界面使用上游权限设置，按 Ctrl+C 退出。'\n"
+               + 'exec ' + gui + ' "$bin" ' + shlex.join([session,thread,'team' if team else 'local']))
+        if desktop_bound:
+            if team:
+                raise ValueError('desktop_team')
+            desktop = ("echo '已复制原桌面会话 ID，请在应用中按 Command+K 粘贴。切回 Discord 前需退出应用。'\n"
+                       + "printf '%s' " + session + " | /usr/bin/pbcopy\nexec /usr/bin/open -a Antigravity")
+            hub = command = desktop
         _write(target / 'antigravity-hub.command', before + hub)
         # Single-user bindings must not redirect a team author mid-review.
         for mode in (('transcript',) if team else ('transcript', 'bind')):

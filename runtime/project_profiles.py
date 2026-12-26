@@ -77,7 +77,17 @@ def _infer(cwd, sha, names, stacks):
         require(isinstance(data, dict), 'bad_manifest')
         commands += _node(data, names)
     if 'Python' in stacks:
-        commands.append(_python(cwd, sha, names))
+        python = _python(cwd, sha, names)
+        if 'uv.lock' in names and 'pyproject.toml' in names and python[-1]=='pytest':
+            config = _read(cwd, sha, 'pyproject.toml')
+            extras = ['--extra','dev'] if ('[project.optional-dependencies]' in config and
+                     re.search(r'(?m)^dev\s*=', config)) else []
+            commands += [['uv','sync','--offline','--frozen','--no-python-downloads',
+                          '--no-build','--no-install-project',*extras],
+                         ['uv','run','--offline','--no-sync','--no-python-downloads',
+                          'python','-B','-m','pytest']]
+        else:
+            commands.append(python)
     if 'Rust' in stacks:
         require('Cargo.lock' in names, 'missing_lock')
         commands.append(['cargo', 'test', '--offline', '--locked', '--workspace'])
@@ -101,6 +111,43 @@ def _infer(cwd, sha, names, stacks):
         key = next((k for k in ('verify', 'test') if re.search(r'(?m)^'+k+r'\s*:', makefile)), None)
         if key:
             commands.append(['make', key])
+    if not stacks:
+        # A single nested unittest suite is safe to infer. Mixed monorepos
+        # need an explicit full suite, never a token root smoke check.
+        tests = sorted(n for n in names if re.search(r'(?:^|/)(?:test[^/]*|[^/]+_test)\.py$', n))
+        dirs = {str(Path(n).parent) for n in tests}
+        if len(dirs)==1 and len(tests)<=64:
+            folder=next(iter(dirs))
+            if (re.fullmatch(r'(?:[A-Za-z0-9_-]+/){1,4}tests?',folder)
+                    and all(Path(n).name.startswith('test') and re.search(
+                        r'(?m)^\s*(?:from unittest|import unittest)',_read(cwd,sha,n)) for n in tests)):
+                commands.append(['python3','-B','-m','unittest','discover','-s',folder])
+                stacks.append('Python')
+                node=sorted(n for n in names if n.endswith('.test.mjs'))
+                for scope in sorted({str(Path(n).parent) for n in node}):
+                    require(re.fullmatch(r'[A-Za-z0-9_-]+/tests?',scope),'no_test')
+                    mod=scope.split('/')[0]
+                    prefix=mod+'/'
+                    members={n[len(prefix):] for n in names if n.startswith(prefix)}
+                    package=json.loads(_read(cwd,sha,prefix+'package.json'))
+                    require(isinstance(package,dict),'bad_manifest')
+                    scripts=package.get('scripts') or {}
+                    require(isinstance(scripts,dict),'bad_scripts')
+                    raw=not any(key in scripts for key in ('verify','test:all','test:ci','test'))
+                    if raw:
+                        require('check' in scripts,'no_test')
+                        package=dict(package,scripts={**scripts,'test':scripts['check']})
+                    for tool,*args in _node(package,members):
+                        require(tool=='npm','other_manager')
+                        if raw and args==['run','test']:
+                            args=['run','check']
+                        commands.append([tool,'--prefix',mod,*args])
+                    if raw:
+                        tests=[n for n in node if n.startswith(scope+'/')]
+                        require(len(tests)<=32 and all(re.fullmatch(r'[\w./-]+',n) and '..' not in n for n in tests),'no_test')
+                        commands.append(['node','--test',*tests])
+                if node:
+                    stacks.append('Node')
     require(commands, 'no_test')
     return commands
 
@@ -142,11 +189,15 @@ def _scan(cwd, sha):
     except (Refused, ValueError, RecursionError) as exc:
         commands = []
         reason = _REASONS.get(str(exc), '请检查项目清单')
+    if stacks==['Flutter'] and commands:
+        from full_suite import FLUTTER_INSTALL,FLUTTER_ANALYZE,FLUTTER_TEST
+        return dict(stack='Flutter',commands=[FLUTTER_INSTALL.copy(),FLUTTER_ANALYZE.copy()],
+                    native=[FLUTTER_TEST.copy()],reason='离线依赖和分析，Flutter 测试另需单次命令许可')
     return dict(stack='+'.join(stacks) or 'Git', commands=commands, reason=reason)
 
 
 def discover(cwd):
-    """Return a sandbox-only proposal for an alias without an explicit profile."""
+    """Only standalone Flutter may propose a separately approved native command."""
     if not cwd:
         return dict(stack='—', commands=[], reason='需绑定 Git 项目')
     try:
@@ -176,15 +227,20 @@ def _dirty(cwd):
 
 
 def _missing_tools(commands):
-    from full_suite import SUITE_PATH, rust_toolchain
+    from full_suite import SUITE_PATH, rust_toolchain, flutter_sdk
     tools = {cmd[0] for cmd in commands}
-    if any(cmd[-2:] == ['-m', 'pytest'] for cmd in commands):
+    if any(cmd[0]=='python3' and cmd[-2:] == ['-m', 'pytest'] for cmd in commands):
         tools.add('pytest')
+    if 'flutter' in tools and flutter_sdk():
+        tools.remove('flutter')
     if 'cargo' in tools and (rust_toolchain()/'bin/cargo').is_file():
         tools.remove('cargo')
     if 'pnpm' in tools and (Path.home()/'.local/lib/node_modules/pnpm/bin/pnpm.cjs').is_file():
         tools.remove('pnpm')
-    return sorted(t for t in tools if not shutil.which(t, path=SUITE_PATH))
+    missing=sorted(t for t in tools if not shutil.which(t, path=SUITE_PATH))
+    if any(cmd[:2]==['flutter','test'] for cmd in commands):
+        missing.append('Flutter 测试需回环套接字，当前沙箱禁用')
+    return missing
 
 
 def _entry(alias, path, profiles):
@@ -214,7 +270,21 @@ def _entry(alias, path, profiles):
         reason = '，'.join(v for v in ('子模块' if links else '', dirty, reason) if v)
     except Refused as exc:
         reason = _REASONS.get(str(exc), '待核验')
+    if mode=='单人' and alias not in profiles:
+        if stack=='—' and _detached(cwd):
+            return dict(stack='Python',mode='团队副本',reason='仅根目录 Python 快照和独立分支')
+        reason='团队只读规划，'+reason
+    elif mode=='团队待准备':
+        reason='团队只读规划，'+reason
     return dict(stack=stack, mode=mode, reason=reason)
+
+
+def _detached(cwd):
+    try:
+        from detached_project import eligible
+    except ModuleNotFoundError:
+        return False
+    return eligible(cwd)
 
 
 def inventory():
@@ -233,3 +303,40 @@ def inventory():
         except (ValueError, OSError, KeyError, TypeError, Stop, Refused, AttributeError):
             result[alias] = dict(stack='—', mode='不可用', reason='请检查绑定或项目配置')
     return result
+
+
+def planning(cwd,alias):
+    """A read-only briefing, never an alternate authorization to run a job."""
+    try:
+        profiles=_load('team-projects.json')
+    except FileNotFoundError:
+        profiles={}
+    if alias in profiles:
+        return None  # keep explicit GitHub identity and approval checks authoritative
+    info=discover(cwd)
+    if info['stack']=='—' and _detached(cwd):
+        return None
+    missing=_missing_tools(info['commands'])
+    if info['commands'] and not missing:
+        return None
+    reason='沙箱需准备 '+'、'.join(missing) if missing else info['reason']
+    # No file contents, user names, private paths, or symlink traversal.
+    # This also covers directories lacking a first commit or Git metadata.
+    markers={'package.json':'Node','Cargo.toml':'Rust','go.mod':'Go','pyproject.toml':'Python',
+             'pubspec.yaml':'Flutter/Dart','build.gradle.kts':'Gradle','pom.xml':'Maven',
+             'Package.swift':'Swift','test_calc.py':'Python'}
+    hints=[]
+    try:
+        with os.scandir(cwd) as entries:
+            for index,entry in enumerate(entries):
+                if index>=1000:
+                    break
+                if entry.name in markers and entry.is_file(follow_symlinks=False):
+                    hints.append(markers[entry.name])
+                elif entry.name.endswith('.py') and entry.is_file(follow_symlinks=False):
+                    hints.append('Python')
+                elif entry.name in {'apps','packages','services','web','src','lib','test','tests'} and entry.is_dir(follow_symlinks=False):
+                    hints.append(entry.name)
+    except OSError:
+        pass
+    return dict(stack=info['stack'],reason=reason,outline='只读目录概况 · '+('、'.join(sorted(set(hints))) or '未发现常见工程入口'))

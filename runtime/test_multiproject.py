@@ -173,3 +173,49 @@ class MultiProjectTests(TestCase):
         self.q['candidate']=fixed['digest']
         self.assertTrue(self.dispatch('suite')['ok'])
         self.assertTrue(self.dispatch('deliver',decisions={'dot':'PASS'})['ok'])
+
+    def test_metadata_review_stays_private_even_when_request_claims_public(self):
+        self.q.update(visibility='public',reviewEvidence='public-diff-v1')
+        self.candidate()
+        with patch.object(module,'Job',side_effect=AssertionError('unexpected remote')):
+            r=self.dispatch('suite',nativeApproved=True)
+            self.assertEqual(self.dispatch('suite',nativeApproved=True),r)
+        ev=r['evidence']
+        self.assertEqual(ev['mode'],'metadata')
+        self.assertEqual(ev['digest'],r['digest'])
+        self.assertEqual(set(ev['byRole']),module.REVIEWERS)
+        self.assertEqual(len(set(ev['byRole'].values())),4)
+        self.assertNotIn('a.ts',str(ev))
+        self.assertNotIn('old',str(ev))
+        self.assertNotIn('mine',str(ev))
+        self.assertIn('test files 2',ev['byRole']['dot2'])
+        with self.assertRaisesRegex(Stop,'snapshot_changed'):
+            self.dispatch('suite',nativeApproved=True,reviewEvidence=None)
+
+    def test_public_review_rechecks_repository_and_never_sends_source_to_restricted_roles(self):
+        import local_snapshot
+        self.settings['repo']='org/project'
+        self.profile.write_text(json.dumps({'local':self.settings}))
+        self.q.update(github=True,repo='org/project',repoId=10,visibility='public',
+                      reviewEvidence='public-diff-v1')
+        with patch.object(module,'policy'),patch.object(module,'Job') as job:
+            live=job.return_value
+            live.public=True
+            live.identity={k:self.q[k] for k in ('repoId','base','baseSha')}
+            live.prepare_local.side_effect=lambda cwd:local_snapshot.prepare(cwd,self.tree,self.q['baseSha'])
+            self.candidate()
+            ev=self.dispatch('suite',nativeApproved=True)['evidence']
+            self.assertEqual(ev['mode'],'public-diff')
+            self.assertIn('-old',ev['byRole']['claw'])
+            self.assertIn('+new a.ts',ev['byRole']['claw'])
+            self.assertNotIn('mine',str(ev))
+            for role in ('dot','dot2','muse'):
+                self.assertNotIn('a.ts',ev['byRole'][role])
+            live.public=False
+            with self.assertRaisesRegex(Stop,'visibility_changed'):
+                self.dispatch('suite',nativeApproved=True)
+            live.public=True
+            live.identity['repoId']=11
+            with self.assertRaisesRegex(Stop,'visibility_changed'):
+                self.dispatch('suite',nativeApproved=True)
+        self.verify.assert_called_once()

@@ -18,17 +18,25 @@ pnpm test:mac
 scripts/stage-team.sh ../team-release
 ```
 
+### 直接给成员派活
+
+在已配置的私有父频道使用真实的 Discord 成员提及。下面的项目名需要预先绑定。
+
+- `@Codex 审核一下 demo-app 最新的 PR` 会自动从绑定仓库读取提交、CI 和脱敏差异。可改为 `@Antigravity review demo-app PR #42`。大 PR 会明确标注抽样范围。
+- `@Codex 修复 demo-app 的导出并跑完整测试` 会提供开工卡。也可以用 `@Antigravity 本机 demo-app 需求` 精确选项目。确认后在真实目录使用原生工具。多项目歧义请拆成独立请求。
+- `@Muse 用云电脑检查公开页面并报告依据` 或直接提及任一 Dot。独立的临时编程验证可用 `@OpenClaw 云端实验 写一个 Python 函数并测试`，不操作项目仓库。云端使用各自账号提供的工具。发起人直接交办的任务和代理转述的材料有不同权限。
+
 ### 在本机项目中并行开发
 
 在[部署指南](runtime/DEPLOYMENT.md#本机团队并行开发)登记可信目录后，在私有父频道发送「本机项目」，查看每个别名支持的模式和缺少的配置。选择能运行团队检查的项目，用 Discord 成员选择器实际提及一位负责人。
 
 > @Codex 本机团队 demo 为校验结果增加 TypeScript 汇总与 Python 报告，约定 JSON 格式，分别补测试并运行完整项目检查。
 
-1. 省略文件清单时，本机负责人可参考 Git 提交中的相关路径提出分工。也可自行指定 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。原工作区未提交的改动不进入团队候选。
+1. 省略文件清单时，本机作者可在固定 Git 提交中查找相关符号、测试和依赖，补查后提出分工。也可自行指定 `Codex[src/summary.ts,tests/summary.test.ts] Antigravity[runtime/report.py,runtime/test_report.py]`。原工作区未提交的改动不进入团队候选。
 2. Codex 和 Antigravity 固定担任两位作者。负责人按范围和风险从 OpenClaw、两个 Dot 和 Muse 中邀请独立评审。要全部参加，在需求中写「全员」。参与者同意同版计划后，由发起人核对文件、测试命令和交付目标并确认开工。
 3. 两位作者并行开发、交叉审查。可修复的测试失败最多自动返修两轮，每轮重新互审和测试。原生命令需单独批准。独立评审按验收标准和结果摘要投票，全部通过后交付本机分支。显式配置 GitHub 的项目可发布 PR，合并另行确认。测试范围由探测到的脚本或[项目配置](runtime/team-projects.example.json)决定。
 
-在父频道发送「任务列表」回到最近的任务，在串内发送「任务面板」「测试结果」「差异摘要」或「会话接手」。团队会话保存在隔离目录。要直接修改工作区并续聊，请用「@Codex 本机 demo 需求」。反重力 CLI 可恢复原会话，独立桌面应用需要手动交接摘要。
+在父频道发送「任务列表」回到最近的任务，在串内发送「任务面板」「测试结果」「差异摘要」或「会话接手」。团队会话保存在隔离目录。要直接修改工作区并续聊，请用「@Codex 本机 demo 需求」。反重力可通过官方 Hub 接手原会话。单人模式也可在 Mac 本地绑定桌面会话，交替使用。详见[会话与恢复](runtime/DEPLOYMENT.md#会话与恢复)。
 
 ### 其他入口与设置
 
