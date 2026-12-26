@@ -39,9 +39,10 @@ export async function parallelRead({d,ops,invoke,post,session,stopped,save,notif
  }
  d.parallelBase=info.baseSha
  save()
- await notify('只读分析 · 本机 HEAD '+info.baseSha.slice(0,12)+' · 可按需核对已提交符号的引用位置，未读取未提交改动，不执行开发或发布。')
  const selected=authors.includes(d.routing?.solo)?[d.routing.solo]:authors
- if(d.routing?.finished)await notify('协调 · '+({local:'有线模型',cloud:'云端备用'}[d.routing.source]||'原生规则')+' · '+selected.join(' + '))
+ const source={local:'有线模型',cloud:'云端备用'}[d.routing?.source]||'原生规则'
+ const team=selected.map(role=>role==='codex'?'Codex':'Antigravity').join(' + ')
+ await notify('协调 · '+source+' · '+team+'\n只读分析 · 本机 HEAD '+info.baseSha.slice(0,12)+' · 仅查已提交索引。发送「停止」叫停本轮。')
  const results=await Promise.allSettled(selected.map(async role=>{
   if(!valid())return false
   const key='parallel:'+role
