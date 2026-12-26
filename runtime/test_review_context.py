@@ -102,3 +102,22 @@ class RepositoryContext(TestCase):
         self.assertEqual(len(blocks),len(self.items)+1)
         self.assertIn('return normalize(value)',''.join(blocks))
         self.assertIn('def f99()',blocks[-1])
+
+    def test_dynamic_routes_and_tests_are_literal_and_tree_reads_are_bounded(self):
+        self.write('pages/[slug].tsx','compute_cost(42)\n')
+        self.write('tests/[id].test.ts','compute_cost(43)\n')
+        self.write('pages/s.tsx','unrelated()\n')
+        self.write('private/[slug].tsx','compute_cost("never-share")\n')
+        self.base=self.commit()
+        self.write('logic.py','def compute_cost(value): return value + 1\n')
+        self.head=self.commit()
+        self.items=files(self.root,'example/project',1,self.base,self.head)
+        with patch.object(rc.ex,'_git',wraps=_git) as git, patch.object(rc,'_git',wraps=_git) as local:
+            text='\n'.join(self.collect())
+        self.assertIn('reference pages/[slug].tsx',text)
+        self.assertIn('test tests/[id].test.ts',text)
+        self.assertNotIn('pages/s.tsx',text)
+        self.assertNotIn('never-share',text)
+        trees=[c.args for c in git.call_args_list+local.call_args_list if 'ls-tree' in c.args]
+        self.assertEqual(len(trees),2)
+        self.assertIn('logic.py',next(c for c in trees if self.base in c))

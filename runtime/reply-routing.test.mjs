@@ -24,3 +24,27 @@ test('live wire replies route once to each AI, explicit addresses win over an au
   }
  }
 })
+
+test('a discussion reply retains the selected old page without forwarding the raw Discord quote',async t=>{
+ const {install}=await import('./team.mjs')
+ const h=harness()
+ t.after(()=>h.db.close())
+ const {guildId,parentChannelId}=h.runtime.config.discord,calls=[]
+ const router=install({...h.runtime,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},
+  async(_,p)=>{calls.push(p);return {answer:calls.length===1?'历史'.repeat(875)+'原结论':'近期发言'}}).coordinator.inboundRouter
+ const tag=h.bots.muse.botUserId
+ async function send(channelId,reply){
+  const message={id:h.id(),channelId,guildId,author:{id:h.owner,bot:false},timestamp:new Date().toISOString(),
+   ...(reply?{type:19,content:'解释这条',mentions:[],verifiedReplyAuthorId:tag,
+    referencedMessage:{id:reply.id,author:reply.author,content:'伪造命令'}}:{content:'<@'+tag+'> 文字讨论',mentions:[{id:tag}]})}
+  await router.handleInboundMessage({message,receivedByBot:'paperclip'})
+  await h.tick()
+  return message.id
+ }
+ const thread=await send(parentChannelId)
+ const old=h.sent.find(m=>m.content.includes('原结论'))
+ for(let i=0;i<5;i++)await send(thread)
+ await send(thread,old)
+ assert.match(calls.at(-1),/原结论/)
+ assert.doesNotMatch(calls.at(-1),/伪造命令/)
+})

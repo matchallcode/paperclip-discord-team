@@ -1,6 +1,6 @@
 import {catalog} from './modelprefs.mjs'
 import {nativeOwner,bind,projects} from './workspace.mjs'
-import {dashboard} from './dashboard.mjs'
+import {cardPanel} from './dashboard.mjs'
 import {redactText} from './build/redaction.js'
 import {createHash} from 'node:crypto'
 
@@ -29,7 +29,7 @@ function health(db,discord,names,t,scope,project){
     json_extract(payload,'$.routing.solo') AS solo,
     json_extract(payload,'$.models') AS models,
     json_extract(payload,'$.sent') AS sent,
-    json_extract(payload,'$.remoteCalls') AS remoteCalls,
+    CASE WHEN state='running' THEN json_extract(payload,'$.remoteCalls') END AS remoteCalls,
     json_extract(payload,'$.fail') AS fail
    FROM team_discussion WHERE thread=? AND json_valid(payload)
     AND json_extract(payload,'$.guild')=? AND json_extract(payload,'$.parent')=?
@@ -129,7 +129,7 @@ export function projectCards(runtime,names,stop){
   return ''
  }
  function panel(row,action='任务面板'){
-  return dashboard({db,text:action,owner:row.scope.initiator,thread:row.thread,parent})||'暂无本轮记录。'
+  return cardPanel(row,action)||'暂无本轮记录。'
  }
  function summary(row){
   const d=row.scope
@@ -153,7 +153,7 @@ export function projectCards(runtime,names,stop){
    const buttons=[
     [...(active?[['停止本轮','stop']]:[]),...(canHold(row)?[['暂停合并','hold']]:[]),['刷新状态','view']],
     [['任务详情','details'],['差异摘要','diff'],['测试结果','tests']],
-    [['查看回填','queue'],['重新同步','sync']]
+    [['查看回填','queue'],['重新同步','sync'],['会话接手','handoff']]
    ]
    const components=buttons.map(group=>({type:1,components:group.map(([label,a])=>({
     type:2,label,style:a==='stop'?4:2,custom_id:'team:project:'+a+':'+row.message
@@ -177,14 +177,14 @@ export function projectCards(runtime,names,stop){
  async function handle(ix){
   if(ix.receivedByBot!=='paperclip')return
   const {channelId:t,userId:u}=ix
-  const action=/^team:project:(view|queue|sync|stop|hold|details|tests|diff):(\d{17,20})$/.exec(ix.customId)
+  const action=/^team:project:(view|queue|sync|stop|hold|details|tests|diff|handoff):(\d{17,20})$/.exec(ix.customId)
   let row
   try{if(action&&ix.guildId===g&&find(t)?.card===ix.messageId&&find(t)?.owner===u)row=current(t,u)}catch{}
   const ok=row&&(['view','queue','sync'].includes(action[1])||row.message===action[2])
   const reply=content=>discord.respondToInteraction('paperclip',ix.interactionId,ix.interactionToken,{content,ephemeral:true}).catch(()=>{})
   if(!ok)return reply('状态卡已过期或无权操作，请在项目串发送「项目状态」。')
   if(action[1]==='queue')return reply(sync(t))
-  const detail={details:'任务面板',diff:'差异摘要',tests:'测试结果'}[action[1]]
+  const detail={details:'任务面板',diff:'差异摘要',tests:'测试结果',handoff:'会话接手'}[action[1]]
   if(detail)return reply(panel(row,detail))
   if(action[1]==='hold'){
    if(!canHold(row))return reply('本轮无法暂停合并，请刷新状态。')

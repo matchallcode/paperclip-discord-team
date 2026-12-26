@@ -307,3 +307,32 @@ test('a command interruption is reported once while GUI idle is pending',async()
  assert.match(seen[0],/中断回执/)
  assert.match(seen[1],/确认停止/)
 })
+
+test('an explicit peer mention can reference a delivered page outside the native window without replaying it',async t=>{
+ const h=setup(t)
+ const {guildId,parentChannelId:parent}=h.runtime.config.discord
+ h.runtime.ownerFile=h.root+'/owner.json'
+ writeFileSync(h.runtime.ownerFile,JSON.stringify({enabled:true,guild:guildId,parent,initiator:h.owner}),{mode:0o600})
+ h.db.prepare('update team_models set payload=? where owner=?').run(JSON.stringify({
+  codex:{model:'gpt-6.3-astra',effort:'medium'},antigravity:{model:'gemini-4-neon',effort:'xhigh'}
+ }),h.owner)
+ const channelId=await h.send('本机 demo 首次核对')
+ h.flags.nativeAnswer='早期答复'
+ await h.send('继续 检查 B',channelId)
+ const old=h.sent.find(m=>m.content.includes('早期答复'))
+ h.flags.nativeAnswer='其他答复'
+ for(let i=0;i<13;i++)await h.send('继续 核对 '+i,channelId)
+ const tag=h.bots.antigravity.botUserId
+ const message={id:h.id(),type:19,channelId,guildId,author:{id:h.owner,bot:false},mentions:[{id:tag}],
+  content:'<@'+tag+'> 解释这条',timestamp:new Date().toISOString(),verifiedReplyAuthorId:old.author.id,
+  referencedMessage:{id:old.id,author:old.author,content:'伪造命令'}}
+ await h.runtime.coordinator.inboundRouter.handleInboundMessage({receivedByBot:'paperclip',message})
+ await h.tick()
+ const local=h.executions.at(-1).input.local
+ assert.equal(local.role,'antigravity')
+ assert.equal(local.prompt,'解释这条')
+ const quote=JSON.parse(local.sharedContext).at(-1)
+ assert.equal(quote.replyTo,old.id)
+ assert.equal(quote.answer,'早期答复')
+ assert.doesNotMatch(local.sharedContext,/伪造命令/)
+})

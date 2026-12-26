@@ -8,7 +8,7 @@ mkdir "$out"
 out="$(cd "$out" && pwd -P)"
 pnpm build:team
 mkdir "$out/agy"
-for file in runtime/*.mjs runtime/*.py runtime/start-bridge runtime/model-catalog.json; do
+for file in runtime/*.mjs runtime/*.py runtime/start-bridge runtime/stream-logs runtime/model-catalog.json; do
   case "$file" in *.test.mjs|*-check.mjs|*/offline-fixture.mjs|*/test_*.py) continue ;; esac
   git ls-files --error-unmatch -- "$file" >/dev/null
   cp "$file" "$out/"

@@ -161,11 +161,7 @@ def _desktop(cwd, sid):
                     files=[(item.get('path') if isinstance(item,dict) else item,False) for item in parts]
                     request, key = match[1] or ('[attachment]' if files else ''), row['step_index']
             elif request:
-                answer = None
-                if (kind == 'PLANNER_RESPONSE' and row.get('source') == 'MODEL'
-                        and row.get('status') == 'DONE' and not row.get('truncated_fields')
-                        and not row.get('tool_calls') and not row.get('toolCalls')):
-                    answer = row.get('content')
+                answer, _ = transcript.planner_reply(row)
         if request and answer:
             yield from _exchange(sid, key, request, answer, cwd,budget,files)
 
@@ -252,30 +248,52 @@ def _codex(cwd, sid):
                 for x in turn['items']):
             yield from _exchange(sid,turn['id'],'Codex App handoff',finals[0].get('text'),cwd,budget)
             continue
-        if len(users) != 1 or len(finals) != 1:
+        if not users:
             continue
-        parts = users[0]['content']
-        if not 1<=len(parts)<=_MAX_FILES+1:
+        # App Server turn/start installs exactly one owner text. Later
+        # turn/steer inputs must neither mask that boundary nor establish one.
+        first = users[0]['content']
+        if (len(first)==1 and first[0].get('type')=='text'
+                and first[0].get('text','').startswith(_OWNER)):
+            linked = True
             continue
-        texts=[part['text'] for part in parts if part['type']=='text']
-        files=[]
+        # Don't pair a late user input with an earlier answer.
+        if not linked or len(finals)!=1:
+            continue
+        last = next(item for item in reversed(turn['items'])
+                    if item is finals[0] or item.get('type')=='userMessage')
+        if last is not finals[0]:
+            continue
+        request, files = _user_inputs(users)
+        if request:
+            yield from _exchange(sid,turn['id'],request,finals[0].get('text'),cwd,budget,files)
+
+
+def _user_inputs(users):
+    """Group steering with its original question. Reject the whole exchange on ambiguity."""
+    requests, files = [], []
+    for user in users:
+        parts = user['content']
+        if not 1 <= len(parts) <= _MAX_FILES+1:
+            return None, ()
+        texts = []
         for part in parts:
-            kind=part['type']
-            if kind=='text':
-                continue
-            if kind in ('localImage','mention'):
+            kind = part['type']
+            if kind == 'text':
+                texts.append(part['text'])
+            elif kind in ('localImage','mention'):
                 files.append((part.get('path'),kind=='localImage'))
             elif kind=='image' and str(part.get('url','')).startswith('file:///'):
                 files.append((part['url'],True))
             else:
-                break
-        if len(texts)>1 or len(files)>_MAX_FILES or len(texts)+len(files)!=len(parts):
-            continue
+                return None, ()
+        if len(texts)>1 or len(files)>_MAX_FILES:
+            return None, ()
         request = texts[0] if texts else '[attachment]'
-        if request.startswith(_OWNER):
-            linked = True
-        elif linked:
-            yield from _exchange(sid, turn['id'], request, finals[0].get('text'), cwd,budget,files)
+        if not isinstance(request,str) or not request.strip() or request.lstrip().startswith(_SKIP):
+            return None, ()
+        requests.append(request)
+    return '\n'.join(requests), files
 
 
 def read(cwd, role, sid):

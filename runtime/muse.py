@@ -173,12 +173,29 @@ _TOOLS = {'report_progress': 'tool_report', 'paperclip_finish': 'tool_finish'}
 
 
 class RunProgress:
-    def __init__(self, send=emit):
+    def __init__(self, send=emit, state=None, checkpoint=None):
+        # State travels only in the local child pipe for the pinned issue.
+        # It is never used to authenticate an answer or authorize a tool.
         self.send = send
-        self.seen = set()
-        self.cursors = {}
-        self.tools = 0
-        self.remaining = 80
+        self.checkpoint = checkpoint
+        self.previous = state or {}
+        self.seen = set(self.previous.get('seen', []))
+        self.cursors = dict(self.previous.get('cursors', {}))
+        self.tools = self.previous.get('tools', 0)
+        self.remaining = self.previous.get('remaining', 80)
+        self.closed = False
+
+    def save(self, force=False):
+        if not self.checkpoint:
+            return
+        state = dict(seen=sorted(self.seen), cursors=self.cursors.copy(),
+                     tools=self.tools, remaining=self.remaining)
+        # Bound output on noisy feeds. Unknown event tags can advance the
+        # cursor, but only visible changes and window exits require a write.
+        if state != self.previous and (force or state['seen'] != self.previous.get('seen')
+                                      or self.remaining != self.previous.get('remaining')):
+            self.checkpoint(progressState=state)
+            self.previous = state
 
     def once(self, code):
         if code not in self.seen:
@@ -189,6 +206,8 @@ class RunProgress:
         if self.remaining <= 0:
             return
         run_id = str(uuid.UUID(run['runId']))
+        if run_id not in self.cursors and len(self.cursors) >= 8:
+            return
         after = self.cursors.get(run_id, 0)
         if after is None:
             return
@@ -242,7 +261,12 @@ def result(board, issue, provider, progress=None):
             and run.get('contextIssueId') in (None, issue) and run.get('companyId', board.co) == board.co
             and (provider != 'grok' or run.get('contextIssueId') == issue)]
     if progress:
-        for run in runs:
+        progress.closed = status == 'done' and not any(r['status'] in remote_stop.ACTIVE for r in runs)
+        # Upstream orders newest first. Only the newest eight runs need
+        # telemetry. All runs still participate in the receipt checks below.
+        newest = {r.get('runId') for r in runs[:8]}
+        progress.cursors = {k:v for k,v in progress.cursors.items() if k in newest}
+        for run in runs[:8]:
             if run['status'] == 'queued':
                 progress.once('run_queued')
             if run['status'] == 'running':
@@ -287,6 +311,7 @@ def result(board, issue, provider, progress=None):
 
 def wait_for_result(board, issue, provider, progress):
     deadline = time.monotonic() + 1200
+    closed_at = None
     if progress:
         progress.once('issue_bound')
     while time.monotonic() < deadline:
@@ -296,6 +321,18 @@ def wait_for_result(board, issue, provider, progress):
             answer = result(board, issue, provider, progress)
             if answer:
                 return dict(answer=answer, issueId=issue)
+            # Issue closure, run completion and shared comments are committed
+            # separately. Allow propagation, but never treat a stale run as
+            # current, or poll a closed issue for another twenty minutes.
+            if progress and progress.closed:
+                now = time.monotonic()
+                if closed_at is None:
+                    closed_at = now
+                elif now - closed_at >= 30:
+                    progress.save(force=True)
+                    return dict(error=provider + '_result_missing', issueId=issue)
+            else:
+                closed_at = None
         except urllib.error.HTTPError as exc:
             if exc.code < 500 and exc.code != 429:
                 raise
@@ -306,9 +343,12 @@ def wait_for_result(board, issue, provider, progress):
             progress.once('slow_worker')
         if delay > 2 and progress:
             progress.once('retry')
+        if progress:
+            progress.save()
         if remote_stop.requested(delay):return remote_stop.cancel(board,issue)
     if progress:
         progress.once('timeout')
+        progress.save(force=True)
     return dict(error=provider + '_pending_timeout', issueId=issue)
 
 
@@ -317,7 +357,7 @@ def main():
     text=safe(msg["text"])
     board=Board()
     board.check()
-    progress=RunProgress()
+    progress=RunProgress(state=msg.get('progressState'), checkpoint=emit)
     progress.once('binding_verified')
     recover_only=msg.get("recoverOnly") is True
     issue_id=msg.get("issueId")

@@ -30,7 +30,7 @@ export async function report(d,message,notify){
  if(page)pages.push(page)
  for(const [i,p] of pages.entries())await notify('**交付报告 '+(i+1)+'/'+pages.length+'**\n'+p)
 }
-export async function supervise({advisor,d,message,run,save,valid,card,notify,check=checkCI,sleep=ms=>new Promise(r=>setTimeout(r,ms))}){
+export async function supervise({advisor,d,message,run,save,valid,stopped=()=>!valid(),card,notify,check=checkCI,sleep=ms=>new Promise(r=>setTimeout(r,ms))}){
  const g=d.development
  let result=g.result
  for(;;){
@@ -47,12 +47,14 @@ export async function supervise({advisor,d,message,run,save,valid,card,notify,ch
   }
   if(d.ci?.head!==result.head)throw Error('ci_head')
   const ci=d.ci
-  const status=await check(d.repo.repo,result.number,result.head,ci,{save})
+  const status=await check(d.repo.repo,result.number,result.head,ci,{save,valid})
   if(!valid())return
   ci.summary=status.summary;ci.status=status.status;save()
   await card('GitHub CI · '+status.status)
+  if(!valid())return
   if(status.status==='passed'){
    await report(d,message,notify)
+   if(!valid())return
    await card(d.autonomy?.agentMerge?'已交付 · 复核合并条件':'已交付 · 等待本人合并')
    return valid()?result:undefined
   }
@@ -74,7 +76,8 @@ export async function supervise({advisor,d,message,run,save,valid,card,notify,ch
    await report(d,message,notify)
    return
   }
-  await sleep(25000)
+  // Release the thread promptly after a stop without increasing GitHub polling.
+  for(let i=0;i<25&&!stopped();i++)await sleep(1000)
  }
 }
 

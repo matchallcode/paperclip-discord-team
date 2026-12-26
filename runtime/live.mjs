@@ -1,10 +1,18 @@
 import {randomUUID,createHash} from 'node:crypto'
 import {redactText} from './build/redaction.js'
+import {remoteRole} from './remote-follow.mjs'
 
 // No prompts, hidden reasoning, tool payloads or console output in the timeline.
-export function timeline(discord,role,thread,name,stopped){
+export function timeline(discord,role,thread,name,stopped,{saved,commit}={}){
  let mid,seq=0,last=0,timer,queue=Promise.resolve()
- const lines=[]
+ const rolling=remoteRole(role)
+ if(rolling&&saved?.thread===thread&&saved.role===role&&/^\d{17,20}$/.test(saved.mid)&&
+    Number.isSafeInteger(saved.seq)&&Number.isSafeInteger(saved.start)&&Array.isArray(saved.lines)&&
+    saved.lines.length<=14&&saved.lines.every(s=>typeof s==='string'&&s.length<140&&!/[\r\n`@<>]/.test(s)&&!redactText(s).redacted)){
+  mid=saved.mid
+  seq=saved.seq
+ }
+ const lines=mid?[...saved.lines]:[],start=mid?saved.start:Math.floor(Date.now()/1000)
  return (label,final=false)=>{
   queue=queue.then(()=>push(label,final))
   return queue
@@ -12,7 +20,8 @@ export function timeline(discord,role,thread,name,stopped){
  async function push(label,final){
   if(!label||label.length>110||redactText(label).redacted||/[\r\n`@<>]/.test(label))return
   lines.push(++seq+' · '+label)
-  const full=lines.length>=14
+  if(rolling&&lines.length>14)lines.shift()
+  const full=!rolling&&lines.length>=14
   clearTimeout(timer)
   if(stopped()&&!final)return
   const delay=1300-(Date.now()-last)
@@ -27,10 +36,12 @@ export function timeline(discord,role,thread,name,stopped){
  }
  async function flush(final,full){
   last=Date.now()
-  const content='**'+name+' · '+(final||full?'执行记录':'实时进度')+'**\n'+lines.join('\n')
+  const age=rolling&&!final?' · <t:'+start+':R> 开始':''
+  const content='**'+name+' · '+(final||full?'执行记录':'实时进度')+'**'+age+'\n'+lines.join('\n')
   try{
    if(mid)await discord.editMessage(role,thread,mid,{content})
    else if(!stopped())mid=(await discord.postMessage(role,thread,{content})).id
+   if(rolling&&mid&&!stopped())commit?.({role,thread,mid,seq,start,lines:[...lines]})
   }catch{} // Progress is best-effort and cannot authorize or retry work.
   if(full){mid=undefined;last=0;lines.length=0}
  }
@@ -101,11 +112,19 @@ const remoteLabels=Object.freeze({
  tool_report:'调用 report_progress',tool_finish:'调用 paperclip_finish',tool_input:'已收到工具调用事件',
  result_proposed:'已提交候选结果',result_accepted:'上游已接受结果',run_terminal:'远端运行已结束',
  share_pending:'已收到共享评论，等待正式完成',run_succeeded:'已核验远端运行成功',share_verified:'已校验共享回复',
- retry:'远端查询暂时失败，稍后重试',blocked:'任务已阻塞或取消',timeout:'等待远端完成超时'
+ retry:'远端查询暂时失败，稍后重试',blocked:'任务已阻塞或取消',timeout:'仍在跟踪同一工单，可发送「状态」或「停止」'
 })
 const issueId=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
+function validProgressState(s){
+ const count=n=>Number.isSafeInteger(n)&&n>=0&&n<=80
+ return s&&typeof s==='object'&&Object.keys(s).length===4&&
+  count(s.tools)&&count(s.remaining)&&s.tools+s.remaining<=80&&
+  Array.isArray(s.seen)&&s.seen.length<=20&&s.seen.every(k=>typeof k==='string'&&Object.hasOwn(remoteLabels,k))&&
+  s.cursors&&typeof s.cursors==='object'&&!Array.isArray(s.cursors)&&Object.keys(s.cursors).length<=8&&
+  Object.entries(s.cursors).every(([id,n])=>issueId(id)&&(n===null||Number.isSafeInteger(n)&&n>=0))
+}
 export function clawStream(progress,role='claw',onIssue){
- const remote=['muse','dot','dot2','grok'].includes(role)
+ const remote=remoteRole(role)
  if(!remote&&role!=='claw')throw Error('invalid_role')
  const labels=remote?remoteLabels:clawLabels
  let pending
@@ -118,6 +137,11 @@ export function clawStream(progress,role='claw',onIssue){
    if(pending||Object.keys(data).length!==2||!issueId(data.issueId))throw Error('invalid_pending')
    pending=data.issueId
    onIssue?.(pending)
+   return
+  }
+  if(remote&&Object.hasOwn(data,'progressState')){
+   if(!pending||Object.keys(data).length!==1||!validProgressState(data.progressState))throw Error('invalid_checkpoint')
+   onIssue?.checkpoint?.(data.progressState)
    return
   }
   if(Object.hasOwn(data,'progress')){

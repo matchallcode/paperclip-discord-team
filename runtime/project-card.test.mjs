@@ -260,3 +260,61 @@ test('only a live authorized owner may pause the current project merge',async t=
  assert.equal(calls.length,1)
  assert.equal(h.stops.length,0)
 })
+
+test('card links verified replies, distinguishes receipts from heartbeats, and opens private handoff only for current owner',async t=>{
+ const h=setup(t),a=h.open()
+ const d=JSON.parse(h.db.prepare('select payload from team_discussion').get().payload)
+ const receipt=String(BigInt(1700000000123-1420070400000)<<22n)
+ d.reply={role:'codex',id:h.id(),body:'private_note'}
+ d.development={status:'executing'}
+ d.receipts={'native:codex:0':receipt}
+ const update=state=>h.db.prepare('update team_discussion set at=?,payload=?,state=?').run(1699999999000,JSON.stringify(d),state)
+ update('running')
+ await a.show(h.thread,h.initiator,true)
+ const card=h.sent[0]
+ assert.ok(card.content.includes('[引用 Codex](https://discord.com/channels/'+d.guild+'/'+h.thread+'/'+d.reply.id+')'))
+ assert.match(card.content,/执行者 · Codex/)
+ assert.match(card.content,/已交付 0 项/)
+ assert.doesNotMatch(card.content,/private_note|1700000000/)
+ d.sent={'native:codex':true}
+ d.development={status:'completed',result:{session:'11111111-aaaa-bbbb-cccc-111111111111',handoff:true}}
+ d.reply={role:'codex',id:'@everyone'}
+ update('done')
+ await a.refresh()
+ const result=h.edits.at(-1)
+ assert.match(result.content,/已交付 1 项 · 最近进度 <t:1700000000:R>/)
+ assert.doesNotMatch(result.content,/引用|@everyone|执行者/)
+ assert.ok(result.components.flatMap(r=>r.components).some(b=>b.label==='会话接手'))
+ await h.click(a,'handoff')
+ assert.match(h.acks.at(-1).content,/codex-desktop.command/)
+ assert.equal(h.acks.at(-1).ephemeral,true)
+ await h.click(a,'handoff',h.first,{userId:h.other})
+ assert.doesNotMatch(h.acks.at(-1).content,/command/)
+})
+
+test('remote waits do not become new progress on repeated polls and stopped tasks show only applicable recovery hints',async t=>{
+ const h=setup(t),a=h.open(),team=teamTask(h)
+ const d=team.task
+ delete d.ci
+ const call={role:'dot',issueId:'private_id',active:true,recoveries:1,lastProgressAt:1700000100000}
+ d.remoteCalls={sid:call}
+ team.save()
+ await a.show(h.thread,h.initiator,true)
+ assert.match(h.sent[0].content,/等待远端 · Dot/)
+ assert.match(h.sent[0].content,/最近进度 <t:1700000100:R>/)
+ assert.doesNotMatch(h.sent[0].content,/private_id/)
+ call.recoveries++
+ team.save()
+ await a.refresh()
+ assert.equal(h.edits.length,0)
+ d.qwen={checkpoint:{phase:'ready',history:'private_tool'}}
+ team.save()
+ h.db.prepare("update team_discussion set state='stopped' where message=?").run(team.id)
+ await a.refresh()
+ assert.match(h.edits.at(-1).content,/点名 Qwen4 发送「恢复」/)
+ assert.doesNotMatch(h.edits.at(-1).content,/等待远端|private_tool/)
+ d.qwen.checkpoint.phase='busy'
+ team.save()
+ await a.refresh()
+ assert.doesNotMatch(h.edits.at(-1).content,/发送「恢复」/)
+})

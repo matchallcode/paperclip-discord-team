@@ -38,6 +38,7 @@ export interface RecordedDiscordRestCall {
   interactionToken?: string;
   query?: {
     after?: string;
+    before?: string;
     limit?: number;
   };
   payload?: {
@@ -614,7 +615,7 @@ export class FakeDiscordPlatform implements DiscordApi {
   async listChannelMessages(
     role: BotRole,
     channelId: string,
-    options: { after?: string; limit?: number } = {}
+    options: { after?: string; before?: string; limit?: number } = {}
   ): Promise<DiscordMessage[]> {
     this.resolveVerifiedIdentity(role);
     this.restCalls.push({
@@ -622,7 +623,7 @@ export class FakeDiscordPlatform implements DiscordApi {
       operation: "listChannelMessages",
       botRole: role,
       channelId,
-      query: { after: options.after, limit: options.limit }
+      query: { after: options.after, before: options.before, limit: options.limit }
     });
 
     const fault = this.listMessagesFaults.get(channelId);
@@ -651,6 +652,7 @@ export class FakeDiscordPlatform implements DiscordApi {
       return list.slice(0, limit).reverse();
     }
 
+    if (options.before) list = list.filter(m => compareSnowflakes(m.id, options.before!) < 0);
     // Without `after`, Discord REST returns the most recent `limit` messages, newest-first.
     return list.slice(-limit).reverse();
   }

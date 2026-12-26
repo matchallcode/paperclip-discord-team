@@ -71,3 +71,18 @@ test('development threads never become cloud tool sessions after ordinary replie
   assert.deepEqual(tools,[])
  }
 })
+
+test('a project owner can address Muse after a native turn without forwarding private context or inheriting tool authority',async t=>{
+ const {h,send,calls,parentChannelId}=discussion(t)
+ const thread=(await send(parentChannelId,['codex'],'普通问题')).id
+ const data=JSON.parse(h.row(thread).payload)
+ data.local={alias:'demo',pin:'a'.repeat(64),role:'codex',ownerTools:true,prompt:'private-native'}
+ data.text='private-native'
+ h.db.prepare("update team_discussion set payload=?,state='done' where message=?").run(JSON.stringify(data),thread)
+ const r=await send(thread,['muse'],'只讨论，什么是队列？不委派')
+ assert.equal(r.data?.local,undefined)
+ assert.equal(r.data?.build,false)
+ assert.deepEqual(r.tools,[])
+ assert.equal(calls[0].r,'muse')
+ assert.doesNotMatch(calls[0].p,/private-native/)
+})

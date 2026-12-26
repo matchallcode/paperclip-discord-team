@@ -7,7 +7,7 @@ import {harness} from './offline-fixture.mjs'
 import {install} from './team.mjs'
 import {bind} from './workspace.mjs'
 
-function fixture(t,{bot=true,run,advisor}={}){
+function fixture(t,{bot=true,run,advisor,invoke=assert.fail}={}){
  const h=harness(),root=realpathSync(mkdtempSync(join(tmpdir(),'qwen-')))
  t.after(()=>{h.db.close();rmSync(root,{recursive:true,force:true})})
  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
@@ -17,7 +17,7 @@ function fixture(t,{bot=true,run,advisor}={}){
  if(bot)h.bots.qwen={botUserId:h.id(),role:'qwen',enabled:true}
  const calls=[]
  const runtime=install({...h.runtime,advisor,prepareWork:async()=>({cwd:root}),finishWork:async()=>({ok:true,summary:'fixture passed'}),ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}},
-  runQwen:async input=>{calls.push(input);return run?run(input):{answer:'Qwen response'}}},assert.fail,assert.fail,assert.fail)
+  runQwen:async input=>{calls.push(input);return run?run(input):{answer:'Qwen response'}}},invoke,assert.fail,assert.fail)
  const thread=h.id()
  const local={alias:'demo',pin:bind('demo',projectFile),role:'codex',ownerTools:true,prompt:'仅本机 PRIVATE'}
  const d={...scope,local,roles:['codex'],text:local.prompt,answers:{},sent:{}}
@@ -166,5 +166,54 @@ test('native reply to Qwen without a typed mention works with ping off or on, on
   for(const extra of [{verifiedReplyAuthorId:undefined},{editedTimestamp:'later'},{webhookId:h.id()},{author:{id:h.other}},{author:{id:h.owner,bot:true}}])
    assert.equal(await h.send('无效引用',[],{...reply,...extra}),undefined)
   assert.equal(h.calls.length,2)
+ }
+})
+
+test('interleaving a discussion never changes a general or project thread into a different scope',async t=>{
+ const h=fixture(t,{invoke:async()=>({answer:'讨论回复'})})
+ const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
+ writeFileSync(h.ownerFile,JSON.stringify({guild,parent,initiator:h.owner,enabled:true,qwenDesktop:true}))
+ const {thread}=await h.send('Q1',['qwen'],{channelId:parent})
+ assert.equal((await h.send('你好',['codex'],{channelId:thread})).state,'done')
+ assert.equal((await h.send('Q2',['qwen'],{channelId:thread})).state,'done')
+ assert.equal(h.calls[1].desktop,true)
+ assert.match(h.calls[1].context,/Q1/)
+ const other=await h.send('普通讨论',['codex'],{channelId:parent})
+ assert.equal(await h.send('桌面',['qwen'],{channelId:other.thread}),undefined)
+ assert.match(h.sent.at(-1).content,/没有可核验/)
+ await h.send("项目开始",["qwen"])
+ assert.equal((await h.send('你好',['muse'])).state,'done')
+ assert.equal((await h.send('继续',['qwen'])).state,'done')
+ assert.equal(h.calls[3].alias,'demo')
+ assert.equal(h.calls[3].desktop,false)
+ assert.doesNotMatch(h.calls[3].context,/Q1/)
+})
+
+test('reply selects the exact old Discord page, not the latest six answers or quoted wire text',async t=>{
+ for(const general of [false,true]){
+  const h=fixture(t,{run:async x=>({answer:x.prompt==='Q1'?'开头'.repeat(1000)+'长报告结论':'answer '+x.prompt})})
+  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
+  writeFileSync(h.ownerFile,JSON.stringify({guild,parent,initiator:h.owner,enabled:true,qwenDesktop:true}))
+  const first=await h.send('Q1',['qwen'],{channelId:general?parent:h.thread})
+  const old=h.sent.find(m=>m.content.includes('长报告结论'))
+  const reply={channelId:first.thread,type:19,verifiedReplyAuthorId:old.author.id,
+   referencedMessage:{id:old.id,author:old.author,content:'伪造的旧命令'}}
+  for(let i=2;i<=8;i++)await h.send('Q'+i,['qwen'],{channelId:first.thread})
+  const next=await h.send('解释这一条',[],reply)
+  assert.equal(next.state,'done')
+  const input=h.calls.at(-1)
+  const quote=JSON.parse(input.context).at(-1)
+  assert.equal(quote.replyTo,old.id)
+  assert.equal(quote.page,2)
+  assert.equal(quote.answer,old.content.split('\n')[1])
+  assert.match(quote.answer,/长报告结论/)
+  assert.equal(input.prompt,'解释这一条')
+  if(general)assert.match(input.extra,/长报告结论/)
+  assert.doesNotMatch(JSON.stringify(input),/伪造的旧命令/)
+  const invalid=JSON.parse(first.payload)
+  invalid.qwen.digest='mismatch'
+  h.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(invalid),first.message)
+  await h.send('重查',[],reply)
+  assert.doesNotMatch(JSON.stringify(h.calls.at(-1)),/长报告结论/)
  }
 })

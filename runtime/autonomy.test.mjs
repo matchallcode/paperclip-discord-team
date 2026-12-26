@@ -93,3 +93,28 @@ test('agent merge is opt-in, reviewer-bound, head-bound and revocable',()=>{
   assert.equal(agentApproval(d,file),false)
  }finally{rmSync(dir,{recursive:true})}
 })
+
+test('CI watch keeps the same live authorization and stops before reporting after a card update',async()=>{
+ const result={ok:true,head:'a'.repeat(40),number:12,url:'https://github.com/org/repo/pull/12'}
+ const d={repo:{repo:'org/repo'},development:{result},ci:{head:result.head,started:Date.now()},plan:{},models:{}}
+ let live=true
+ const valid=()=>live
+ const r=await supervise({d,message:'123',valid,save(){return {changes:1}},card(){live=false},notify:assert.fail,
+  async check(repo,n,h,ci,options){
+   assert.equal(options.valid,valid)
+   return {status:'passed',summary:'CI'}
+  }})
+ assert.equal(r,undefined)
+})
+
+test('a stopped project releases its CI wait without another poll',async()=>{
+ const result={ok:true,head:'a'.repeat(40),number:12,url:'https://github.com/org/repo/pull/12'}
+ const d={repo:{repo:'org/repo'},development:{result},ci:{head:result.head,started:Date.now()},plan:{},models:{}}
+ let live=true,polls=0,elapsed=0
+ const r=await supervise({d,message:'123',valid:()=>live,stopped:()=>!live,save(){},card(){},notify:assert.fail,
+  async check(){polls++;return {status:'pending',summary:'CI'}},
+  async sleep(ms){elapsed+=ms;live=false}})
+ assert.equal(r,undefined)
+ assert.equal(polls,1)
+ assert.equal(elapsed,1000)
+})

@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import time
 
+import rotate_logs
+
 
 def read(*args):
     try:
@@ -38,7 +40,7 @@ def snapshot(root):
     return dict(time=int(time.time()), bridgePid=pid,
                 bridgeRssBytes=int(rss)*1024 if rss.isdigit() else None,
                 diskAvailableBytes=free, diskBelow40GiB=free<40*(1<<30),
-                allocatedBytes=sizes)
+                allocatedBytes=sizes,serverLogs=rotate_logs.usage(root))
 
 
 if __name__=='__main__':

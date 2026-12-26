@@ -221,9 +221,11 @@ class SuiteFailure(Stop):
 
 
 DEFAULT_TIMEOUT=1800
+# The recursive-run summary wraps the actual script error. Keep all other
+# package-manager failures and independent environment evidence blocking.
 _ENV_FAILURE=re.compile(
     r'ENOSPC|EACCES|EPERM|ECONN|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EADDRINUSE|'
-    r'Xcode license|linking with |ERR_PNPM_|MODULE_NOT_FOUND|ModuleNotFoundError|cannot find (?:module|package)|'
+    r'Xcode license|linking with |ERR_PNPM_(?!RECURSIVE_RUN_FIRST_FAIL\b)|MODULE_NOT_FOUND|ModuleNotFoundError|cannot find (?:module|package)|'
     r'permission denied|operation not permitted|no space left|command not found|'
     r'no such file or directory|out of memory|could not resolve host|sandbox_init',
     re.I)

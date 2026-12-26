@@ -77,6 +77,17 @@ fs.writeFileSync('input','test')
         self.assertEqual(str(info),'suite_2_failed')
         self.assertEqual(info.diagnostic,'suite_2_failed exit 1: TS2345, AssertionError; entry.ts:23, check.py:51')
 
+    def test_pnpm_wrapper_preserves_compiler_and_test_evidence(self):
+        summary=b'\n ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL project: script failed'
+        for tag in (b'TS2345', b'AssertionError'):
+            output=b'entry.ts(7,3): '+tag+b': secret'+summary
+            info=suite._failure(self.source,1,1,output,{'entry.ts'},False)
+            self.assertTrue(info.repairable)
+            self.assertEqual(info.diagnostic,'suite_1_failed exit 1: '+tag.decode()+'; entry.ts:7')
+        for output in (summary,b'TS2345 ENOSPC'+summary,b'TS2345 ERR_PNPM_FETCH_404'+summary,
+                       b'TS2345 ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL_X'):
+            self.assertFalse(suite._failure(self.source,1,1,output,(),False).repairable)
+
     def test_environment_and_unknown_failures_do_not_schedule_repairs(self):
         for output in (b'FAIL ENOSPC', b'AssertionError: EACCES', b'FAILED ModuleNotFoundError',
                        b'FAIL operation not permitted', b'command not found', b'unknown'):

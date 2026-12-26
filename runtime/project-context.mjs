@@ -1,3 +1,4 @@
+import {replyPart} from './reply-reference.mjs'
 import {skipWired} from './task-policy.mjs'
 // Use the existing discussion ledger. A project identity includes its directory
 // binding and initiating owner. Never recycle a task ID, vote or approval.
@@ -8,24 +9,32 @@ import {Routes} from 'discord-api-types/v10'
 import {redactText,computeOriginMarker} from './build/redaction.js'
 export function locate(db,{guild,parent,initiator},target){
  if(!target?.alias||!target.pin)return
- const rows=db.prepare(`select message,thread,state,payload from team_discussion
-   where json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=?
+ // Project only display fields. A single completed job may contain whole
+ // reviews, attachments and checkpoints which do not belong in this view.
+ const scope=`json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=?
    and json_extract(payload,'$.initiator')=?
    and coalesce(json_extract(payload,'$.local.alias'),json_extract(payload,'$.target.alias'),json_extract(payload,'$.repo.alias'))=?
-   and coalesce(json_extract(payload,'$.local.pin'),json_extract(payload,'$.target.pin'),json_extract(payload,'$.repo.pin'))=?
-   order by at desc,rowid desc limit 12`).all(guild,parent,initiator,target.alias,target.pin)
+   and coalesce(json_extract(payload,'$.local.pin'),json_extract(payload,'$.target.pin'),json_extract(payload,'$.repo.pin'))=?`
+ const args=[guild,parent,initiator,target.alias,target.pin]
+ const rows=db.prepare(`select message,thread,state,
+   json_extract(payload,'$.local.role') role,json_extract(payload,'$.local.ownerTools') tools,
+   json_extract(payload,'$.local.githubReview') review,json_extract(payload,'$.development.result.session') sid,
+   json_extract(payload,'$.development.result.number') pr,json_extract(payload,'$.development.result.head') head,
+   json_extract(payload,'$.merge.status') merged,substr(json_extract(payload,'$.text'),1,170) brief,
+   substr(json_extract(payload,'$.plan.proposal'),1,90) proposal,substr(json_extract(payload,'$.ci.summary'),1,80) ci,
+   substr(json_extract(payload,'$.adaptive.reason'),1,320) reason from team_discussion
+   where ${scope} order by at desc,rowid desc limit 12`).all(...args)
  if(!rows.length)return
  const thread=rows[0].thread||rows[0].message
  const recent=rows.filter(row=>row.thread===thread||row.message===thread)
  const history=[],sessions={}
  for(const row of recent){
-  const d=JSON.parse(row.payload),r=d.development?.result
-  if(d.local&&!!d.local.ownerTools===!!target.ownerTools&&row.state==='done'&&r?.session&&!d.local.githubReview&&!sessions[d.local.role])
-    sessions[d.local.role]=r.session
-  const pr=Number.isSafeInteger(r?.number)?' PR #'+r.number:''
-  const head=/^[0-9a-f]{40}$/.test(r?.head)?' '+r.head.slice(0,12):''
-  const note=(d.merge?.status==='merged'?'已合并':d.merge?.status==='pending'?'等待合并确认':row.state)+pr+head
-  history.push([note,d.text?.slice(0,170),d.plan?.proposal?.slice(0,90),d.ci?.summary?.slice(0,80),d.adaptive?.reason].filter(Boolean).join(' · '))
+  if(row.role&&!!row.tools===!!target.ownerTools&&row.state==='done'&&row.sid&&!row.review&&!sessions[row.role])
+    sessions[row.role]=row.sid
+  const pr=Number.isSafeInteger(row.pr)?' PR #'+row.pr:''
+  const head=/^[0-9a-f]{40}$/.test(row.head)?' '+row.head.slice(0,12):''
+  const note=(row.merged==='merged'?'已合并':row.merged==='pending'?'等待合并确认':row.state)+pr+head
+  history.push([note,row.brief,row.proposal,row.ci,row.reason].filter(Boolean).join(' · '))
  }
  // Other roles may have filled the recent history. Restore by project and
  // role even if the last native turn is older than the display window.
@@ -43,7 +52,11 @@ export function locate(db,{guild,parent,initiator},target){
  }
  const context=redactText(history.slice(0,4).reverse().join('\n')).text.slice(-1100)
  const memory=memoryFor(db,memoryKey(thread,{guild,parent,initiator},target))
- return {thread,context,sessions,...(memory?{memory}:{}),running:recent.some(x=>x.state==='running'),busy:recent.some(x=>['pending','running'].includes(x.state))}
+ // A long-running job can be older than the display window.
+ const active=rows.length===12?db.prepare(`SELECT state FROM team_discussion
+   WHERE (state='running' OR state='pending') AND (thread=? OR message=?) AND ${scope}
+   GROUP BY state`).all(thread,thread,...args):recent
+ return {thread,context,sessions,...(memory?{memory}:{}),running:active.some(x=>x.state==='running'),busy:active.some(x=>['pending','running'].includes(x.state))}
 }
 
 // Keep a snapshot of delivered owner turns in the existing discussion ledger.
@@ -110,7 +123,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
    and json_extract(payload,'$.target.multi')=1`
  const peer=local.role==='codex'?'antigravity':'codex'
  // Explicit links to older owner tasks can recover them outside the window.
- const linked=local.prompt?.match(/(?<!\d)\d{17,20}(?!\d)/g)?.at(-1)??''
+ const linked=d.reply?.message??local.prompt?.match(/(?<!\d)\d{17,20}(?!\d)/g)?.at(-1)??''
  const history=teamOnly?db.prepare(`select rowid as rid,message ${team}
     order by at desc,rowid desc limit 2`).all(...args).reverse():db.prepare(`with
     recent as (select rowid as rid ${native} order by at desc,rowid desc limit 12),
@@ -139,7 +152,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
   }
  }
  const turns=[],wire=new Map(),offline=new Set()
- let missing=0,peerSession
+ let missing=0,peerSession,quote
  const receiptIds=(h,key)=>Object.keys(h.receipts||{}).filter(k=>k.startsWith(key+':'))
    .map((_,i)=>h.receipts[key+':'+i])
  async function fetchAnswer(role,bot,message,receipts,key){
@@ -155,6 +168,10 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
   const h=JSON.parse(payload)
   if(h.guild!==guild||h.parent!==parent||h.initiator!==initiator)continue
   if(wired&&skipWired([h.text,...(additions.get(message)||[])].join(' ')))continue
+  const reference=(role,key,body)=>{
+   if(!teamOnly&&d.reply?.message===message)
+    quote=replyPart({reply:d.reply,message,thread,h,key,role,body,config,names,id})||quote
+  }
   if(!h.local){
    // Only share public, attributed replies on the same binding. Never
    // copy internal candidate evidence, instructions, tool logs or ballots.
@@ -162,6 +179,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
    if(!snowflake(message)||!bound(h.target)||typeof h.text!=='string')continue
    if(h.qwen){
     const answer=!teamOnly&&qwenAnswer(h,config,id)
+    if(answer)reference('qwen','1:qwen',answer)
     if(answer)turns.push({message,role:'qwen',request:clean(h.text),answer})
     continue
    }
@@ -197,6 +215,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
       await fetchAnswer(role,bot,message,receipts,key)
     if(stopped())return
     if(!answer){missing++;continue}
+    reference(role,key,answer)
     turns.push({message,role,request:clean(h.text),answer,receipts})
    }
    continue
@@ -224,12 +243,14 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
    }
   }
   if(!answer){missing++;continue}
+  reference(role,key,answer)
   if(role!==local.role)peerSession=r.session
   turns.push({message,role,request:clean([h.text,...(additions.get(message)||[])].join('\n追加：')),answer:clean(answer)})
  }
  const through=turns.at(-1)?.message,count=turns.length
  const note=!teamOnly&&memoryFor(db,memoryKey(thread,d,local))
  if(note)turns.push({role:'project-memory',answer:note})
+ if(quote)turns.push(quote)
  if(turns.length||missing)return {...(peerSession?{peerSession}:{}),through,text:turns.length?JSON.stringify(turns):undefined,count,missing}
 }
 
@@ -319,4 +340,34 @@ export async function rememberProject({db,advisor,row,config,id}){
    DO UPDATE SET message=excluded.message,rid=excluded.rid,summary=excluded.summary
    WHERE excluded.rid>team_project_memory.rid`).run(scope,row.message,source.rid,clean(note.text.trim()).slice(0,600))
  db.exec('DELETE FROM team_project_memory WHERE scope IN (SELECT scope FROM team_project_memory ORDER BY rid DESC LIMIT -1 OFFSET 256)')
+}
+
+
+export async function qwenContext(opts){
+ const {db,d,thread,config,names,id}=opts
+ let turns=[],quote
+ if(d.target){
+  const prior=await peerContext({...opts,wired:true})
+  turns=JSON.parse(prior?.text||'[]')
+  if(turns.at(-1)?.replyTo)quote=turns.pop()
+ }else{
+  const recent=db.prepare(`select message,payload from team_discussion where thread=?
+    and state='done' and json_extract(payload,'$.qwen.general')=1
+    and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.guild')=?
+    and json_extract(payload,'$.parent')=? and json_extract(payload,'$.qwen.bot')=?
+    order by message=? desc,at desc,rowid desc limit 6`)
+   .all(thread,d.initiator,d.guild,d.parent,d.qwen.bot,d.reply?.message||'')
+  for(const {message,payload} of recent.reverse()){
+   const h=JSON.parse(payload)
+   const answer=qwenAnswer(h,config,id)
+   if(!answer||h.local||h.target||h.repo)continue
+   if(message===d.reply?.message){
+    quote=replyPart({reply:d.reply,message,thread,h,key:'1:qwen',role:'qwen',body:answer,config,names,id})
+   }else turns.push({role:'qwen',request:h.text,answer})
+  }
+ }
+ const history=turns.filter(turn=>!d.reply||turn.message!==d.reply.message).slice(quote?-5:-6)
+  .map(turn=>({role:turn.role,request:turn.request?.slice(0,400),answer:turn.answer.slice(0,1450)}))
+ if(quote)history.push(quote)
+ return {context:JSON.stringify(history),quote}
 }

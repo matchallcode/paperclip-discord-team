@@ -74,3 +74,56 @@ test('all cloud adapters bind the ID synchronously and keep it on timeout or HTT
    assert.throws(()=>clawStream(null,role).write(JSON.stringify({error})+'\n'))
  }
 })
+
+test('only scoped, bounded progress metadata may reach durable state',async()=>{
+ const saved=[],labels=[],onIssue=()=>{}
+ onIssue.checkpoint=s=>saved.push(s)
+ const state={remaining:78,tools:2,cursors:{[issueId]:18},seen:['slow_worker']}
+ const stream=()=>clawStream(l=>labels.push(l),'muse',onIssue)
+ const pending=JSON.stringify({pending:true,issueId})+'\n'
+ const frame=p=>JSON.stringify({progressState:p})+'\n'
+ assert.throws(()=>stream().write(frame(state)))
+ for(const invalid of [{tools:82},{cursors:{raw:18}},{seen:['private']},{raw:'private'}]){
+  assert.throws(()=>stream().write(pending+frame({...state,...invalid})))
+ }
+ const s=stream()
+ s.write(pending+frame(state)+'{"error":"muse_pending_timeout"}\n')
+ await s.finish()
+ assert.deepEqual(saved,[state])
+ assert.deepEqual(labels,[])
+})
+
+test('long cloud timelines edit one rolling Discord message with relative time',async()=>{
+ const {timeline}=await import('./live.mjs')
+ const cards=[]
+ const push=timeline({
+  async postMessage(r,t,{content}){cards.push(content);return {id:cards.length}},
+  async editMessage(r,t,id,{content}){cards[id-1]=content}
+ },'dot2','thread','Dot 2',()=>false)
+ for(let i=0;i<40;i++)await push('step '+i)
+ assert.match(cards[0],/<t:\d+:R>/)
+ await push('finished',true)
+ assert.equal(cards.length,1)
+ assert.match(cards[0],/40 · step 39\n41 · finished/)
+ assert.doesNotMatch(cards[0],/<t:|step 0/)
+})
+
+test('restarting a remote follow edits its existing card with original start and labels',async()=>{
+ const {timeline}=await import('./live.mjs')
+ const messages=[],id='123456789012345678'
+ let saved
+ const discord={
+  async postMessage(r,t,{content}){messages.push(content);return {id}},
+  async editMessage(r,t,mid,{content}){assert.equal(mid,id);messages[0]=content}
+ }
+ const open=()=>timeline(discord,'muse','thread','Muse',()=>false,{saved,commit:s=>{saved=structuredClone(s)}})
+ await open()('已关联远端任务')
+ assert.equal(saved?.mid,id)
+ saved.start=1234567890
+ const resumed=open()
+ await resumed('远端运行中')
+ assert.match(messages[0],/<t:1234567890:R>/)
+ await resumed('已收到回复',true)
+ assert.equal(messages.length,1)
+ assert.match(messages[0],/1 · 已关联远端任务\n2 · 远端运行中\n3 · 已收到回复/)
+})

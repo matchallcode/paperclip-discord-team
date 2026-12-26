@@ -1,20 +1,42 @@
-"""Run before Paperclip starts. Archive only an idle, private server.log.
+"""Archive idle private Paperclip logs before startup or after a rotation.
 
 Use --apply to enable changes. Existing archives are never pruned. Startup
 must serialize this command and the server start under the same launcher.
 """
 from pathlib import Path
+from itertools import islice
 import argparse
 import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 
 THRESHOLD=16*1024*1024
+LOG_BUDGET=128*1024*1024
+SEGMENT=re.compile(r'server\.log\.[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[0-9]+',re.I)
+
+
+def usage(root):
+    total=0
+    count=0
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name!='server.log' and not entry.name.startswith('server.log.'):
+                continue
+            try:
+                info=entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid():
+                total+=info.st_blocks*512
+                count+=1
+    return dict(files=count,allocatedBytes=total,budgetBytes=LOG_BUDGET,
+                overBudget=total>=LOG_BUDGET)
 
 
 def idle(path):
@@ -40,11 +62,15 @@ def identity(path):
     return s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns
 
 
-def rotate(root,apply=False):
+def rotate(root,apply=False,closed=None):
     parent=root.lstat()
     if (root.resolve()!=root or parent.st_uid!=os.getuid() or parent.st_mode & 0o022):
         return 'unsafe'
     path=root/'server.log'
+    if closed is not None:
+        if closed.parent!=root or not SEGMENT.fullmatch(closed.name):
+            return 'unsafe'
+        path=closed
     try:
         original=identity(path)
     except FileNotFoundError:
@@ -52,7 +78,7 @@ def rotate(root,apply=False):
     if not original:
         return 'unsafe'
     size=original[2]
-    if size<=THRESHOLD:
+    if size<=THRESHOLD and closed is None:
         return 'small'
     if not idle(path):
         return 'busy_or_unknown'
@@ -94,8 +120,17 @@ def rotate(root,apply=False):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--apply',action='store_true')
+    parser.add_argument('--closed',type=Path,help='previous segment from rotatelogs')
+    args=parser.parse_args()
+    root=Path(__file__).resolve().parent
     try:
-        result=rotate(Path(__file__).resolve().parent,parser.parse_args().apply)
+        result=rotate(root,args.apply,args.closed)
+        # On restart the last segment never got a post-rotate callback.
+        # Bound startup work and retain every unverified or busy file.
+        if args.apply and args.closed is None:
+            pending=(p for p in root.glob('server.log.*') if SEGMENT.fullmatch(p.name))
+            for path in islice(pending,4):
+                rotate(root,True,path)
+        print(json.dumps(dict(rotation=result,serverLogs=usage(root))))
     except (OSError,EOFError):
-        result='io_error'
-    print(json.dumps(dict(rotation=result)))
+        print(json.dumps(dict(rotation='io_error')))

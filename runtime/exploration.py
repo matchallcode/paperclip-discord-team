@@ -42,9 +42,13 @@ def _terms(brief):
     }))[:20]
 
 
-def _files(cwd, base):
+def _files(cwd, base, *, extra=None, only=None):
     files = {}
-    for item in _git(cwd, 'ls-tree', '-rlz', base).split(b'\0'):
+    if only is not None and not only:
+        return files
+    # Query only changed names on the old tree when the path list fits argv.
+    paths = sorted(only) if only and sum(len(p.encode())+1 for p in only)<=64000 else []
+    for item in _git(cwd, '--literal-pathspecs', 'ls-tree', '-rlz', base, '--', *paths).split(b'\0'):
         if not item:
             continue
         meta, raw = item.split(b'\t', 1)
@@ -52,6 +56,11 @@ def _files(cwd, base):
         if mode not in (b'100644', b'100755') or kind != b'blob' or not size.isdigit():
             continue
         path = raw.decode('utf-8', errors='replace')
+        if only is not None and path not in only:
+            continue
+        if extra and extra(path):
+            files[path] = (oid, int(size))
+            continue
         if not _safe(path) or len(path)>220 or not re.fullmatch(r'(?:[\w-][\w.-]*/)*[\w-][\w.-]*',path):
             continue
         if PurePosixPath(path).name not in MANIFESTS:
@@ -69,9 +78,15 @@ def _hits(cwd, base, paths, terms):
     if not terms:
         return set()
     hits = set()
-    for start in range(0,min(12000,len(paths)),600):
-        cmd = _cmd(cwd, 'grep', '--no-textconv', '--no-recurse-submodules', '--threads=1',
-                   '-IilzF', '-f', '-', base, '--', *paths[start:start+600])
+    start = 0
+    while start < min(12000,len(paths)):
+        # macOS limits argv in bytes, including multibyte route names.
+        end = min(start+600,12000,len(paths))
+        while end-start>1 and sum(len(p.encode())+1 for p in paths[start:end])>64000:
+            end = start+(end-start)//2
+        cmd = _cmd(cwd, '--literal-pathspecs', 'grep', '--no-textconv', '--no-recurse-submodules', '--threads=1',
+                   '-IilzF', '-f', '-', base, '--', *paths[start:end])
+        start = end
         try:
             found = subprocess.run(cmd,input='\n'.join(terms).encode(),cwd='/',env=LOCAL_ENV,
                                    stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=4)

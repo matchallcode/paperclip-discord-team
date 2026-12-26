@@ -23,10 +23,11 @@ function fixture() {
     if(route.includes('/status?')) return data.stats
     if(route.endsWith('/runs/45')) return run
     if(route.includes('/jobs?')) return {total_count:1,jobs:[{run_id:45,head_sha:sha,id:9,conclusion:'failure'}]}
-    if(route.endsWith('/jobs/9/logs')) return data.log
+    if(route.endsWith('/jobs/9/logs')) { data.onLog?.(); return data.log }
     throw Error(route)
   }
-  data.poll=()=>checkCI(repo,10,sha,data.state,{api,now:()=>data.time,save(){data.saved=structuredClone(data.state)}})
+  data.poll=(options={})=>checkCI(repo,10,sha,data.state,{api,now:()=>data.time,valid:()=>true,
+    save(){data.saved=structuredClone(data.state);return {changes:1}},...options})
   return data
 }
 
@@ -88,4 +89,33 @@ test('changed head, fork, external failure never rerun',async()=>{
   f.pull.head.sha='b'.repeat(40)
   assert.equal((await f.poll()).status,'blocked')
   assert.equal(f.posts.length,0)
+})
+
+test('a stop during log collection, a lost database lease or a revoked policy prevents a CI rerun',async()=>{
+  for(const when of ['log','no-row','no-receipt','revoked']){
+    const f=fixture()
+    f.run.conclusion='failure'
+    let active=true
+    if(when==='log') f.onLog=()=>{active=false}
+    const answer=await f.poll({valid:()=>active,async save(){
+      f.saved=structuredClone(f.state)
+      if(when==='revoked') active=false
+      if(when!=='no-receipt') return {changes:when==='no-row'?0:1}
+    }})
+    assert.deepEqual(f.posts,[],when)
+    assert.equal(answer.status,'blocked',when)
+    if(when==='log') assert.equal(f.saved,undefined)
+  }
+})
+
+test('a late infrastructure failure cannot initiate a rerun past the CI deadline',async()=>{
+  const f=fixture()
+  f.run.status='queued'
+  assert.equal((await f.poll()).status,'pending')
+  f.run.status='completed'
+  f.run.conclusion='failure'
+  f.time+=91*60_000
+  assert.equal((await f.poll()).status,'blocked')
+  assert.deepEqual(f.posts,[])
+  assert.equal(f.saved,undefined)
 })

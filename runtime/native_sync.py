@@ -66,17 +66,37 @@ def _reference(path,role):
             'Check project attachment paths and SHA-256 before reading. Do not publish private content.')
 
 
+def _snapshot_digest(path,prefix=b''):
+    """Bound temporary memory even for years of linked project history."""
+    digest=hashlib.sha256(prefix)
+    with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as stream:
+        st=os.fstat(stream.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_nlink!=1:
+            raise PermissionError('private_snapshot')
+        for block in iter(lambda:stream.read(128*1024),b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _store_snapshot(path,body):
+    hasher=hashlib.sha256()
+    for start in range(0,len(body),32768):
+        hasher.update(body[start:start+32768].encode())
+    digest=hasher.hexdigest()
+    if not path.exists() or _snapshot_digest(path)!=digest:
+        _save(path.parent,path.name,body)
+    return digest
+
+
 def _refresh(target,cwd,sessions,tag,role):
     path=target/(tag+'-'+role+'.jsonl')
-    records=native_history.read(cwd,role,sessions[role])
-    body=''.join(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n' for row in records)
+    body=''.join(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n'
+                 for row in native_history.read(cwd,role,sessions[role]))
     from native_attachments import merge
     body=merge(path,body)
     invalid=sum(1 for line in body.split('\n') if line and '"status"' in line
                 for item in json.loads(line).get('attachments',[]) if item.get('status') in ('unavailable','changed'))
-    digest=hashlib.sha256(body.encode()).hexdigest()
-    if not path.exists() or path.read_bytes()!=body.encode():
-        _save(target,path.name,body)
+    digest=_store_snapshot(path,body)
     return path,digest,bool(body),invalid
 
 
@@ -124,10 +144,8 @@ def _discord_snapshot(scope,pair,role):
     target=_directory(ROOT,thread)
     path=target/(tag+'-'+role+'-discord.jsonl')
     body=''.join(records)
-    if path.exists():
-        private(path,stat.S_ISREG)
-        if path.read_bytes()!=body.encode():_save(target,path.name,body)
-    elif body:_save(target,path.name,body)
+    if body or path.exists():
+        _store_snapshot(path,body)
     return path if body else None
 
 
@@ -135,7 +153,7 @@ def _offer(target,cwd,sid,path,digest,delivery=None):
     reference=_reference(path,'Antigravity')
     if delivery:
         reference+='\n'+_reference(delivery,'Antigravity Discord')
-        digest=hashlib.sha256(digest.encode()+delivery.read_bytes()).hexdigest()
+        digest=_snapshot_digest(delivery,digest.encode())
     from native_writeback import inject
     ack=path.with_suffix('.offer')
     if ack.exists():

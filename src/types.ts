@@ -705,7 +705,7 @@ export interface DiscordApi {
   listChannelMessages(
     role: BotRole,
     channelId: string,
-    options?: { after?: string; limit?: number }
+    options?: { after?: string; before?: string; limit?: number }
   ): Promise<DiscordMessage[]>;
   respondToInteraction(
     role: BotRole,
