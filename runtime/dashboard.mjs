@@ -124,6 +124,16 @@ export function dashboard({db,text,owner,thread,parent}){
    continue
   }
   lines.push(title)
+  if(row.state==='running'){
+   for(const call of Object.values(d.remoteCalls||{})){
+    if(!call?.active||!Object.hasOwn(names,call.role))continue
+    const phase=call.issueId?'已绑定原工单':call.recoveries?'核对原工单':'等待工单回执'
+    lines.push(names[call.role]+' · '+phase+(call.recoveries?' · 续查中':'')+' · 可发送「停止」')
+   }
+  }else if(d.adaptive?.status==='paused'&&d.adaptive.jobs?.some(j=>
+    ['muse','dot','dot2','grok'].includes(j.role)&&!d.sent?.[j.key]&&d.adaptive.calls?.[j.key])){
+   lines.push('远端任务待核对 · 发送「继续跟踪」仅查原工单')
+  }
   if(action==='tests')lines.push(...tests(d.moduleReview))
   else if(action==='diff')lines.push(...diff(d))
   else if(action==='handoff')lines.push(...handoff(row,d))

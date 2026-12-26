@@ -10,7 +10,7 @@ import {install} from './team.mjs'
 import {clawStream} from './live.mjs'
 import {bind} from './workspace.mjs'
 
-function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',reply}={}){
+function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',reply,review}={}){
  const h=harness(),root=realpathSync(mkdtempSync(join(tmpdir(),'pdt-grok-')))
  t.after(()=>{h.db.close();rmSync(root,{recursive:true,force:true})})
  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
@@ -29,6 +29,7 @@ function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',r
   return {answer,confirmed:choice}
  }
  const inspect=async q=>{ops.push(q)
+  if(review)return review(q)
   if(q.op==='grok-permission')return {ok:true,scope:(revoked?'b':'a').repeat(64)}
   return q.op==='grok-pr'?{ok:true,scope:'a'.repeat(64),brief:'.'.repeat(3100)+'last-change'}:{ok:true,baseSha:'a'.repeat(40),outline}}
  const router=install({...h.runtime,ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},
@@ -169,4 +170,69 @@ test('revocation between loading a PR and taking the worker slot prevents delive
  await send('审查 PR #604',native())
  assert.deepEqual(ops.map(q=>q.op),['grok-pr','grok-permission'])
  assert.deepEqual(calls,[])
+})
+
+const pinned={ok:true,repo:'org/demo',number:604,head:'a'.repeat(40),base:'b'.repeat(40),count:2}
+const evidence=q=>{
+ if(q.op==='review-pin')return pinned
+ if(q.op==='review-local')return {...pinned,answer:'local-review-only'}
+ if(q.op==='grok-permission')return {ok:true,scope:'c'.repeat(64)}
+ if(q.op==='grok-pr')return {...pinned,scope:'c'.repeat(64),brief:'checked-grok-diff'}
+ throw Error(q.op)
+}
+
+test('joint owner reviews fetch the same PR independently in the original thread',async t=>{
+ const {send,native,calls,ops}=fixture(t,{review:evidence})
+ const thread=native()
+ const row=await send('一起审查 PR #604',thread,['grok','codex','antigravity'])
+ assert.equal(row.state,'done')
+ assert.equal(row.thread,thread)
+ assert.equal(row.d.projectConsult.snapshot.head,pinned.head)
+ assert.equal(row.d.build,false)
+ assert.equal(ops.filter(o=>o.op==='review-local'&&o.expected.base===pinned.base).length,2)
+ assert.equal(ops.filter(o=>o.op==='review-pin').length,2)
+ assert.equal(calls.length,1)
+ assert.match(calls[0].text,/checked-grok-diff/)
+ assert.doesNotMatch(calls[0].text,/PRIVATE_PROMPT|local-review-only/)
+ assert.equal(calls[0].cloud,false)
+ assert.equal(Object.keys(row.d.sent).length,3)
+})
+
+test('both local reviewers can review latest without cloud dispatch',async t=>{
+ const {send,native,calls,ops}=fixture(t,{review:evidence})
+ const row=await send('审查 demo 最新 PR',native(),['codex','antigravity'])
+ assert.equal(row.state,'done')
+ assert.deepEqual(ops.map(x=>x.number),[null,604,604,604])
+ assert.equal(calls.length,0)
+})
+
+test('revision change or missing cloud evidence never counts as a completed team review',async t=>{
+ for(const change of ['grok-pr','review-pin']){
+  let n=0
+  const {send,native,calls,h}=fixture(t,{review:q=>q.op===change&&(change==='grok-pr'||n++)?{...evidence(q),head:'d'.repeat(40)}:evidence(q)})
+  const row=await send('审查 PR #604',native(),['grok','codex'])
+  assert.equal(row.state,'attention')
+  if(change==='grok-pr')assert.equal(calls.length,0)
+  assert.ok(!h.sent.some(m=>m.content.includes('审查收齐')))
+ }
+})
+
+test('plain continue retains the first requirement even beyond 850 characters',async t=>{
+ const {send,calls}=fixture(t)
+ const row=await send('保持旧客户端兼容。'+'文'.repeat(920)+'请只讨论，不委派')
+ assert.ok(row)
+ const next=await send('继续',row.thread,[])
+ assert.match(next.d.text,/保持旧客户端兼容/)
+ assert.match(calls.at(-1).text,/保持旧客户端兼容/)
+})
+
+test('private local review reports are never inherited by another cloud role',async t=>{
+ const {send,native,calls}=fixture(t,{review:evidence})
+ const thread=native()
+ const first=await send('审查 PR #604',thread,['grok','codex'])
+ assert.equal(first.state,'done')
+ const next=await send('讨论一下产品方向，不委派',thread,['dot'])
+ assert.equal(next.state,'done')
+ assert.equal(calls.at(-1).r,'dot')
+ assert.doesNotMatch(calls.at(-1).text,/local-review-only|checked-grok-diff/)
 })

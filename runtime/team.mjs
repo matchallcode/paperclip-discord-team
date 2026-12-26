@@ -1,3 +1,5 @@
+import {jointReview,reviewRef} from './joint-review.mjs'
+import {followRemote,remoteRole,restoreCalls,recoverable} from './remote-follow.mjs'
 import {grokContext} from './grok-context.mjs'
 import {steering} from './steer.mjs'
 import {parallelRequest,parallelRead} from './parallel.mjs'
@@ -35,13 +37,13 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2',grok:'Grok'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false,stopped,notify){
+function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false,stopped,notify,issueId,onIssue){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',grok:'grok',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
   const p=spawn('/opt/homebrew/bin/python3',['-B',path],{env:{PDT_REMOTE_CONTROL:'1',PATH:process.env.PATH,HOME:process.env.HOME,LANG:'en_US.UTF-8',SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN},stdio:['pipe','pipe','ignore','pipe'],timeout:1250000})
   let out='',invalid=false
-  const stream=['claw','muse','dot','dot2','grok'].includes(role)?clawStream(progress,role):null
+  const stream=['claw','muse','dot','dot2','grok'].includes(role)?clawStream(progress,role,onIssue):null
   if(stream)watchRemote(p,stopped,notify)
   p.stdout.setEncoding('utf8').on('data',chunk=>{
    try{
@@ -56,7 +58,7 @@ function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ow
    if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
    if(stream)return resolve(await stream.finish())
    resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
-  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,ownerCloud,...(role==='claw'&&publicReview?{publicReview}:{})}))
+  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,ownerCloud,...(recoverOnly&&issueId?{issueId}:{}),...(role==='claw'&&publicReview?{publicReview}:{})}))
  })
 }
 import {parse} from './intent.mjs'
@@ -244,14 +246,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const auto=d.autonomy?.enabled===true
   const refresh=phase=>auto&&!stopped()?updateCard({d,discord,t,phase,save:()=>save(row)}):Promise.resolve()
   const validConsult=()=>!d.projectConsult||(
-   !d.build&&!d.repo&&!d.gitTarget&&!d.local&&!d.development&&d.roles.includes('grok')&&
+   !d.build&&!d.repo&&!d.gitTarget&&!d.local&&!d.development&&(d.roles.includes('grok')||d.projectConsult.teamReview)&&
    d.target?.multi&&nativeOwner(d,'codex',runtime.ownerFile)&&bind(d.target.alias,runtime.projectFile)===d.target.pin)
   const history=d.projectConsult?'':db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
    const h=JSON.parse(x.payload)
-   if(h.local)return ''
+   if(h.local||h.projectConsult?.lookup)return ''
    return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
   }).join('\n').slice(-1500)
   const session=key=>id(row.message+':'+key)
+  if(row.recovering)restoreCalls(d,session)
   const notify=async text=>{
    if(stopped())return
    if(!text||redactText(text).redacted)throw Error('unsafe_notice')
@@ -275,7 +278,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    d.linkAttempted=true;save(row)
    await send('paperclip',parent,'项目续接 · https://discord.com/channels/'+guildId+'/'+t+'/'+Object.values(d.notices)[0]).catch(()=>{})
   }
-  if(!d.ack&&!d.local){
+  if(!d.ack&&!d.local&&!d.projectConsult?.teamReview){
    d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
    save(row)
   }
@@ -289,7 +292,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
     await feeds.get(r)('正在请求成员回复')
    }
-   const res=await enqueue('agent:'+r,async()=>{
+   // Real Paperclip issues have isolated receipts. Let the upstream runner
+   // schedule them; a long poll must not own a global lock on this agent.
+   const lane='agent:'+r+(remoteRole(r)?':'+sid:'')
+   const res=await enqueue(lane,async()=>{
     if(stopped())return {error:'stopped'}
     if(!validConsult())return {error:'project_changed'}
     if(d.projectConsult?.lookup){
@@ -300,18 +306,22 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      if(!current?.ok||current.scope!==expected||stopped()||!validConsult())return {error:'project_changed'}
     }
     if(d.adaptive){
-     const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
+     const discuss=d.adaptive.status==='running'&&(Date.now()-d.adaptive.startedAt<45*60*1000||d.remoteCalls?.[sid]?.role===r)
      const review=(d.plan?.exportName||d.repo?.multi)&&d.adaptive.status==='consensus'&&
        ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
-    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true,
-      !!(!d.projectConsult?.lookup&&d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r)),()=>get(row.message)?.state==='stopped',label=>send('paperclip',t,active[r]+' · '+label))
+    const progress=label=>stopped()?undefined:feeds.get(r)?.(label)
+    const recover=d.adaptive?.recoverOnly?.includes(sid)===true
+    const cloud=!!(!d.projectConsult?.lookup&&d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r))
+    const call=(lookup,issueId,onIssue)=>invoke(r,text,sid,d.models?.[r],progress,publicReview,lookup,cloud,
+      ()=>get(row.message)?.state==='stopped',label=>send('paperclip',t,active[r]+' · '+label),issueId,onIssue)
+    return remoteRole(r)?followRemote({d,role:r,sid,recover,call,save:()=>save(row),stopped,progress}):call(recover)
    })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
    if(typeof res?.answer!=='string'||!res.answer.trim()||redactText(res.answer).redacted)
-    return {error:String(res?.error||'no_shared_answer').replace(/[^a-zA-Z0-9_]/g,'').slice(0,50)}
+    return {...(res?.issueId?{issueId:res.issueId}:{}),error:String(res?.error||'no_shared_answer').replace(/[^a-zA-Z0-9_]/g,'').slice(0,50)}
    if(d.models?.[r]){
     if(res.confirmed?.model!==d.models[r].model||res.confirmed?.effort!==d.models[r].effort)return {error:'model_mismatch'}
     d.confirmedModels??={};d.confirmedModels[sid]={role:r,...res.confirmed}
@@ -353,6 +363,24 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   // An explicit project consultation uses only committed structural hints or
   // a checked PR brief. Never forward raw native prompts, attachments or logs.
+  if(d.projectConsult?.teamReview){
+   const valid=()=>validConsult()&&d.roles.every(r=>enabled(r)&&(r==='grok'||nativeOwner(d,r,runtime.ownerFile)))
+   const progress=(r,label,final=false)=>{
+    if(stopped())return
+    if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
+    return feeds.get(r)(label,final)
+   }
+   let ok=false
+   try{
+    ok=await jointReview({...opts,ops,valid,enqueue,progress})
+   }catch{
+    if(!stopped())await notify('审查未完成 · 无法核实同一 PR 版本或项目授权。请重新指定 PR，已有报告不可作为当前版本的审批。')
+   }finally{
+    await Promise.allSettled([...feeds.keys()].filter(r=>r!=='grok').map(r=>progress(r,d.sent['review:'+r]?'审查已送达':'审查未完成',true)))
+   }
+   if(!stopped()){row.state=ok?'done':'attention';save(row)}
+   return
+  }
   if(d.projectConsult&&!d.adaptive){
    try{
     if(!validConsult())throw Error('project_changed')
@@ -784,6 +812,22 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const all=root&&/^(?:!stop\s+all|全部停止|停止全部)[！!。]?$/i.test(text)
   const local=old&&/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i.test(text)
   if(all||local)return stopProject(m,all)
+  if(old&&text==='继续跟踪'){
+   if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id)||!numeric(old.message)||
+      BigInt(m.id)<=BigInt(old.message)||!['done','attention'].includes(old.state)||superseded(old.message,old.thread))return noop
+   const d=JSON.parse(old.payload),a=d.adaptive
+   if(d.initiator!==m.author.id||d.guild!==guildId||d.parent!==parent||d.development||d.merge||
+      a?.status!=='paused'||!['missing_answer','timeout'].includes(a.reason)||!Array.isArray(a.jobs))return noop
+   const missing=a.jobs.filter(j=>!d.sent[j.key])
+   if(!missing.length||missing.some(j=>!remoteRole(j.role)||!enabled(j.role)||!a.participants.includes(j.role)||
+      !a.calls?.[j.key]||d.answers[j.key]||d.pendingParts?.[j.key+':0']||
+      (d.fail[j.key]&&!recoverable(d.fail[j.key]))))return noop
+   for(const j of missing)delete d.fail[j.key]
+   a.status='running';delete a.notice;delete a.finishedAt;delete a.reason
+   if(db.prepare("update team_discussion set state='running',payload=? where message=? and state=? and payload=?")
+     .run(JSON.stringify(d),old.message,old.state,old.payload).changes)schedule({...old,state:'running',recovering:true,data:d})
+   return noop
+  }
   if(old&&text==='重试表决'){
    if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id))return noop
    const d=JSON.parse(old.payload),a=d.adaptive
@@ -857,7 +901,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(!roles.length)roles=(h.adaptive?.participants||h.roles).filter(enabled)
    // A continuation cannot grant a new recipient access to a private native prompt.
    if(again&&h.local&&roles.some(r=>!['codex','antigravity'].includes(r)))return noop
-   text=again?'请根据本串前文继续原讨论，处理未解决的问题。原题：'+h.text.slice(-850):steer[1].trim()
+   text=again?'请根据本串前文继续原讨论，处理未解决的问题。原题：'+h.text.replace(/^(?:请根据本串前文继续原讨论，处理未解决的问题。原题：)+/u,''):steer[1].trim()
   }
   if(!roles.length&&old&&JSON.parse(old.payload).local&&/^(?:继续|续聊|!continue)[\s：:]/.test(text))roles=JSON.parse(old.payload).roles
   if(!roles.length&&old&&/^继续开发[ ：:]+./.test(text)&&e.receivedByBot==='paperclip')roles=['codex']
@@ -890,7 +934,17 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(current&&/^继续开发[ ：:]+./.test(text))text='本机团队 '+current.alias+' '+text.replace(/^继续开发[ ：:]+/,'')
   if(text==='项目上下文')return noop
-  let duo=!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
+  let joint
+  if(roles.length>1&&(root||current)&&!coordinate&&!again&&!steer&&!fixedRoles&&!m.editedTimestamp&&!m.edited_timestamp){
+   let aliases=[]
+   try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
+   joint=reviewRef(text,aliases,current?.alias)
+   if(joint&&(!nativeOwner(scope,'codex',runtime.ownerFile)||roles.some(r=>!['codex','antigravity','grok'].includes(r)))){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'未派发私有代码。多人 PR 审查支持本机 Codex、反重力及获授权的 Grok。其他成员可单独参与文字讨论。')
+    return noop
+   }
+  }
+  let duo=!joint&&!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
   if(coordinate&&!duo)return noop
   const explicitTeam=/^本机团队\s+(\S+)\s+([\s\S]+)$/u.exec(text)
   if(explicitTeam&&discussionOnly(explicitTeam[2])){
@@ -925,7 +979,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   // workspaceRequest. Resolve the same project and check its original owner.
   if(roles.includes('grok')&&old&&!current&&db.prepare(`select 1 from team_discussion where thread=?
     and (json_type(payload,'$.target.alias') is not null or json_type(payload,'$.local.alias') is not null) limit 1`).get(m.channelId))return noop
-  if(roles.includes('grok')&&(root||current)&&!/^本机团队\s/.test(text)){
+  if(joint){
+   const alias=joint.alias
+   let pin
+   try{pin=bind(alias,runtime.projectFile)}catch{return noop}
+   if(current&&(alias!==current.alias||pin!==current.pin))return noop
+   consult={target:{multi:true,alias,pin},projectConsult:{teamReview:true,lookup:joint}}
+   priorLocal=null
+  }else if(roles.includes('grok')&&(root||current)&&!/^本机团队\s/.test(text)){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
    const ref=roles.length===1&&(prLookup(text,aliases)??contextualPR(text,current?.alias))

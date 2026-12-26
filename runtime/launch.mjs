@@ -20,7 +20,7 @@ export async function launch(input,{post,stopped,permission,desktop,question}) {
  const path=fileURLToPath(new URL(local?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
  if(stopped())throw Error('stopped')
  // The owner client enforces idle + total limits. Leave room for handoff.
- const timeout=local&&input.local?.ownerTools===true?6*3600000+180000:input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):local&&input.local?.githubReview?6*3600000:input.models?2700000:1500000
+ const timeout=input.op==='review-local'?6*3600000:local&&input.local?.ownerTools===true?6*3600000+180000:input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):local&&input.local?.githubReview?6*3600000:input.models?2700000:1500000
  const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:managed?0:timeout})
  const lifetime=new AbortController()
  const exit=new Promise(resolve=>{child.on('error',()=>resolve(-1));child.on('close',resolve)})
@@ -40,7 +40,7 @@ export async function launch(input,{post,stopped,permission,desktop,question}) {
   if(local)child.stdin.write(JSON.stringify(input)+'\n')
   else child.stdin.end(JSON.stringify(input))
   for await(const line of lines){
-   if(stopped()||result||line.length>(local?1048576:64000))throw Error('bad_stream')
+   if(stopped()||result||line.length>(local||input.op==='review-local'?1048576:64000))throw Error('bad_stream')
    const event=JSON.parse(line)
    if(typeof event.ok==='boolean'){result=event;continue}
    if(local&&event.desktop){
@@ -77,7 +77,7 @@ export async function launch(input,{post,stopped,permission,desktop,question}) {
     child.stdin.write(JSON.stringify({id,allow})+'\n')
     continue
    }
-   if(!(local?event.role===input.local.role:[input.developer,input.tester].includes(event.role))||typeof event.text!=='string'||++seq>(local?210:40))throw Error('bad_event')
+   if(!(local?event.role===input.local.role:[input.developer,input.tester].includes(event.role))||typeof event.text!=='string'||++seq>(local||input.op==='review-local'?210:40))throw Error('bad_event')
    await post(event.role,'dev'+seq+':'+event.role,event.text.slice(0,1500))
   }
   if(await exit!==0||!result)return {ok:false}
