@@ -1,0 +1,477 @@
+import {preferences,describe} from './modelprefs.mjs'
+import {readFileSync,renameSync,lstatSync} from 'node:fs'
+import {repoPlan} from './repoplan.mjs'
+import {parseRepo,repository} from './repo.mjs'
+import {plan,isBuild} from './planner.mjs'
+import {launch} from './launch.mjs'
+import {randomUUID} from 'node:crypto'
+import {discuss} from "./adaptive.mjs"
+import {RequestMethod} from "@discordjs/rest"
+import {Routes} from "discord-api-types/v10"
+import {spawn} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {existsSync} from 'node:fs'
+import {fileURLToPath} from 'node:url'
+import {redactText,chunkDiscordMessage} from './build/redaction.js'
+import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
+const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
+const id=s=>createHash('sha256').update(s).digest('hex')
+const noop={action:'ignored',outcome:'ignored'}
+function run(role,text,session,choice){
+ const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
+ if(!existsSync(path))return Promise.resolve({error:'not_connected'})
+ return new Promise(resolve=>{
+  const p=spawn('/opt/homebrew/bin/python3',['-B',path],{env:{PATH:process.env.PATH,HOME:process.env.HOME,LANG:'en_US.UTF-8',SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN},stdio:['pipe','pipe','ignore'],timeout:1250000})
+  let out=''
+  p.stdout.on('data',d=>{out+=d;if(out.length>100000)p.kill()}).setEncoding('utf8')
+  p.on('error',()=>resolve({error:'not_connected'}));p.stdin.on('error',()=>{})
+  p.on('close',()=>{try{resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
+  p.stdin.end(JSON.stringify({role,text,session,choice}))
+ })
+}
+import {parse} from './intent.mjs'
+export {parse}
+const safeBody=s=>redactText(s).text.replace(/<([@#])/g,'＜$1').replace(/@(here|everyone)\b/gi,'＠$1')
+const numeric=m=>/^\d{17,20}$/.test(m)
+export function install(runtime,invoke=run,execute=launch,ops=repository){
+ const {config,discord,store,coordinator}=runtime
+ const {guildId,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
+ const active=Object.freeze(Object.fromEntries(Object.entries(names).filter(([r])=>config.bots[r]&&config.bots[r].enabled!==false)))
+ const enabled=r=>Object.hasOwn(active,r)
+ const db=store.db
+ db.exec(`CREATE TABLE IF NOT EXISTS team_discussion(message TEXT PRIMARY KEY, thread TEXT, payload TEXT, state TEXT, at INTEGER);
+ CREATE INDEX IF NOT EXISTS team_thread ON team_discussion(thread,at);
+ CREATE TABLE IF NOT EXISTS team_control(message TEXT PRIMARY KEY, scope TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL);
+ CREATE INDEX IF NOT EXISTS team_control_scope ON team_control(scope,message);`)
+ const prefs=preferences({db,discord,guildId,parent,owners})
+ const get=m=>db.prepare('select * from team_discussion where message=?').get(m)
+ const byThread=t=>db.prepare('select * from team_discussion where thread=? order by at desc,rowid desc limit 1').get(t)
+ const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
+ const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
+ const hashPlan=(m,t,d)=>id(JSON.stringify([m,t,guildId,parent,d.initiator,d.text,d.plan,d.adaptive.participants,d.adaptive.ballots,...(d.repo?[d.repo]:[]),...(d.models?[d.models]:[])]))
+ const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result]))
+ const unanimous=d=>d.plan&&d.adaptive?.status==='consensus'&&d.plan.version===d.adaptive.version&&
+   d.plan.proposal===d.adaptive.proposals.at(-1)?.text&&d.adaptive.participants.length>=2&&
+   d.adaptive.participants.every(r=>enabled(r)&&d.adaptive.ballots.some(b=>b.role===r&&b.version===d.plan.version&&b.vote==='yes'))
+ const lanes=new Map(),scheduled=new Set()
+ function enqueue(lane,fn){
+  const p=(lanes.get(lane)||Promise.resolve()).then(fn,fn)
+  lanes.set(lane,p)
+  const clear=()=>{if(lanes.get(lane)===p)lanes.delete(lane)}
+  p.then(clear,clear)
+  return p
+ }
+ const send=(role,t,content)=>discord.postMessage(role,t,{content})
+ // The upstream general POST path disables all mentions. Use its authenticated
+ // transport ONLY with the validated role IDs below; no model-controlled IDs.
+ async function directed(role,t,content,targets,nonce){
+  if(!enabled(role)||targets.some(r=>!enabled(r)||r===role))throw Error('invalid_sender_or_target')
+  const users=targets.map(r=>config.bots[r].botUserId)
+  if(users.some(u=>!numeric(u)||u===config.bots[role].botUserId||u===config.bots.paperclip.botUserId)||new Set(users).size!==users.length)throw Error('invalid_target')
+  discord.assertBotOperationalForSend(role)
+  const body={content,allowed_mentions:{parse:[],users,replied_user:false},nonce,enforce_nonce:true}
+  const msg=await discord.request(role,RequestMethod.Post,Routes.channelMessages(t),{body,isMutatingPost:true})
+  if(!msg.id||msg.channel_id!==t||msg.author?.id!==config.bots[role].botUserId||msg.webhook_id)throw Error('sender_mismatch')
+  return msg
+ }
+ // A question is a separate discussion. Bind decisions to the exact pending
+ // card, never to the most recent message in the thread.
+ const pending=(t,u)=>db.prepare(`select * from team_discussion where thread=? and state='pending'
+   and json_extract(payload,'$.initiator')=? order by at desc,rowid desc limit 1`).get(t,u)
+ const retire=(row,reason)=>{
+  const d=JSON.parse(row.payload),g=d.merge||d.development
+  if(g?.card)discord.editMessage('paperclip',row.thread,g.card,{content:reason+' · '+g.hash.slice(0,12)+(d.merge?'\n'+d.development.result.url:''),components:[]}).catch(()=>{})
+ }
+ function closePending(row,status){
+  const d=JSON.parse(row.payload),g=d.merge||d.development
+  if(!g||g.status!=='pending')return false
+  g.status=status
+  return !!db.prepare("update team_discussion set state=?,payload=? where message=? and state='pending' and payload=?")
+    .run(status,JSON.stringify(d),row.message,row.payload).changes
+ }
+ function expire(){
+  const rows=db.prepare(`select * from team_discussion where state='pending'
+    and coalesce(json_extract(payload,'$.merge.expires'),json_extract(payload,'$.development.expires'))<=?`).all(Date.now())
+  for(const r of rows)if(closePending(r,'expired'))retire(r,'审批已过期，请重新提案')
+ }
+ function storeCard(row,card){
+  const prior=!row.data.merge&&row.data.replaces&&get(row.data.replaces)
+  if(!isRunning(row.message)||!row.data.merge&&row.data.replaces&&prior?.state!=='pending'){
+   discord.editMessage('paperclip',row.thread,card.id,{content:'审批已取消',components:[]}).catch(()=>{})
+   row.state='stopped';save(row);return
+  }
+  db.exec('BEGIN IMMEDIATE')
+  try{
+   if(prior&&!closePending(prior,'stopped'))throw Error('stale_plan')
+   row.state='pending';save(row)
+   db.exec('COMMIT')
+  }catch(e){db.exec('ROLLBACK');throw e}
+  if(prior)retire(prior,'已被新方案替换')
+ }
+ // The completed merge is authoritative. Retry only its notice, reconciling
+ // a possible lost Discord response before any resend.
+ const delivering=new Set()
+ async function deliver(m){
+  if(delivering.has(m))return
+  delivering.add(m)
+  try{
+   const row=get(m),d=JSON.parse(row.payload),n=d.merge?.notice
+   if(!n||n.sent||row.state!=='done'||d.guild!==guildId||d.parent!==parent)return
+   if(n.attempts){
+    const old=await discord.listChannelMessages('paperclip',row.thread,{limit:100})
+    n.sent=old.find(x=>x.author.id===config.bots.paperclip.botUserId&&x.content===n.content)?.id
+    if(!n.sent&&old.length>=100&&BigInt(old.at(-1).id)>BigInt(n.after))return
+   }
+   const persist=()=>db.prepare("update team_discussion set payload=? where message=? and state='done'").run(JSON.stringify(d),m)
+   if(!n.sent){
+    n.attempts++;persist()
+    n.sent=(await send('paperclip',row.thread,n.content)).id
+   }
+   d.notices??={}
+   d.notices[id(m+':merged').slice(0,16)]=n.sent
+   persist()
+  }catch{console.error('merge notice pending',m)}
+  finally{delivering.delete(m)}
+ }
+ function maintain(){
+  expire()
+  for(const {message} of db.prepare(`select message from team_discussion where state='done' and
+    json_extract(payload,'$.merge.notice') is not null and json_extract(payload,'$.merge.notice.sent') is null`).all())void deliver(message)
+ }
+ const timer=setInterval(()=>{
+  if(db.isOpen===false)return clearInterval(timer)
+  try{maintain()}catch{console.error('approval maintenance deferred')}
+ },60000)
+ timer.unref()
+ async function work(row){
+  const d=row.data,stopped=()=>!isRunning(row.message)
+  if(stopped())return
+  if(d.roles.some(r=>!enabled(r)))throw Error('missing_sender')
+  if(!row.thread){
+   const th=await discord.createThread(parent,'讨论 · '+safeBody(d.text).slice(0,60),{startMessageId:row.message})
+   if(th.parentId!==parent||th.id!==row.message)throw Error('thread')
+   row.thread=th.id;save(row)
+  }
+  if(stopped())return
+  const t=row.thread
+  const history=db.prepare("select payload from team_discussion where thread=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,row.at,row.message).reverse().map(x=>{
+   const h=JSON.parse(x.payload)
+   return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
+  }).join('\n').slice(-1500)
+  const session=key=>id(row.message+':'+key)
+  const notify=async text=>{
+   if(stopped())return
+   if(!text||redactText(text).redacted)throw Error('unsafe_notice')
+   const stamp=session('notice:'+text).slice(0,16)
+   const content=safeBody(text).slice(0,1950)+'\n[pdt:'+stamp+']'
+   d.notices??={}
+   if(d.notices[stamp])return {id:d.notices[stamp]}
+   let posted
+   if(row.recovering){
+    const old=await discord.listChannelMessages('paperclip',t,{limit:100})
+    posted=old.find(x=>x.author.id===config.bots.paperclip.botUserId&&x.content===content)
+   }
+   if(stopped())return
+   posted??=await send('paperclip',t,content)
+   d.notices[stamp]=posted.id;save(row)
+   return posted
+  }
+  const configLine=d.models?'\n模型设置 · '+describe(d.models):''
+  if(!d.ack){
+   d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
+   save(row)
+  }
+  const ask=async(r,text,sid)=>{
+   if(stopped())return {error:'stopped'}
+   if(!enabled(r)||!text||text.length>6000||redactText(text).redacted||
+     (['muse','dot','dot2','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
+   const res=await enqueue('agent:'+r,()=>stopped()||d.adaptive&&
+     (d.adaptive.status!=='running'||Date.now()-d.adaptive.startedAt>=45*60*1000)?{error:'stopped'}:invoke(r,text,sid,d.models?.[r]))
+   if(stopped())return {error:'stopped'}
+   if(typeof res?.answer!=='string'||!res.answer.trim()||redactText(res.answer).redacted)
+    return {error:String(res?.error||'no_shared_answer').replace(/[^a-zA-Z0-9_]/g,'').slice(0,50)}
+   if(d.models?.[r]){
+    if(res.confirmed?.model!==d.models[r].model||res.confirmed?.effort!==d.models[r].effort)return {error:'model_mismatch'}
+    d.confirmedModels??={};d.confirmedModels[sid]={role:r,...res.confirmed}
+   }
+   return {...res,answer:safeBody(res.answer.trim())}
+  }
+  async function post(role,key,body,targets=[]){
+   if(stopped()||d.sent[key])return
+   if(!enabled(role)||typeof body!=='string'||!body.trim()||redactText(body).redacted)throw Error('invalid_body')
+   const to=[...new Set(targets)].filter(r=>enabled(r)&&r!==role)
+   const tags=to.map(r=>'<@'+config.bots[r].botUserId+'>').join(' ')
+   const parts=chunkDiscordMessage({headerPrefix:'**'+active[role]+'**',body:safeBody(body),issueId:session(key),commentId:key,threadId:t,revision:1,maxLength:1999-tags.length})
+   d.mentions??={};d.mentions[key]=to
+   d.pendingParts??={}
+   for(const part of parts){
+    const partKey=key+':'+part.chunkIndex
+    if(stopped())return
+    if(d.receipts[partKey])continue
+    const direct=part.chunkIndex===part.chunkTotal-1&&to.length
+    const content=direct?part.content.slice(0,-part.originMarker.length-1)+' '+tags+'\n'+part.originMarker:part.content
+    if(d.pendingParts[partKey]||row.recovering){
+     const old=await discord.listChannelMessages(role,t,{limit:100})
+     const prior=old.find(x=>x.author.id===config.bots[role].botUserId&&x.content.includes(part.originMarker))
+     if(prior){
+      if(prior.content!==content)throw Error('ambiguous_delivery')
+      d.receipts[partKey]=prior.id;delete d.pendingParts[partKey];save(row);continue
+     }
+     if(d.pendingParts[partKey]&&old.length>=100)throw Error('reconcile_before_resend')
+    }
+    if(stopped())return
+    d.pendingParts[partKey]=true;save(row)
+    const result=direct?await directed(role,t,content,to,session(partKey).slice(0,24)):await send(role,t,content)
+    d.receipts[partKey]=result.id;delete d.pendingParts[partKey];save(row)
+   }
+   d.sent[key]=true;save(row)
+  }
+  const opts={d,invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
+  if(d.gitTarget&&!d.repo){
+   const target=d.target||parseRepo(d.text)
+   if(!target||target.invalid){
+    await notify('仓库任务需要明确目标和两个文件路径。例如「开发 owner/仓库名 src/name.ts tests/name.test.ts 具体需求」。')
+    row.state='attention';save(row);return
+   }
+   const info=await ops({...target,op:'inspect'},{stopped})
+   if(stopped())return
+   if(!info.ok){await notify('无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
+   d.repo={...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
+  }
+  async function mergeCard(r,prefix=''){
+    const nonce=randomUUID(),hash=mergeHash(d)
+    const content=prefix+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。'+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
+    const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认合并','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:merge:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
+    d.merge={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
+    storeCard(row,card)
+  }
+  if(d.merge){
+   const g=d.merge,r=d.development.result
+   if(row.recovering||g.status!=='approved'||g.approvedBy!==d.initiator||g.hash!==mergeHash(d)||!unanimous(d)||hashPlan(row.message,t,d)!==d.development.hash||!r.ok)throw Error('merge_gate')
+   g.status='executing';save(row)
+   await notify('已收到发起人的合并确认，正在复核 PR、提交、基线、测试和 GitHub 检查。CI 最多等候 2 分钟，未通过可在新卡重新确认。')
+   if(stopped())return
+   g.result=await ops({...d.repo,...r,session:row.message,op:'merge'},{stopped,post})
+   if(stopped())return
+   if(g.result.ok){
+    g.status='merged'
+    g.notice={content:safeBody('✅ 已合并 '+r.url+' 到 '+d.repo.base+'。合并提交 '+g.result.mergeSha)+'\n[pdt:'+session('merged').slice(0,16)+']',attempts:0,after:g.card}
+    row.state='done';save(row);await deliver(row.message);return
+   }
+   if(g.result.ciRetry){await mergeCard(r,'⚠️ 尚未合并。上次 CI 核验未通过，请先核对最新检查。\n');return}
+   g.status='attention';save(row)
+   await notify('⚠️ 合并未核实，已暂停。请核对 '+r.url+' · '+(g.result.error||'unknown'))
+   row.state='attention';save(row);return
+  }
+  if(d.development){
+   const g=d.development
+   const resume=d.repo&&['executing','resuming','passed'].includes(g.status)
+   if((!resume&&(row.recovering||g.status!=='approved'))||!unanimous(d)||hashPlan(row.message,t,d)!==g.hash||g.approvedBy!==d.initiator||
+      d.guild!==guildId||d.parent!==parent||!owners.includes(d.initiator)||resume&&Date.now()>=g.expires)throw Error('gate')
+   g.status='executing';save(row)
+   if(!resume)await notify('发起人已确认 P'+d.plan.version+' · '+g.hash.slice(0,12)+'。开始在独立目录实现和编写测试，随后交叉审查并运行测试。')
+   if(stopped())return
+   const {developer,tester,proposal}=d.plan
+   if(d.repo){
+    const r=g.result=await ops({...d.repo,op:resume?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
+    if(stopped())return
+    g.status=r.ok?'passed':r.resumable?'resumable':'failed';save(row)
+    if(!r.ok){await notify('⚠️ 仓库开发流程暂停，未执行合并。请核对最后的阶段和 GitHub 状态。原因 '+(r.error||'unknown')+(r.resumable?'。发起人可在原审批有效期内发送「重试发布」，仅核对并继续原提交。':''));row.state='attention';save(row);return}
+    if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
+    await mergeCard(r);return
+   }
+   g.result=await execute({session:row.message,models:d.models,developer,tester,proposal:'原始需求 '+d.text+'\n批准提案 '+proposal},{post,stopped})
+   if(stopped())return
+   g.status=g.result.ok?'passed':'failed';save(row)
+   await notify(g.result.ok?'✅ 开发和交叉审查完成，测试通过。测试数 '+g.result.tests+' · 交付指纹 '+g.result.digest.slice(0,12)+'。保存在本机独立项目 deliveries/'+id(row.message)+'，未部署。':'开发流程未通过验收，已暂停。请核对最后一条开发记录。')
+   if(!g.result.ok){row.state='attention';save(row);return}
+  }else if(d.build){
+   await (d.repo?repoPlan:plan)(opts)
+   if(!stopped()&&unanimous(d)){
+    const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
+    const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+safeBody(d.plan.proposal)+configLine+(d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。发送「调整 新需求」可重新提案。'
+    const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
+    d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
+    storeCard(row,card);return
+   }
+  }else await discuss(opts)
+  if(!stopped()){row.state='done';save(row)}
+ }
+ function schedule(row){
+  if(scheduled.has(row.message)){setTimeout(()=>{if(isRunning(row.message))schedule(row)},100);return}
+  scheduled.add(row.message)
+  enqueue('thread:'+(row.thread||row.message),()=>work(row)).catch(()=>{
+   if(!isRunning(row.message))return
+   row.state='attention';save(row);console.error('team delivery needs review',row.message)
+   if(row.thread)send('paperclip',row.thread,'讨论已暂停，发送状态需核对。请检查已收到的答复后再发起新任务。').catch(()=>{})
+  }).finally(()=>scheduled.delete(row.message))
+ }
+ const router=coordinator.inboundRouter,prior=router.handleInboundMessage.bind(router)
+ const installedAt=Date.now()-30000
+ // Commands form an ordered cut through all Gateway sessions. Replayed controls
+ // never cancel newer discussions. Unrecognized labels and bot text are inert.
+ function superseded(m,t){
+  return numeric(m)&&db.prepare("select 1 from team_control where scope in ('*',?) and cast(message as integer)>cast(? as integer) limit 1").get(t,m)
+ }
+ function cancel(m,scope,action){
+  const inserted=db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m,scope,action,Date.now())
+  if(!inserted.changes)return null
+  const older=numeric(m)?" and cast(message as integer)<cast(? as integer)":""
+  return db.prepare(`update team_discussion set state='stopped',
+    payload=json_set(payload,'$.stopMessage',?,'$.adaptive.status','stopped',
+      case when json_extract(payload,'$.merge') is not null then '$.merge.status'
+           when json_extract(payload,'$.development') is not null then '$.development.status'
+           else '$.adaptive.status' end,'stopped')
+    where state in ('running','pending') and (?='*' or coalesce(thread,message)=?)`+older)
+    .run(m,scope,scope,...(older?[m]:[])).changes
+ }
+ const original=coordinator.handleInteraction?.bind(coordinator)
+ coordinator.handleInteraction=async ix=>{
+  if(ix.kind==='component'&&ix.customId?.startsWith('team:models:'))return prefs.panel.handle(ix)
+  if(ix.kind!=='component'||!/^team:(dev|merge):/.test(ix.customId))return original?.(ix)
+  if(ix.receivedByBot!=='paperclip')return
+  const [,stage,action,m,nonce]=ix.customId.split(':'),merging=stage==='merge'
+  expire()
+  const row=get(m||''),d=row&&JSON.parse(row.payload),g=merging?d?.merge:d?.development
+  let accepted=false
+  if(['approve','stop'].includes(action)&&ix.customId==='team:'+stage+':'+action+':'+m+':'+nonce&&row?.state==='pending'&&g?.status==='pending'&&
+    g.nonce===nonce&&g.card===ix.messageId&&row.thread===ix.channelId&&guildId===ix.guildId&&d.guild===guildId&&d.parent===parent&&
+    owners.includes(ix.userId)&&ix.userId===d.initiator&&Date.now()<g.expires&&!superseded(m,row.thread)&&
+    (action==='stop'||!db.prepare("select 1 from team_discussion where state='running' and json_extract(payload,'$.replaces')=?").get(m))&&
+    unanimous(d)&&hashPlan(m,row.thread,d)===d.development.hash&&(merging?d.development.status==='passed'&&d.development.approvedBy===d.initiator&&g.hash===mergeHash(d):!d.merge)){
+   row.data=d;row.state=action==='approve'?'running':'stopped'
+   g.status=action==='approve'?'approved':'stopped'
+   g.interactionId=ix.interactionId
+   if(action==='approve'){g.approvedBy=ix.userId;g.approvedAt=Date.now()}
+   accepted=db.prepare("update team_discussion set payload=?,state=? where message=? and state='pending' and payload=?").run(JSON.stringify(d),row.state,m,row.payload).changes===1
+  }
+  const content=accepted?(action==='approve'?(merging?'已确认合并':'已确认开发'):'已停止')+' · P'+d.plan.version+' · '+g.hash.slice(0,12):'无权操作或本卡已失效。'
+  const ack=discord.respondToInteraction('paperclip',ix.interactionId,ix.interactionToken,{content,ephemeral:true}).catch(()=>{})
+  if(accepted){
+   if(action==='approve')schedule(row)
+   discord.editMessage('paperclip',row.thread,g.card,{content:content+'\n'+(merging?d.repo.base+' '+d.development.result.url+'\n'+d.development.result.head:safeBody(d.plan.proposal)+(d.models?'\n模型设置 · '+describe(d.models):'')),components:[]}).catch(()=>{})
+  }
+  await ack
+ }
+ router.handleInboundMessage=async e=>{
+  const m=e.message
+  if(!m||m.guildId!==guildId||!owners.includes(m.author?.id)||m.author.bot||m.webhookId||![0,19].includes(m.type??0))return noop
+  const root=m.channelId===parent
+  const old=!root&&byThread(m.channelId)
+  if(!root&&!old&&!store.getThreadBindingByThreadId(m.channelId))return noop
+  if(get(m.id)||superseded(m.id,root?m.id:m.channelId))return noop
+  let {roles,text,fixedRoles}=parse(m,config.bots)
+  if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
+  if(m.mentionEveryone||m.mentionRoles?.length)return noop
+  if(root&&/^(?:!models|模型设置|设置模型)$/i.test(text)){
+   if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'models:'+m.author.id,'panel',Date.now()).changes)await prefs.panel.show(m.author.id)
+   return noop
+  }
+  const all=root&&/^(?:!stop\s+all|全部停止|停止全部)[！!。]?$/i.test(text)
+  const local=old&&/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i.test(text)
+  if(all||local){
+   const open=db.prepare("select * from team_discussion where state='pending' and (? or thread=?)").all(Number(all),m.channelId)
+   db.exec('BEGIN IMMEDIATE')
+   let n
+   try{n=cancel(m.id,all?'*':m.channelId,'stop');db.exec('COMMIT')}catch(err){db.exec('ROLLBACK');throw err}
+   for(const x of open)if(get(x.message).state==='stopped')retire(x,'审批已停止')
+   if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
+   return noop
+  }
+  const steer=old&&text.match(/^(?:!steer|调整|改为)[\s:：]+([\s\S]+)/i)
+  const again=old&&/^(?:!continue|继续|继续讨论)$/i.test(text)
+  if(old&&/^(?:重试发布|!retry publish)$/i.test(text)){
+   if(e.receivedByBot!=='paperclip')return noop
+   const failed=db.prepare(`select * from team_discussion where thread=? and state='attention'
+    and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.development.status')='resumable'
+    order by at desc,rowid desc limit 1`).get(m.channelId,m.author.id)
+   if(failed){
+    const d=JSON.parse(failed.payload),g=d.development
+    if(!d.merge&&d.repo&&g.approvedBy===m.author.id&&Date.now()<g.expires&&g.hash===hashPlan(failed.message,failed.thread,d)&&
+       unanimous(d)&&!superseded(failed.message,failed.thread)&&numeric(m.id)&&BigInt(m.id)>BigInt(g.retryMessage||failed.message)){
+     g.retryMessage=m.id;g.status='resuming'
+     if(db.prepare("update team_discussion set state='running',payload=? where message=? and state='attention' and payload=?")
+       .run(JSON.stringify(d),failed.message,failed.payload).changes){schedule({...failed,state:'running',data:d});return noop}
+    }
+   }
+   await send('paperclip',m.channelId,'没有可恢复的发布，或审批已过期。')
+   return noop
+  }
+  if(steer)expire()
+  const replace=steer&&pending(m.channelId,m.author.id)
+  const h=(again||steer)&&JSON.parse((replace||old).payload)
+  if(again||steer){
+   if(h.initiator!==m.author.id)return noop
+   fixedRoles??=h.fixedRoles
+   if(!roles.length)roles=(h.adaptive?.participants||h.roles).filter(enabled)
+   text=again?'请根据本串前文继续原讨论，处理未解决的问题。原题：'+h.text.slice(-850):steer[1].trim()
+  }
+  if(!roles.length)return old?noop:prior(e)
+  if(!root&&!old&&Date.parse(m.timestamp)<installedAt)return e.receivedByBot==='paperclip'?prior(e):noop
+  if(!text||m.mentionEveryone||m.mentionRoles?.length||redactText(text).redacted||/<[@#]/.test(text))return noop
+  const priorModels=(again||steer)?(h.models||{}):prefs.getDefaults(m.author.id)
+  const rawText=text
+  let models
+  try{({models,text}=prefs.select(text,priorModels))}catch{
+   if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'模型或档位无效，未启动。请在主频道发送「模型设置」查看可选项。')
+   return noop
+  }
+  const target=parseRepo(text)
+  const build=isBuild(text)||!!(steer&&h.build)
+  const gitTarget=build&&!!(target||steer&&h.gitTarget)
+  if(steer&&h.build){
+   // Keep the full approved scope. An explicit, complete new target is
+   // inspected again. A partial path change must not silently reuse old paths.
+   if(h.repo&&!target&&/[\w.-]+\.(?:ts|js|py|mjs)\b/i.test(text)){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'更换文件请明确仓库、实现和测试路径。原方案保留。')
+    return noop
+   }
+   text=h.text+'\n调整要求：'+text
+   if(text.length>3000){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'调整后需求过长，请精简后重新提案。原方案保留。')
+    return noop
+   }
+  }
+  const data={...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
+   ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{}}
+  const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
+  db.exec('BEGIN IMMEDIATE')
+  let inserted
+  try{
+   if(steer&&!replace)cancel(m.id,m.channelId,'steer')
+   inserted=db.prepare('insert or ignore into team_discussion(message,thread,payload,state,at) values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at)
+   db.exec('COMMIT')
+  }catch(err){db.exec('ROLLBACK');throw err}
+  if(inserted.changes)schedule(row)
+  return noop
+ }
+ // Operator retry of an already authorized, definitely pre-PUT failure only.
+ // Restart alone never replays a merge. One local request, one recent approval, one exact head.
+ function retryPreflight(m,head){
+  const row=get(m)
+  if(row?.state!=='attention'||byThread(row.thread)?.message!==m||superseded(m,row.thread))return false
+  const d=JSON.parse(row.payload),g=d.merge,r=d.development?.result
+  if(g?.status!=='attention'||g.result?.error!=='check_pr_not_clean'||g.priorFailure||
+     d.guild!==guildId||d.parent!==parent||!owners.includes(d.initiator)||g.approvedBy!==d.initiator||
+     !numeric(g.interactionId)||!(g.approvedAt<=Date.now()&&Date.now()-g.approvedAt<900000&&Date.now()<g.expires)||
+     !r?.ok||r.head!==head||d.development.status!=='passed'||d.development.approvedBy!==d.initiator||
+     !unanimous(d)||d.development.hash!==hashPlan(m,row.thread,d)||mergeHash(d)!==g.hash)return false
+  g.priorFailure=g.result;delete g.result;g.status='approved';g.retryAt=Date.now()
+  if(!db.prepare("update team_discussion set payload=?,state='running' where message=? and state='attention' and payload=?").run(JSON.stringify(d),m,row.payload).changes)return false
+  schedule({...row,state:'running',data:d});return true
+ }
+ runtime.retryPreflight=retryPreflight
+ runtime.resumeTeam=()=>{maintain();for(const row of db.prepare("select * from team_discussion where state='running' order by at,rowid").all())schedule({...row,recovering:true,data:JSON.parse(row.payload)})
+  const file=new URL('./retry-preflight.json',import.meta.url)
+  if(existsSync(file)){
+   try{
+    const st=lstatSync(file)
+    if(!st.isFile()||st.uid!==process.getuid()||st.mode&0o077||Date.now()-st.mtimeMs>120000)return
+    const {message,head}=JSON.parse(readFileSync(file,'utf8'))
+    renameSync(file,new URL('./consumed-'+randomUUID()+'.json',import.meta.url))
+    console.log('preflight retry accepted',retryPreflight(message,head))
+   }catch{console.error('invalid preflight retry')}
+  }
+ }
+ return runtime
+}

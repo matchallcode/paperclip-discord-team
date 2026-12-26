@@ -1,0 +1,345 @@
+"""Private bridge Git adapter. Only the trusted Discord coordinator dispatches actions.
+The writer never executes project hooks, tests, agent commands or checkout scripts.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import tempfile
+import fcntl
+import shutil
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import time
+from urllib.parse import quote
+
+GH = '/opt/homebrew/bin/gh'
+GIT = shutil.which('git',path='/opt/homebrew/bin:/usr/bin:/bin') or '/usr/bin/git'
+POLICY = Path(__file__).with_name('github-policy.json')
+ENV = dict(PATH='/opt/homebrew/bin:/usr/bin:/bin',HOME=str(Path.home()),LANG='en_US.UTF-8',
+           GH_HOST='github.com', GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1',
+           GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',GIT_TERMINAL_PROMPT='0',
+           GIT_AUTHOR_NAME='Discord Team',GIT_COMMITTER_NAME='Discord Team',
+           GIT_AUTHOR_EMAIL='team@example.invalid',
+           GIT_COMMITTER_EMAIL='team@example.invalid')
+SENSITIVE = re.compile(r'(?i)(?:Bearer\s+\S+|sk-[A-Za-z0-9_-]{18,}|[\w-]{20,}\.[\w-]{5,}\.[\w-]{20,}|/Users/|/home/|-----BEGIN [^\n]*PRIVATE KEY|(?:password|token|secret|api[_-]?key)\s*[:=]\s*["\x27]?\S{6,}|discord(?:app)?\.com/(?:api/webhooks|channels)/|gh[pousr]_[\w-]{20,}|github_pat_|AKIA[A-Z0-9]{16}|\b\d{17,20}\b|[\w.+-]+@[\w.-]+\.[\w-]+)')
+SHA = re.compile(r'[a-f0-9]{40}')
+
+class Refused(Exception):
+    pass
+
+def require(ok, reason):
+    if not ok:
+        raise Refused(reason)
+
+def save(path,value):
+    # Atomic checkpoints live outside the checkout, never on the published branch.
+    with tempfile.NamedTemporaryFile(dir=path.parent,mode='w',delete=False) as fp:
+        json.dump(value,fp)
+        fp.flush()
+        os.fsync(fp.fileno())
+    os.replace(fp.name,path)
+
+def policy(repo):
+    require(POLICY.is_file() and not POLICY.is_symlink(),'github_policy_missing')
+    config=json.loads(POLICY.read_text())
+    owner=config['owner']
+    allowed=config['repositories']
+    required=config.get('requireActions',[])
+    require(re.fullmatch(r'[a-zA-Z0-9-]{1,39}',owner) and type(config['ownerId']) is int
+            and config['ownerId']>0 and isinstance(allowed,list) and isinstance(required,list)
+            and all(isinstance(x,str) for x in allowed+required),'bad_policy')
+    require(re.fullmatch(re.escape(owner)+r'/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}',repo) and
+            '..' not in repo and (repo in allowed or allowed==['*']),'repository_not_allowed')
+    workflow=config.get('workflowPaths',{}).get(repo)
+    require(workflow is None or re.fullmatch(r'\.github/workflows/[a-zA-Z0-9_.-]+\.ya?ml',workflow),'bad_workflow_path')
+    return owner,config['ownerId'],bool(workflow) or repo in required or '*' in required,workflow
+
+def ci_matches(run,head,workflow):
+    return (run.get('event') in ('push','pull_request') and run.get('head_sha')==head and
+            run.get('status')=='completed' and run.get('conclusion')=='success' and
+            (not workflow or run.get('path')==workflow))
+
+
+def run(cmd, data=None, failure='command_failed', timeout=55, env=None):
+    try:
+        r = subprocess.run(cmd, input=data if data is not None else b'', cwd='/',env=env or ENV,
+                           stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=timeout)
+    except (OSError,subprocess.TimeoutExpired):
+        raise Refused(failure)
+    require(r.returncode==0, failure)
+    return r.stdout
+
+def api(route, body=None, method='GET', failure='github_read_failed'):
+    cmd = [GH,'api','--hostname','github.com','--method',method,route]
+    if body is not None:
+        cmd += ['--input','-']
+    data = json.dumps(body,ensure_ascii=False).encode() if body is not None else None
+    return json.loads(run(cmd,data,failure))
+
+def digest(b):
+    return hashlib.sha256(b).hexdigest()
+
+def source_path(name):
+    require(isinstance(name,str) and len(name)<=220 and
+            re.fullmatch(r'(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(?:[cm]?[jt]sx?|py)',name)
+            and not re.search(r'(?i)(?:^|/)(?:node_modules|vendor|dist|build|secrets?|credentials?|keys?|private|\.github)(?:/|\.|$)',name)
+            and not any(x.endswith('.') for x in name.split('/')), 'unsafe_source_path')
+    return name
+
+def public_text(s,limit,metadata=False):
+    require(isinstance(s,str) and 0<len(s)<=limit and '\0' not in s and
+            not SENSITIVE.search(s) and (not metadata or not re.search(r'@[\w-]|<@|discord\.gg/',s,re.I)),
+            'unsafe_public_text')
+    return s
+
+def tracked(root):
+    # Check every regular file, including ignored and untracked files.
+    values={}
+    for folder,dirs,names in os.walk(root, onerror=lambda _:require(False,'unreadable_workspace')):
+        for name in dirs:
+            require(not (Path(folder)/name).is_symlink(),'workspace_symlink')
+        for name in names:
+            f=Path(folder)/name
+            st=f.lstat()
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink==1,'workspace_nonregular')
+            values[f.relative_to(root).as_posix()]=[digest(f.read_bytes()),st.st_mode & 0o111]
+    return values
+
+class Job:
+    def __init__(self,q):
+        self.q=q
+        self.repo=q['repo']
+        self.session=q['session']
+        self.owner,self.ownerId,self.required,self.workflow=policy(self.repo)
+        require(re.fullmatch(r'[0-9]{17,20}',self.session),'bad_scope')
+        self.url='https://github.com/'+self.repo
+        self.route='repos/'+self.repo
+        actor=api('user')
+        require(actor['id']==self.ownerId and actor['login']==self.owner,'wrong_actor')
+        meta=api(self.route)
+        require(meta['full_name']==self.repo and meta['owner']['id']==self.ownerId and
+                not meta['archived'] and not meta['disabled'] and meta['permissions']['push'],'wrong_repository')
+        base=meta['default_branch']
+        require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./-]*',base) and '..' not in base,'unsafe_default_branch')
+        self.identity=dict(repoId=meta['id'],base=base,baseSha=self.ref(base))
+        token=digest(json.dumps([self.repo,self.session,self.identity['baseSha']]).encode())[:20]
+        self.identity['branch']='team/'+token
+        self.branch=self.identity['branch']
+        self.base=base
+        self.baseSha=self.identity['baseSha']
+        self.mergeMethod=next((method for method,key in [('merge','allow_merge_commit'),('squash','allow_squash_merge'),
+                                                          ('rebase','allow_rebase_merge')] if meta.get(key)),None)
+        if q['action']!='prepare':
+            require(all(str(q[k])==str(v) for k,v in self.identity.items()),'base_or_identity_changed')
+        if q['action'] in ('prepare','publish'):
+            root=Path(q['root'])
+            require(root.is_absolute() and root!=Path('/') and not root.is_symlink(),'bad_root')
+            root.mkdir(parents=True,exist_ok=True,mode=0o700)
+            root=root.resolve(strict=True)
+            require(root.stat().st_uid==os.getuid() and not root.stat().st_mode & 0o022,'unsafe_root')
+            self.tree=root/self.session
+            self.store=root/'.gitops'/self.session
+            require(not any(x.is_symlink() for x in (self.tree,self.store,self.store.parent)),'workspace_symlink')
+            self.gitdir=self.store/'objects.git'
+            self.record=self.store/'snapshot.json'
+
+    def ref(self,name):
+        obj=api(self.route+'/git/ref/heads/'+quote(name,safe='/'))['object']
+        require(obj['type']=='commit' and SHA.fullmatch(obj['sha']),'bad_ref')
+        return obj['sha']
+
+    def git(self,*args,data=None):
+        cmd=[GIT,'-c','core.hooksPath=/dev/null','-c','protocol.allow=never','-c','protocol.https.allow=always',
+             '-c','credential.helper=', '-c','credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential',
+             '-c','http.followRedirects=false','-c','commit.gpgsign=false','-c','core.attributesFile=/dev/null',
+             '--git-dir='+str(self.gitdir),'--work-tree='+str(self.tree)]
+        email=f'{self.ownerId}+{self.owner}@users.noreply.github.com'
+        env=dict(ENV,GIT_AUTHOR_EMAIL=email,GIT_COMMITTER_EMAIL=email)
+        return run(cmd+list(args),data,'git_'+args[0]+'_failed',120,env).decode().strip()
+
+    def prepare(self):
+        require(not self.store.exists() and not self.tree.exists(),'session_exists')
+        self.store.mkdir(parents=True,mode=0o700)
+        self.tree.mkdir(mode=0o700)
+        run([GIT,'init','--bare','--template=',str(self.gitdir)],failure='init_failed')
+        self.git('fetch','--no-tags','--no-recurse-submodules','--depth=1',self.url+'.git','refs/heads/'+self.base)
+        require(self.git('rev-parse','FETCH_HEAD')==self.baseSha,'base_changed')
+        self.git('update-ref','refs/heads/'+self.branch,self.baseSha)
+        self.git('symbolic-ref','HEAD','refs/heads/'+self.branch)
+        self.git('read-tree',self.baseSha)
+        modes=self.git('ls-tree','-r','--format=%(objectmode)',self.baseSha).splitlines()
+        require(set(modes)<={'100644','100755'},'unsupported_symlink_or_submodule')
+        self.git('checkout-index','--all')
+        save(self.record,dict(identity=self.identity,files=tracked(self.tree)))
+        return dict(**self.identity,path=str(self.tree))
+
+    def publish(self):
+        with (self.store/'publish.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            return self._publish()
+
+    def _publish(self):
+        q=self.q
+        title=public_text(q['title'],170,True)
+        body=public_text(q['body'],16000,True)
+        require('\n' not in title and '\r' not in title,'invalid_title')
+        snap=json.loads(self.record.read_text())
+        require(snap['identity']==self.identity,'workspace_mismatch')
+        files=q['files']
+        require(len(files)==2 and {f['role'] for f in files}=={'codex','antigravity'} and
+                all(len(f['paths'])==1 for f in files),'missing_dual_assignment')
+        names=[source_path(f['paths'][0]) for f in files]
+        require(len(set(n.lower() for n in names))==2 and set(names)==set(q['hashes']),'invalid_paths')
+        before=snap['files']
+        after=tracked(self.tree)
+        require({n for n in before.keys()|after.keys() if before.get(n)!=after.get(n)}==set(names) and
+                set(names)<=after.keys(),'unexpected_changes')
+        sources={}
+        for n in names:
+            contents=(self.tree/n).read_bytes()
+            public_text(contents.decode(),200000)
+            require(q['hashes'][n]==digest(contents)==after[n][0] and after[n][1]==before.get(n,['',0])[1],
+                    'review_hash_or_mode_mismatch')
+            sources[n]=contents
+        checkpoint=self.store/'publish.json'
+        frozen=dict(repo=self.repo,identity=self.identity,files=files,hashes=q['hashes'],title=title,body=body)
+        local=self.git('rev-parse','HEAD')
+        recovered=checkpoint.exists()
+        if recovered:
+            state=json.loads(checkpoint.read_text())
+            require(state['request']==frozen,'publication_changed')
+            commits=state['commits']
+            parent=commits[-1]['sha']
+            require(SHA.fullmatch(parent) and local in (self.baseSha,parent)
+                    and self.git('rev-parse',parent+'~2')==self.baseSha,'workspace_mismatch')
+            for n in names:
+                require(self.git('rev-parse',parent+':'+n)==self.git('hash-object','--stdin',data=sources[n]),
+                        'commit_content_changed')
+        else:
+            require(local==self.baseSha,'workspace_mismatch')
+            self.git('read-tree',self.baseSha)
+            commits=[]
+            parent=self.baseSha
+            for f,n in zip(files,names):
+                blob=self.git('hash-object','-w','--stdin',data=sources[n])
+                mode='100755' if after[n][1] else '100644'
+                self.git('update-index','--add','--cacheinfo',mode,blob,n)
+                tree=self.git('write-tree')
+                role={'codex':'Codex','antigravity':'Antigravity'}[f['role']]
+                parent=self.git('commit-tree',tree,'-p',parent,'-m',role+' · '+n)
+                commits.append(dict(role=f['role'],sha=parent,path=n))
+            state=dict(request=frozen,commits=commits,stage='committed')
+            save(checkpoint,state)
+        require(set(self.git('diff','--name-only','--no-renames',self.baseSha,parent).splitlines())==set(names),
+                'commit_scope')
+        require(self.ref(self.base)==self.baseSha,'base_changed')
+        ref='refs/heads/'+self.branch
+        # Empty expected ref is an atomic create-only lease. Never overwrite a remote branch.
+        if local==self.baseSha:
+            self.git('update-ref',ref,parent,self.baseSha)
+        remote=self.git('ls-remote','--refs',self.url+'.git',ref) if recovered else ''
+        if remote:
+            require(remote.split()==[parent,ref],'remote_branch_changed')
+        else:
+            require(state['stage']=='committed','remote_branch_missing')
+            self.git('push','--no-verify','--force-with-lease='+ref+':',self.url+'.git',parent+':'+ref)
+        require(self.ref(self.branch)==parent and self.ref(self.base)==self.baseSha,'pushed_ref_changed')
+        if state['stage']=='committed':
+            state['stage']='pushed'
+            save(checkpoint,state)
+        pr=None
+        if recovered:
+            # Include closed PRs so a user's close is never reversed by retrying.
+            matches=api(self.route+'/pulls?state=all&head='+quote(self.owner+':'+self.branch,safe='')+'&per_page=2')
+            require(isinstance(matches,list) and len(matches)<=1,'ambiguous_pull')
+            if matches:
+                pr=matches[0]
+            else:
+                require('number' not in state,'pull_missing')
+        if pr is None:
+            pr=api(self.route+'/pulls',dict(head=self.branch,base=self.base,title=title,body=body,
+                   maintainer_can_modify=False),'POST','pr_creation_unknown')
+        number=pr['number']
+        require(type(number)==int and number>0 and number==state.get('number',number) and
+                pr['user']['id']==self.ownerId and pr['state']=='open' and
+                pr['head']['repo']['id']==pr['base']['repo']['id']==self.identity['repoId'] and
+                pr['head']['ref']==self.branch and pr['base']['ref']==self.base and
+                pr['head']['sha']==parent and pr['base']['sha']==self.baseSha and
+                pr['html_url']==self.url+'/pull/'+str(number),'unexpected_pr')
+        save(checkpoint,dict(state,number=number,stage='published'))
+        return dict(**self.identity,number=number,url=pr['html_url'],head=parent,commits=commits)
+
+
+    def pull(self):
+        p=api(self.prroute)
+        require(p['number']==self.number and p['html_url']==self.prurl and p['user']['id']==self.ownerId and
+                p['head']['repo']['id']==p['base']['repo']['id']==self.identity['repoId'] and
+                p['head']['ref']==self.branch and p['base']['ref']==self.base and
+                p['head']['sha']==self.head and p['base']['sha']==self.baseSha and p['commits']==2 and
+                p['changed_files']==2 and not p['draft'] and not p.get('auto_merge') and
+                p['state']=='open' and not p['merged'],'pr_changed_or_closed')
+        return p
+
+    def check(self):
+        self.number=self.q['number']
+        self.head=self.q['head']
+        require(type(self.number)==int and self.number>0 and SHA.fullmatch(self.head),'bad_pr_identity')
+        self.prroute=self.route+'/pulls/'+str(self.number)
+        self.prurl=self.url+'/pull/'+str(self.number)
+        require(self.q.get('url',self.prurl)==self.prurl,'unexpected_pr_url')
+        p=self.pull()
+        for _ in range(4):
+            if p['mergeable'] is not None and p['mergeable_state']!='unknown':
+                break
+            time.sleep(1)
+            p=self.pull()
+        require(p['mergeable'] is True and p['mergeable_state']=='clean','pr_not_clean')
+        commit=self.route+'/commits/'+self.head
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            checks,status,runs,reviews=pool.map(api,[commit+'/check-runs?per_page=100',commit+'/status?per_page=100',
+                self.route+'/actions/runs?head_sha='+self.head+'&per_page=100',self.prroute+'/reviews?per_page=100'])
+        require(checks['total_count']==len(checks['check_runs']) and
+                all(r['status']=='completed' and r['conclusion'] in ('success','neutral','skipped')
+                    for r in checks['check_runs']),'checks_unfinished_or_failed')
+        require(not status['total_count'] or status['state']=='success','statuses_unfinished_or_failed')
+        require(runs['total_count']==len(runs['workflow_runs']) and
+                all(r['status']=='completed' and r['conclusion'] in ('success','skipped')
+                    for r in runs['workflow_runs']),'actions_unfinished_or_failed')
+        require(not self.required or any(ci_matches(r,self.head,self.workflow) for r in runs['workflow_runs']),
+                'project_ci_required')
+        require(len(reviews)<100 and not any(r['state']=='CHANGES_REQUESTED' for r in reviews),'changes_requested')
+        require(self.ref(self.branch)==self.head and self.ref(self.base)==self.baseSha,'ref_changed')
+        return dict(**self.identity,url=self.prurl,head=self.head,number=self.number,checks=checks['total_count'],
+                    statuses=status['total_count'],workflows=runs['total_count'])
+
+    def merge(self):
+        result=self.check()
+        require(self.mergeMethod,'no_merge_method')
+        p=self.pull()
+        require(p['mergeable'] is True and p['mergeable_state']=='clean','pr_not_clean')
+        reply=api(self.prroute+'/merge',dict(sha=self.head,merge_method=self.mergeMethod),'PUT','merge_unknown')
+        require(reply.get('merged') is True and SHA.fullmatch(reply['sha']),'merge_not_confirmed')
+        merged=api(self.prroute)
+        require(merged['merged'] and merged['merge_commit_sha']==reply['sha'] and
+                merged['head']['sha']==self.head,'verify_merge_manually')
+        return dict(**result,mergeSha=reply['sha'],merged=True)
+
+def dispatch(q):
+    methods=dict(prepare=Job.prepare,publish=Job.publish,check=Job.check,merge=Job.merge)
+    require(q['action'] in methods,'unsupported_action')
+    return dict(ok=True,**methods[q['action']](Job(q)))
+
+if __name__=='__main__':
+    os.umask(0o077)
+    try:
+        result=dispatch(json.load(sys.stdin))
+    except Refused as exc:
+        result=dict(ok=False,error=str(exc))
+    except Exception:
+        result=dict(ok=False,error='invalid_request_or_github_response')
+    print(json.dumps(result))
+    sys.exit(0 if result['ok'] else 1)

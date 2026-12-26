@@ -9,3 +9,16 @@ coverage/
 .DS_Store
 .local/
 secrets/
+
+__pycache__/
+*.pyc
+/runtime/build/
+/runtime/*.json
+!/runtime/model-catalog.json
+!/runtime/*.example.json
+
+/node_modules
+/runtime/projects/
+/runtime/runs/
+/runtime/agy/*
+!/runtime/agy/run.py

@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent 模板（仅用于已登录的当前用户 GUI 会话恢复；未登录冷启动不会运行）。
+  安全约束：
+  1. 严禁把真实 Token 写入本 plist 文件，请通过权限为 0600 的 .local/.env 或钥匙串脚本加载环境变量；
+  2. 严禁配置 macOS 自动登录、全盘权限、root LaunchDaemon 或修改系统代理；
+  3. 请将所有 /path/to/... 占位路径替换为本机实际路径后，再手动复制到 ~/Library/LaunchAgents/。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.paperclip-discord-team</string>
+
+  <!-- 仅在用户交互式登录会话（Aqua）内运行，明确区分登录后恢复与未登录冷启动 -->
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/path/to/paperclip-discord-team</string>
+
+  <!-- 请先在仓库目录执行 `pnpm build` 生成 dist/cli.js；启动时仅加载 chmod 600 的 .local/.env，绝不在命令行参数暴露密钥 -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/zsh</string>
+    <string>-c</string>
+    <string>set -a; [ -f /path/to/paperclip-discord-team/.local/.env ] &amp;&amp; source /path/to/paperclip-discord-team/.local/.env; set +a; exec /path/to/node /path/to/paperclip-discord-team/dist/cli.js start --config /path/to/paperclip-discord-team/.local/paperclip-team.json</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>NODE_ENV</key>
+    <string>production</string>
+  </dict>
+
+  <!-- 登录后自动启动；仅在非零异常退出时按退避间隔重启，正常 stop/bootout 不拉起 -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>15</integer>
+
+  <key>StandardOutPath</key>
+  <string>/path/to/paperclip-discord-team/.local/logs/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/paperclip-discord-team/.local/logs/stderr.log</string>
+</dict>
+</plist>

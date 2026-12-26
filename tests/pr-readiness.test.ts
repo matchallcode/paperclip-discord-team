@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
-import { canRequestMerge } from '../src/pr-readiness.ts';
+import { test } from 'vitest';
+import { canRequestMerge } from '../src/pr-readiness.js';
 
 interface ReviewRecord {
   reviewer: unknown;

@@ -1,0 +1,13 @@
+{
+  "owner": "example",
+  "ownerId": 123,
+  "repositories": [
+    "example/demo"
+  ],
+  "requireActions": [
+    "example/demo"
+  ],
+  "workflowPaths": {
+    "example/demo": ".github/workflows/verify.yml"
+  }
+}
