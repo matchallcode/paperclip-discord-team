@@ -94,6 +94,15 @@ if(process.env.PDT_PI_HARNESS){
    assert.equal(requests[0].messages.at(-1).content.at(-1).image_url.url,'data:image/png;base64,AQID')
   }
  })
+ test('desktop exposes Pi tools from HOME, with no filenames in checkpoints',async t=>{
+  const input=sdk(t),requests=[],events=[]
+  const transport=fakeModel([['bash',{command:'printf desktop'}]],requests)
+  assert.deepEqual(await execute({...input,alias:null,pin:null,mode:'chat',desktop:true},m=>events.push(m),{transport}),{answer:'ok'})
+  assert.deepEqual(requests[0].tools.map(x=>x.function.name).sort(),['bash','edit','read','screen','write'])
+  assert.equal(requests[1].messages.at(-1).content,'desktop')
+  assert.deepEqual(events.map(x=>x.checkpoint?.phase||x.tool),['busy','bash','ready'])
+  assert.doesNotMatch(JSON.stringify(events),/printf/)
+ })
  test('Pi cancellation ends the shell and its active command',async t=>{
   const input=sdk(t),stop=new AbortController()
   const transport=fakeModel([['bash',{command:'echo $$ > child.pid; exec sleep 10'}]],[])
@@ -107,3 +116,15 @@ if(process.env.PDT_PI_HARNESS){
   assert.throws(()=>process.kill(pid,0),{code:'ESRCH'})
  })
 }
+
+test('desktop requests require a checkpoint handler and cannot widen a project review',async t=>{
+ const input=fixture(t)
+ assert.deepEqual(await runQwen({...input,alias:null,pin:null,mode:'chat',desktop:true},input.root),{error:'qwen_setup'})
+ assert.deepEqual(await execute({...input,mode:'review',desktop:true},assert.fail),{error:'qwen_setup'})
+})
+test('only the most recent tool image is sent back',()=>{
+ const img={type:'image',data:'pixels'}
+ const result=compact([{role:'toolResult',content:[img]},{role:'toolResult',content:[img]}],'')
+ assert.equal(result[0].content[0].type,'text')
+ assert.equal(result[1].content[0],img)
+})
