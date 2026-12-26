@@ -64,6 +64,17 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  const byThread=t=>db.prepare('select * from team_discussion where thread=? order by at desc,rowid desc limit 1').get(t)
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
  const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
+ function approvalSummary(d,t){
+    let summary=safeBody(d.plan.proposal)
+    if(d.repo?.multi&&d.plan.proposal.length>1200){
+      // post() already paginated the exact version that received all votes.
+      const {key}=d.adaptive.proposals.at(-1)
+      const first=d.receipts[key+':0']
+      if(!d.sent[key]||!numeric(first))throw Error('missing_proposal_receipt')
+      summary='请核对前文 [完整提案及文件清单](https://discord.com/channels/'+guildId+'/'+t+'/'+first+') 的全部分页，再确认开发。\n提案全文 SHA-256 · '+id(d.plan.proposal)
+    }
+    return summary
+ }
  const hashPlan=(m,t,d)=>d.local?id(JSON.stringify([m,t,guildId,parent,d.initiator,d.local,d.plan,d.models])):id(JSON.stringify([m,t,guildId,parent,d.initiator,d.text,d.plan,d.adaptive.participants,d.adaptive.ballots,...(d.repo?[d.repo]:[]),...(d.models?[d.models]:[])]))
  const mergeHash=d=>id(JSON.stringify([d.development.hash,d.development.result,...(d.moduleReview?[d.moduleReview]:[]),...(d.acceptance?[d.preflight,d.acceptance]:[])]))
  const unanimous=d=>d.plan&&d.adaptive?.status==='consensus'&&d.plan.version===d.adaptive.version&&
@@ -259,14 +270,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const opts={d,invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
-    let summary=safeBody(d.plan.proposal)
-    if(d.repo?.multi&&d.plan.proposal.length>1200){
-      // post() already paginated the exact version that received all votes.
-      const {key}=d.adaptive.proposals.at(-1)
-      const first=d.receipts[key+':0']
-      if(!d.sent[key]||!numeric(first))throw Error('missing_proposal_receipt')
-      summary='请核对前文 [完整提案及文件清单](https://discord.com/channels/'+guildId+'/'+t+'/'+first+') 的全部分页，再确认开发。\n提案全文 SHA-256 · '+id(d.plan.proposal)
-    }
+    const summary=approvalSummary(d,t)
     const content='**开工确认 · P'+d.plan.version+' · '+hash.slice(0,12)+'**\n'+summary+configLine+(d.local?'\n确认后将直接在对应 Mac 工作区读写多个文件并使用原生工具。不会创建 PR。':d.repo?.multi?'\n基于本机已提交版本，保留原工作区。'+(d.repo.github?'创建 PR，合并另行确认。':'仅创建本机分支。'):d.repo?'\n确认后将推送到 GitHub '+d.repo.visibility+' 仓库的新分支并创建 PR。合并另行确认。':'\n仅允许本机独立 Python 模块、单测和交叉审查。无部署和原仓库改动。')+'仅发起人可在 24 小时内确认。'+(d.local?'请先核实项目与权限。':'发送「调整 新需求」可重新提案。')
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认开发','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:dev:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.development={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
@@ -485,7 +489,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const ack=discord.respondToInteraction('paperclip',ix.interactionId,ix.interactionToken,{content,ephemeral:true}).catch(()=>{})
   if(accepted){
    if(action==='approve')schedule(row)
-   discord.editMessage('paperclip',row.thread,g.card,{content:content+'\n'+(merging?d.repo.base+' '+d.development.result.url+'\n'+d.development.result.head:safeBody(d.plan.proposal)+(d.models?'\n模型设置 · '+describe(d.models):'')),components:[]}).catch(()=>{})
+   discord.editMessage('paperclip',row.thread,g.card,{content:content+'\n'+(merging?d.repo.base+' '+d.development.result.url+'\n'+d.development.result.head:approvalSummary(d,row.thread)+(d.models?'\n模型设置 · '+describe(d.models):'')),components:[]}).catch(()=>{})
   }
   await ack
  }

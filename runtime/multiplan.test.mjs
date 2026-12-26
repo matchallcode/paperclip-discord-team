@@ -125,6 +125,13 @@ test('a 50-file proposal is paginated once and the owner card links to the six-v
  const [card]=h.cards(id)
  assert.ok(card.content.includes('https://discord.com/channels/'+guildId+'/'+id+'/'+first))
  assert.ok(card.content.includes(digest))
+ await runtime.coordinator.handleInteraction({kind:'component',receivedByBot:'paperclip',
+  guildId,channelId:id,userId:h.owner,messageId:card.id,interactionId:h.id(),
+  customId:card.components[0].components[1].custom_id})
+ const updated=h.edits.find(e=>e.m===card.id).payload
+ assert.ok(updated.content.length<=2000)
+ assert.ok(updated.content.includes(digest))
+ assert.deepEqual(updated.components,[])
 })
 
 test('a manifest beyond the full-review budget pauses before any partial ballot',async()=>{
