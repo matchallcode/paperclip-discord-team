@@ -1,6 +1,7 @@
 from pathlib import Path
 import os
 import stat
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -29,7 +30,7 @@ class Handoff(unittest.TestCase):
             for role in ('antigravity', 'codex'):
                 self.create(role)
                 self.create(role)
-        self.assertEqual(len(list(self.dir.iterdir())), 4)
+        self.assertEqual(len(list(self.dir.iterdir())), 5)
         for file in self.dir.iterdir():
             text=file.read_text()
             self.assertNotIn('_private',text)
@@ -51,3 +52,46 @@ class Handoff(unittest.TestCase):
         (self.root / 'handoffs').symlink_to(self.project)
         with self.assertRaises(PermissionError):
             self.create()
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mac launchers require BSD stat')
+    def test_hub_only_runs_upstream_locally_and_checks_workspace(self):
+        fake = self.root / 'fake agy'
+        fake.write_text('#!/bin/bash\nprintf "%s" "$*"\n')
+        fake.chmod(0o700)
+        with patch.dict(os.environ, {'PDT_AGY_BIN': str(fake)}):
+            self.create('antigravity')
+        args = [str(self.dir/'antigravity-hub.command')]
+        out = subprocess.run(args, capture_output=True, text=True, check=True)
+        self.assertEqual(out.stdout.splitlines()[-1], '--hub')
+        self.project.rename(self.root / 'moved')
+        self.project.mkdir()
+        self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
+
+    def test_live_handoff_includes_only_safe_metadata(self):
+        from handoff import _context
+        (self.project/'safe.py').touch()
+        (self.project/'.env').touch()
+        (self.project/'api_token.key').touch()
+        outside = self.root/'outside.py'
+        outside.touch()
+        (self.project/'linked.py').symlink_to(outside)
+        replay = [
+            dict(sessionUpdate='agent_thought_chunk', content='private_marker'),
+            dict(sessionUpdate='tool_call', status='completed', kind='execute', rawInput='private_marker'),
+            dict(sessionUpdate='tool_call', status='completed', kind='edit', rawOutput='private_marker',
+                 locations=[dict(path=str(p)) for p in self.project.iterdir()] + [dict(path=str(outside))])]
+        with patch('agy_native.history', return_value=replay) as load:
+            result = _context('/demo', self.project, SESSION, THREAD, [4, 1, 1])
+        load.assert_called_once_with(self.project, SESSION, binary='/demo')
+        for word in ('private_marker', '.env', 'api_token', 'linked', 'outside.py'):
+            self.assertNotIn(word, result)
+        self.assertIn('safe.py', result)
+        self.assertIn('编辑 4 次', result)
+        self.assertIn('编辑 1 次', result)
+
+    def test_replay_failure_does_not_leak_error(self):
+        from handoff import _context
+        with patch('agy_native.history', side_effect=ValueError('private_marker')):
+            result = _context('/demo', self.project, SESSION, THREAD, [0, 1, 1])
+        self.assertNotIn('private_marker', result)
+        self.assertIn('未能获取', result)

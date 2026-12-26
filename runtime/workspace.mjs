@@ -33,7 +33,6 @@ export function workspaceRequest(text,roles,previous,path=file){
  const pin=bind(alias,path)
  if(previous&&(pin!==previous.pin||alias!==previous.alias||role!==previous.role))throw Error('changed')
  const commands=[...prompt.matchAll(/(?:命令|运行|执行)\s*[：:]?\s*`([^`\n]+)`/gu)].map(m=>m[1])
- if(commands.some(x=>x.length>180||!/^[\w./][\w ./:=+-]*$/.test(x))||commands.length>4)throw Error('command')
  return {alias,role,pin,prompt,commands,session:previous?.session||null}
 }
 export function approvedScope(d){

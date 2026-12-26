@@ -51,3 +51,47 @@ test('never take a path or session from the message',t=>{
  chmodSync(h.projectFile,0o644)
  assert.throws(()=>parse('本机 demo 运行'))
 })
+for(const [kind,answer] of [['command',true],['edit',false]])test('native '+kind+' binds one decision to owner and card',async t=>{
+ const h=setup(t),responses=[]
+ h.flags.onExecute=async({permission,post})=>{
+  await post('codex','dev1','已调用原生工具 · read_file')
+  responses.push(await permission({kind,detail:'python3 -B -m unittest'}))
+ }
+ const thread=await h.send('本机 demo 修改和测试')
+ await h.click(pick(h,thread));await h.tick()
+ const card=pick(h,thread)
+ assert.match(card.buttons[0].custom_id,/^team:cmd:once:/)
+ for(const bad of [{userId:h.other},{messageId:h.id()},{channelId:h.id()},{guildId:h.id()},{receivedByBot:'codex'}])await h.click(card,0,bad)
+ assert.deepEqual(responses,[])
+ await Promise.all([h.click(card,answer?0:1),h.click(card,answer?1:0)])
+ await h.tick()
+ assert.deepEqual(responses,[answer])
+ assert.equal(JSON.parse(h.row(thread).payload).development.permissions.length,1)
+ assert.ok(h.edits.some(e=>e.payload.content.includes('read_file')))
+})
+test('sensitive and stopped native requests fail closed',async t=>{
+ const h=setup(t),answers=[],controller=new AbortController()
+ h.flags.onExecute=async({permission})=>{
+  for(const detail of ['token=example','\nrm','/Users/test/file','safe'])answers.push(await permission({kind:'command',detail},controller.signal))
+ }
+ const thread=await h.send('本机 demo 检查')
+ await h.click(pick(h,thread));await h.tick()
+ assert.equal(h.cards(thread).length,2)
+ controller.abort()
+ await h.click(pick(h,thread));await h.tick()
+ assert.deepEqual(answers,[false,false,false,false])
+})
+test('live timeline retains earlier pages and does not broadcast mentions',async()=>{
+ const {timeline}=await import('./live.mjs')
+ const pages=new Map()
+ const push=timeline({
+  async postMessage(role,t,{content}){const id=pages.size+1;pages.set(id,content);return {id}},
+  async editMessage(role,t,id,{content}){pages.set(id,content)}
+ },'codex','test','Codex',()=>false)
+ await push('@everyone')
+ for(let i=1;i<=29;i++)await push('step '+i,i===29)
+ assert.equal(pages.size,3)
+ const text=[...pages.values()].join('\n')
+ assert.doesNotMatch(text,/@everyone/)
+ assert.equal(text.match(/step /g).length,29)
+})

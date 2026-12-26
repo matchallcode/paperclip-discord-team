@@ -1,3 +1,4 @@
+import {timeline,commandCards} from './live.mjs'
 import {workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
 import {preferences,describe} from './modelprefs.mjs'
 import {readFileSync,renameSync,lstatSync} from 'node:fs'
@@ -44,6 +45,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  CREATE INDEX IF NOT EXISTS team_thread ON team_discussion(thread,at);
  CREATE TABLE IF NOT EXISTS team_control(message TEXT PRIMARY KEY, scope TEXT NOT NULL, action TEXT NOT NULL, at INTEGER NOT NULL);
  CREATE INDEX IF NOT EXISTS team_control_scope ON team_control(scope,message);`)
+ const commands=commandCards(discord)
  const prefs=preferences({db,discord,guildId,parent,owners})
  const get=m=>db.prepare('select * from team_discussion where message=?').get(m)
  const byThread=t=>db.prepare('select * from team_discussion where thread=? order by at desc,rowid desc limit 1').get(t)
@@ -182,13 +184,19 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
    save(row)
   }
+  const feeds=new Map()
   const ask=async(r,text,sid)=>{
    if(stopped())return {error:'stopped'}
    if(!enabled(r)||!text||text.length>6000||redactText(text).redacted||
      (['muse','dot','dot2','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
+   if(runtime.liveProgress??(invoke===run)){
+    if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
+    await feeds.get(r)('正在请求成员回复')
+   }
    const res=await enqueue('agent:'+r,()=>stopped()||d.adaptive&&
      (d.adaptive.status!=='running'||Date.now()-d.adaptive.startedAt>=45*60*1000)?{error:'stopped'}:invoke(r,text,sid,d.models?.[r]))
    if(stopped())return {error:'stopped'}
+   await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
    if(typeof res?.answer!=='string'||!res.answer.trim()||redactText(res.answer).redacted)
     return {error:String(res?.error||'no_shared_answer').replace(/[^a-zA-Z0-9_]/g,'').slice(0,50)}
    if(d.models?.[r]){
@@ -250,11 +258,31 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
        g.hash!==hashPlan(row.message,t,d)||row.recovering)return fail('需要重新核对授权或执行状态')
    try{if(bind(l.alias,runtime.projectFile)!==l.pin)return fail('项目已变更')}catch{return fail('项目不可用')}
    g.status='executing';save(row)
-   const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},{post,stopped})
+   const progress=timeline(discord,l.role,t,active[l.role],stopped)
+   const valid=()=>{
+    try{
+     const current=get(row.message),snapshot=JSON.parse(current.payload)
+     return current.state==='running'&&current.thread===t&&owners.includes(d.initiator)&&
+       snapshot.development?.status==='executing'&&snapshot.development.approvedBy===d.initiator&&
+       hashPlan(row.message,t,snapshot)===g.hash&&bind(l.alias,runtime.projectFile)===l.pin
+    }catch{return false}
+   }
+   const permission=async(request,signal)=>{
+    if((g.permissions?.length||0)>=20)return false
+    await progress(request.kind==='edit'?'等待文件审批':'等待命令审批')
+    const allowed=await commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:l.alias,name:active[l.role],
+     valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},request,signal)
+    await progress(allowed?'已授权一次':'未获授权')
+    return allowed&&valid()
+   }
+   await progress(l.session?'正在恢复原会话':'正在启动本机会话')
+   const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
+    {post:(_role,_key,text)=>progress(text),stopped,permission})
+   await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
    if(!result.ok&&result.error==='permission_required'){
     if(result.session)g.result={session:result.session}
-    return fail('反重力请求了本轮未批准的命令。请用「继续」指定测试命令或在 Mac 接手')
+    return fail('原生权限未通过，请检查本机状态后再续聊')
    }
    if(!result.ok||!result.session||!result.answer)return fail(result.error==='busy'?'该项目正在执行其他任务':'原生工具未完整返回 '+String(result.error||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,48))
    g.status='completed';g.result={session:result.session,events:result.events,handoff:result.handoff};save(row)
@@ -358,6 +386,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  }
  const original=coordinator.handleInteraction?.bind(coordinator)
  coordinator.handleInteraction=async ix=>{
+  if(ix.kind==='component'&&ix.customId?.startsWith('team:cmd:'))return commands.handle(ix)
   if(ix.kind==='component'&&ix.customId?.startsWith('team:models:'))return prefs.panel.handle(ix)
   if(ix.kind!=='component'||!/^team:(dev|merge):/.test(ix.customId))return original?.(ix)
   if(ix.receivedByBot!=='paperclip')return
@@ -480,7 +509,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!l||!models[l.role])throw Error()
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
    const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊':' · 新会话')+'\n'+l.prompt+
-    (l.role==='antigravity'?'\n反重力临时命令前缀 · '+(l.commands.join('、')||'未授予'):'\nCodex 工作区写入沙盒，不自动提权。')
+    '\n工作区沙箱。原生工具请求文件或命令权限时单独确认，不自动提权。'
    const data={local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
    const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
    if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)

@@ -1,25 +1,64 @@
 import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 import {createInterface} from 'node:readline'
-export async function launch(input,{post,stopped}) {
- const path=fileURLToPath(new URL(input.op==='workspace'?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
+
+// One outstanding decision per child. Never send a late answer to the next tool.
+async function decide(permission,request,lifetime){
+ if(typeof permission!=='function'||lifetime.aborted)return false
+ const signal=AbortSignal.any([lifetime,AbortSignal.timeout(180000)])
+ const aborted=new Promise(resolve=>signal.addEventListener('abort',()=>resolve(false),{once:true}))
+ try{
+  const value=await Promise.race([permission(request,signal),aborted])
+  return value===true&&!signal.aborted
+ }catch{return false}
+}
+export async function launch(input,{post,stopped,permission}) {
+ const local=input.op==='workspace'
+ const path=fileURLToPath(new URL(local?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
  if(stopped())throw Error('stopped')
- const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:input.models?2700000:1500000})
+ const timeout=input.models?2700000:1500000
+ const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:local?0:timeout})
+ const lifetime=new AbortController()
  const exit=new Promise(resolve=>{child.on('error',()=>resolve(-1));child.on('close',resolve)})
  child.stdin.on('error',()=>{})
- const kill=()=>{if(child.pid)try{process.kill(-child.pid,"SIGTERM")}catch{}};const timer=setInterval(()=>{if(stopped())kill()},500)
+ const kill=()=>{
+  if(local&&lifetime.signal.aborted)return
+  lifetime.abort()
+  if(child.pid)try{process.kill(-child.pid,local?'SIGKILL':'SIGTERM')}catch{}
+ }
+ if(local)child.once('exit',kill)
+ const limit=local?setTimeout(kill,timeout):null
+ const timer=setInterval(()=>{if(stopped())kill()},500)
  let result,seq=0
+ const seen=new Set()
  try{
   const lines=createInterface({input:child.stdout})
-  child.stdin.end(JSON.stringify(input))
+  if(local)child.stdin.write(JSON.stringify(input)+'\n')
+  else child.stdin.end(JSON.stringify(input))
   for await(const line of lines){
    if(stopped()||result||line.length>64000)throw Error('bad_stream')
    const event=JSON.parse(line)
    if(typeof event.ok==='boolean'){result=event;continue}
-   if(![input.developer,input.tester].includes(event.role)||typeof event.text!=='string'||++seq>40)throw Error('bad_event')
+   if(local&&event.permission){
+    const {id,kind,detail}=event.permission
+    if(event.role!==input.local.role||event.role!==input.developer||
+       typeof id!=='string'||!/^[0-9a-f]{32}$/.test(id)||seen.has(id)||seen.size>=40||
+       typeof kind!=='string'||!kind.trim()||kind.length>48||
+       typeof detail!=='string'||!detail.trim()||detail.length>1200)throw Error('bad_permission')
+    seen.add(id)
+    const allow=await decide(permission,{kind,detail},lifetime.signal)
+    if(stopped()||lifetime.signal.aborted||!child.stdin.writable)throw Error('stopped')
+    child.stdin.write(JSON.stringify({id,allow})+'\n')
+    continue
+   }
+   if(!(local?event.role===input.local.role:[input.developer,input.tester].includes(event.role))||typeof event.text!=='string'||++seq>(local?121:40))throw Error('bad_event')
    await post(event.role,'dev'+seq+':'+event.role,event.text.slice(0,1500))
   }
   if(await exit!==0||!result)return {ok:false}
   return result
- }finally{clearInterval(timer);if(child.exitCode===null)kill()}
+ }finally{
+  clearInterval(timer)
+  clearTimeout(limit)
+  if(child.exitCode===null||local)kill()
+ }
 }

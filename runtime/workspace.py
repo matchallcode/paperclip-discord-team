@@ -1,4 +1,5 @@
 """Project-scoped native CLI turns using the same approved team executor."""
+import select,signal,threading,time
 import hashlib,json,os,sys,uuid,fcntl,re,stat
 from pathlib import Path
 from execute import SENSITIVE,check,Stop,emit,choice_args
@@ -18,6 +19,36 @@ def directory(local):
     check(pin==local['pin'],'changed')
     return cwd
 
+def watch_parent():
+    # launch.mjs starts each local turn in its own process group. A hard
+    # bridge crash must also stop native grandchildren that outlive the pipe.
+    if os.getpgrp()!=os.getpid():return
+    parent=os.getppid()
+    def guard():
+        while parent!=1 and os.getppid()==parent:
+            time.sleep(1)
+        os.killpg(os.getpid(),signal.SIGKILL)
+    threading.Thread(target=guard,daemon=True).start()
+
+def ask(local,request):
+    if not isinstance(request,dict):return False
+    kind,detail=request.get('kind'),request.get('detail')
+    for value,limit in ((kind,48),(detail,1200)):
+        if (not isinstance(value,str) or not value.strip() or len(value.encode('utf-16-le'))>2*limit
+            or SENSITIVE.search(value) or str(Path.home()) in value
+            or re.search(r'[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]',value)):
+            return False
+    if '\n' in kind:return False
+    nonce=uuid.uuid4().hex
+    emit(role=local['role'],permission=dict(id=nonce,kind=kind,detail=detail))
+    check(select.select([sys.stdin],[],[],185)[0],'permission_timeout')
+    line=sys.stdin.readline(256)
+    check(line.endswith('\n'),'permission_closed')
+    reply=json.loads(line)
+    check(isinstance(reply,dict) and reply.get('id')==nonce and type(reply.get('allow')) is bool,
+          'invalid_decision')
+    return reply['allow'] and directory(local).is_dir()
+
 def main(q):
     local=q['local']
     cwd=directory(local)
@@ -30,41 +61,48 @@ def main(q):
     lock=ROOT/'workspace-locks'
     lock.mkdir(mode=0o700,exist_ok=True)
     counts={}
+    gate=threading.Lock()
+    def permission(request):
+        with gate:return ask(local,request)
     def event(kind):
-        if kind not in ('command','edit','test'):return
+        label={'command':'已调用本机命令工具','edit':'已调用文件编辑工具','test':'已调用测试工具'}.get(kind)
+        if re.fullmatch(r'tool:[a-zA-Z0-9_.-]{1,64}',kind):
+            label='已调用原生工具 · '+kind[5:]
+            kind='tool'
+        if not label:return
         counts[kind]=counts.get(kind,0)+1
-        if counts[kind]==1:emit(role=role,text={'command':'已调用本机命令工具','edit':'已调用文件编辑工具','test':'已调用测试工具'}[kind])
+        if sum(counts.values())<=120:emit(role=role,text=label)
+        elif sum(counts.values())==121:emit(role=role,text='工具事件超过 120 条，后续仅展示审批和结果')
     with (lock/local['pin']).open('a') as f:
         try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:raise Stop('busy')
         prompt=('Work only in this approved project. Follow its instructions. Keep all existing user edits. '
                 'Do not access credentials, publish, push, deploy, install services, or change external settings. '
-                'Use local tools for the request. Report in Chinese what changed, test results and any blocks, '
+                'Use local tools for the request. Report in Chinese a concise public rationale, what changed, test results and any blocks, '
                 'without absolute paths, secrets, logs or private file contents. User request:\n'+local['prompt'])
         if role=='codex':
             from codex_native import run
-            new,answer=run(cwd,prompt,choice,sid,event)
         elif role=='antigravity':
             from agy_native import run
-            prompt=('Use native list_dir, view_file, write_file and edit tools for all file operations. '
-                    'Never run ls, pwd, cat, shell wrappers, or any command except the following exact approved '
-                    'test commands in the working directory, without cd or any extra options. '
-                    'If a command is unavailable, stop and report what is missing. '
-                    +json.dumps(local['commands'])+'\n'+prompt)
-            new,answer=run(cwd,prompt,choice,sid,event,allowed_commands=local['commands'])
+            prompt=('Use native file tools for directory listings, reading and editing. '+prompt)
         else:raise Stop('role')
+        prompt=('Run only commands needed for the approved request, in the project directory. '
+                'Use native permission requests. Never bypass a denial or retry a denied operation. '
+                'If blocked, explain the issue and stop. '+prompt)
+        new,answer=run(cwd,prompt,choice,sid,event,permission=permission)
         check(str(uuid.UUID(new))==new and (not sid or new==sid),'wrong_session')
         check(directory(local)==cwd,'changed')
         text=answer.strip()
         if SENSITIVE.search(text) or str(Path.home()) in text:text='结果可能包含敏感信息，请在 Mac 客户端查看。'
         exported=True
-        try:write_handoff(ROOT,cwd,role,new,local['alias'],local['prompt'],text,q['thread'])
+        try:write_handoff(ROOT,cwd,role,new,local['alias'],local['prompt'],text,q['thread'],events=counts)
         except Exception:exported=False
         return dict(ok=True,session=new,answer=text[:3400],events=counts,handoff=exported)
 
 if __name__=='__main__':
     os.umask(0o077)
-    try:result=main(json.load(sys.stdin))
+    watch_parent()
+    try:result=main(json.loads(sys.stdin.readline(65536)))
     except AgyError as exc:
         result=dict(ok=False,error=str(exc),session=exc.session if str(exc)=='permission_required' else None)
     except Exception as exc:

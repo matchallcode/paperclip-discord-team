@@ -49,8 +49,9 @@ export function harness({task='开发一个 Python 加法函数 add', expected,p
    selected.push([role,choice]);return {...await raw(role,prompt),confirmed:choice}
   }
 
-  async function execute(input,{stopped}){
+  async function execute(input,{stopped,permission,post}){
     executions.push({input,stopped})
+    if(flags.onExecute)await flags.onExecute({permission,post})
     if(flags.latch)await flags.latch.promise
     if(input.op==='workspace')return {ok:true,session:'00000000-0000-4000-8000-000000000123',answer:'done',events:{test:1}}
     return {ok:true,tests:5,digest:'a'.repeat(64)}
