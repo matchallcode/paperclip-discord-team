@@ -138,7 +138,9 @@ test('long review keeps the last finding and every page in the original thread',
  const report=Array.from({length:460},(_,i)=>'审查项 '+i+' 实际核验文件和行为').join('\n')+'\n全文结束标记'
  h.flags.nativeAnswer=report
  const thread=await h.send('审核 demo PR 42')
- const pages=h.sent.filter(x=>x.channelId===thread&&x.role==='codex')
+ const messages=h.sent.filter(x=>x.channelId===thread&&x.role==='codex')
+ assert.match(messages[0].content,/执行记录|实时进度/)
+ const pages=messages.slice(1)
  assert.ok(pages.length>=4)
  const body=pages.map(x=>x.content.split('\n').slice(1,-1).join('\n')).join('\n')
  assert.equal(body,report)

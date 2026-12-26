@@ -18,7 +18,7 @@ class ReviewContext(TestCase):
         self.git('remote', 'add', 'origin', 'git@github.com:org/demo.git')
         self.info = dict(number=18, state='open', merged=False, draft=False, changed_files=1,
                          base=dict(repo=dict(full_name='Org/demo'), sha='a'*40), head=dict(sha='b'*40))
-        self.files = [dict(filename='src/main.py', changes=3, patch='@@ -1 +1 @@\n-old()\n+new()')]
+        self.files = [dict(filename='src/main.py', status='modified', changes=2, patch='@@ -1 +1 @@\n-old()\n+new()')]
         self.runs = dict(total_count=1,check_runs=[dict(name='unit', head_sha='b'*40,
                                                        status='completed', conclusion='failure')])
         self.legacy = dict(total_count=0,statuses=[])
@@ -77,7 +77,8 @@ class ReviewContext(TestCase):
     def test_no_raw_identity_secrets_or_unsafe_files(self):
         self.files[0]['patch'] += ('\n+password = "never-print"\n+https://host/abc\n+user@example.com'
                                    '\n+-----BEGIN PRIVATE KEY-----\n+ABCD\n+-----END PRIVATE KEY-----')
-        self.files.extend([dict(filename=n,patch='+blocked') for n in
+        self.files[0]['changes']=8
+        self.files.extend([dict(filename=n,status='modified',patch='+blocked') for n in
                            ['.env','private/k.py','../outside.py','keys/access.ts','secrets.py']])
         self.info['changed_files'] = len(self.files)
         self.runs['check_runs'][0]['name'] = 'user@example.com'
@@ -86,15 +87,26 @@ class ReviewContext(TestCase):
             self.assertNotIn(term,result)
         public_text(result,18000)
 
-    def test_big_pr_spreads_samples_and_reports_truncation(self):
-        self.files = [dict(filename=f'dir{i//100}/m{i}.ts' if i>=100 else f'dir{i}x/m{i}.ts',changes=500,patch='+sample()\n'*500)
+    def test_all_pages_and_all_changed_lines(self):
+        self.files = [dict(filename=f'dir{i//100}/m{i}.ts' if i>=100 else f'dir{i}x/m{i}.ts',status='added',changes=500,patch='+sample()\n'*500)
                       for i in range(557)]
         self.info['changed_files'] = len(self.files)
         result = ctx.review(self.cwd)
-        self.assertLessEqual(len(result),18000)
-        for term in ['557','dir0x/','dir2/','dir5/','抽样']:
+        self.assertEqual(result.count('+sample()'),557*500)
+        for term in ['557','dir0x/','dir2/','dir5/']:
             self.assertIn(term,result)
-        self.assertLessEqual(self.api.call_count,9)
+        self.assertEqual(self.api.call_count,11)
+
+    def test_missing_patch_and_count_mismatch(self):
+        self.info.update(additions=1,deletions=1)
+        self.files[0].update(additions=1,deletions=1,patch='+only')
+        fixed=dict(self.files[0],patch='-old\n+complete')
+        with patch('pr_git.files',return_value=[fixed]) as git:
+            self.assertIn('+complete',ctx.review(self.cwd))
+            git.assert_called_once()
+            self.info.update(additions=2)
+            with self.assertRaisesRegex(Stop,'github_incomplete_diff'):
+                ctx.review(self.cwd)
 
     def test_moving_head_and_errors_do_not_leak(self):
         changed = dict(self.info,head={'sha':'c'*40})

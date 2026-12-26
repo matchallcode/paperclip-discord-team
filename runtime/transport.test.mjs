@@ -7,7 +7,7 @@ import {pathToFileURL} from 'node:url'
 import {bind} from './workspace.mjs'
 
 // Use the real JS/Python pipe with an isolated adapter, no live CLI or credentials.
-async function fixture(t,role='antigravity'){
+async function fixture(t,role='antigravity',many=false){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'pdt-transport-')))
  t.after(()=>rmSync(dir,{recursive:true,force:true}))
  const file=name=>join(dir,name)
@@ -20,6 +20,9 @@ async function fixture(t,role='antigravity'){
 class AgyError(Exception):pass
 def run(cwd,prompt,choice,sid,event,*,permission):
     for i in range(32):event('tool:view_file')
+    if ${many?'True':'False'}:
+        decisions=[permission(dict(kind='command',detail='python3 -V')) for _ in range(45)]
+        return 'bd1a302a-8a47-4142-8e9a-d86637eb3554',str(sum(decisions))
     denied=permission(dict(kind='command',detail='token=masked123'))
     one=permission(dict(kind='command',detail='python3 -V'))
     two=permission(dict(kind='command',detail='python3 -V'))
@@ -72,4 +75,12 @@ test('a positive reply is not applied after a change to the project binding',asy
  const result=await run({permission(){run.rebind();return true}})
  assert.equal(result.ok,false)
  assert.equal(result.error,'changed')
+})
+
+test('native command decisions continue beyond forty without reusing approval',async t=>{
+ const run=await fixture(t,'antigravity',true)
+ let decisions=0
+ const result=await run({permission:()=>++decisions===45})
+ assert.equal(decisions,45)
+ assert.equal(result.answer,'1')
 })

@@ -300,6 +300,9 @@ def _run(wd, argv, env, index, *, sealed=True, files=(), timeout=DEFAULT_TIMEOUT
                 log.seek(max(0,log.tell()-2**20))
                 return {'tests':'N/A'} if argv==INSTALL else _counts(log.read(2**20))
             if proc.returncode:
+                if proc.returncode==2 and argv[:4]==['python3','-I','-B','-c'] and argv[-2] in ('pr_scope','ci_select'):
+                    raise SuiteFailure('android_build_required' if argv[-2]=='pr_scope'
+                                       else 'additional_ci_required')
                 # Private bounded diagnostics only. No paths or output on stdout.
                 log.seek(max(0,log.tell()-65536))
                 with tempfile.NamedTemporaryFile(prefix='team-suite-failed-',suffix='.log',
@@ -311,7 +314,7 @@ def _run(wd, argv, env, index, *, sealed=True, files=(), timeout=DEFAULT_TIMEOUT
         raise SuiteFailure(f'suite_{index}_unavailable') from None
 
 
-def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False):
+def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False,changed=()):
     with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
         files=_preflight(tree)
         wd=Path(tmp)/'project'
@@ -323,7 +326,26 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False):
                        len(cmd)>1 and cmd[1] in ('install','i','fetch') for cmd in commands))
             env=_environment(wd.parent,pnpm,cache=cache,tools=tools)
             for index,argv in enumerate(commands,1):
-                counts.append(_run(wd,argv,env,index,files=files,timeout=timeout))
+                if argv[0]=='team-scope':
+                    check(len(argv)==2 and argv[1] in ('ci_select','pr_scope')
+                          and isinstance(changed,(list,tuple)) and changed,'invalid_scope')
+                    from gitops import source_path
+                    changed=[source_path(n) for n in changed]
+                    selector = ('scripts/ci_select.py' if argv[1]=='ci_select'
+                                else '.github/scripts/pr_scope.py')
+                    check(all(n.casefold()!=selector.casefold() for n in changed),'selector_changed')
+                    if argv[1]=='ci_select':
+                        # The system tz database is a symlink outside /usr/share on macOS.
+                        zones=Path('/usr/share/zoneinfo').resolve()
+                        if zones.is_dir():
+                            _cache_copy(zones,wd.parent/'zoneinfo')
+                            env['PYTHONTZPATH']=str(wd.parent/'zoneinfo')
+                    source=Path(__file__).with_name('team_scope.py').read_text()
+                    argv=['python3','-I','-B','-c',source,argv[1],json.dumps(list(changed))]
+                result=_run(wd,argv,env,index,files=files,timeout=timeout)
+                if commands[0][0]=='team-scope' and not all(result.get('unittest') or [0]):
+                    raise SuiteFailure('missing_scope_tests')
+                counts.append(result)
             return
         if repeat==FLUTTER_INSTALL:
             env=_environment(wd.parent,False,tools={'flutter'})
@@ -345,7 +367,7 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False):
                 counts.append(_run(wd,argv,env,index,sealed=False,files=files,timeout=timeout))
 
 
-def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT):
+def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT,changed=()):
     """Call only after verifying the pinned local plan and separate native consent.
 
     Seatbelt cannot be nested on macOS. For projects exercising Seatbelt itself
@@ -359,9 +381,11 @@ def verify(tree,commands,native=(),*,timeout=DEFAULT_TIMEOUT):
         check(isinstance(argv,list) and argv and all(
             isinstance(s,str) and s and len(s)<=1024 and not re.search(r'[\x00-\x1f]',s)
             for s in argv) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*',argv[0]),'invalid_suite')
+    if any(argv[0]=='team-scope' for argv in [*commands,*native]):
+        check(len(commands)==1 and not native,'invalid_scope')
     try:
         counts=[]
-        _phase(Path(tree),commands,counts,timeout)
+        _phase(Path(tree),commands,counts,timeout,changed=changed)
         if native:
             _phase(Path(tree),native,counts,timeout,offset=len(commands),repeat=(
                 FLUTTER_INSTALL if flutter_plan(commands,native) else commands[0]==INSTALL))

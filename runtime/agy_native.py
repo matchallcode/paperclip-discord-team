@@ -1,5 +1,6 @@
 """One sandboxed Antigravity ACP process per approved workspace turn."""
 from contextlib import contextmanager, nullcontext
+import fcntl
 import tempfile
 import stat
 import hashlib
@@ -100,7 +101,7 @@ class _ACP:
         self.denied = False
         self.messages = {}
         self.actions = []
-        self.visible = None  # Only the explicit local transcript reader opts in.
+        self.visible = None  # Only explicit local replay and desktop continuity checks opt in.
 
     def send(self, **data):
         self.child.stdin.write(json.dumps(dict(jsonrpc='2.0', **data)).encode() + b'\n')
@@ -192,7 +193,7 @@ class _ACP:
         self.sid = actual
         return info
 
-    def turn(self, target, prompt, *, read_only=False, network=False):
+    def turn(self, target, prompt, *, read_only=False, network=False, on_created=None):
         info = self.load()
         actual = self.sid
         if target not in {x['modelId'] for x in info['models']['availableModels']}:
@@ -202,6 +203,8 @@ class _ACP:
             raise AgyError('agy_mode_unavailable', actual)
         self.rpc(3, 'session/set_mode', sessionId=actual, modeId=mode)
         self.rpc(4, 'session/set_model', sessionId=actual, modelId=target)
+        if on_created:
+            on_created(actual)
         result = self.rpc(5, 'session/prompt', sessionId=actual, prompt=[{'type': 'text', 'text': prompt}])
         if self.denied:
             raise AgyError('permission_required', actual)
@@ -213,8 +216,43 @@ class _ACP:
         return actual, answer
 
 
+@contextmanager
+def desktop_guard(root):
+    # Different project locks may still share the same desktop language server.
+    from handoff import _private_dir
+    locks = root / 'workspace-locks'
+    _private_dir(locks)
+    fd = os.open(locks/'antigravity-desktop', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise AgyError('desktop_busy') from exc
+        yield
+
+
+class _DesktopReplay:
+    """Only the last user turn and reply, in memory. ACP user IDs may be absent."""
+    def __init__(self):
+        self.users = 0
+        self.user = self.reply = ''
+        self.last = None
+
+    def __call__(self, kind, key, text):
+        if kind == 'user_message_chunk':
+            if self.last != (kind, key):
+                self.users += 1
+                self.user = self.reply = ''
+            self.user = (self.user + text)[-512:]
+        elif kind == 'agent_message_chunk':
+            if self.last != (kind, key):
+                self.reply = ''
+            self.reply += text
+        self.last = (kind, key)
+
+
 def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
-        allowed_commands=(), permission=None, read_only=False, desktop=False, network=False):
+        allowed_commands=(), permission=None, read_only=False, desktop=False, network=False, on_created=None):
     # The legacy keyword is accepted for compatibility. It confers no permission.
     del allowed_commands
     if type(network) is not bool or (network and (read_only or not callable(permission))):
@@ -227,10 +265,29 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
             'none', 'auto', 'low', 'medium', 'high', 'xhigh', 'max'):
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
-    if desktop and (not session or read_only):
+    if ((desktop and (read_only or (not session and not callable(on_created)))) or
+            (on_created is not None and (not desktop or session is not None))):
         raise AgyError('desktop_binding_required')
-    with _client(cwd, session, event, None if read_only else permission, read_only=read_only, desktop=desktop, network=network) as client:
-        return client.turn(target, prompt, read_only=read_only, network=network)
+    with (desktop_guard(Path(__file__).resolve().parent) if desktop else nullcontext()):
+        binary = _binary() if desktop else None
+        with _client(cwd, session, event, None if read_only else permission, binary=binary,
+                     read_only=read_only, desktop=desktop, network=network) as client:
+            if desktop:
+                before = client.visible = _DesktopReplay()
+            actual, answer = client.turn(target, prompt, read_only=read_only, network=network,
+                                         **({"on_created": on_created} if on_created else {}))
+        if desktop:
+            # A successful prompt does not guarantee the App store was updated.
+            # Replay in a fresh upstream process after the writer has exited.
+            after = _DesktopReplay()
+            try:
+                replay_project(cwd, actual, binary, after, desktop=True)
+            except (AgyError, OSError, subprocess.SubprocessError) as exc:
+                raise AgyError('desktop_replay_unverified', actual) from exc
+            if (after.users <= before.users or after.reply.strip() != answer or
+                    not after.user.rstrip().endswith(prompt.rstrip()[-256:])):
+                raise AgyError('desktop_replay_unverified', actual)
+        return actual, answer
 
 
 def replay_project(cwd, session, binary, visible=None, *, desktop=False):

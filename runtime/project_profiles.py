@@ -168,9 +168,50 @@ _REASONS = {
 }
 
 
+def _android_needs(cwd, sha, names):
+    # Presence hints only. Never mount SDKs, credentials or Gradle caches into
+    # the sandbox, or implicitly opt into an unsealed native build.
+    home = Path.home()
+    workflow = _read(cwd, sha, '.github/workflows/pr-checks.yml')
+    wrapper = _read(cwd, sha, 'gradle/wrapper/gradle-wrapper.properties')
+    settings = _read(cwd, sha, 'settings.gradle.kts') if 'settings.gradle.kts' in names else ''
+    missing = []
+    java = re.search(r"""java-version:\s*['"]?(\d{1,2})\b""", workflow)
+    if java:
+        version = java[1]
+        if not any(p.is_file() for p in (
+            Path(f'/opt/homebrew/opt/openjdk@{version}/bin/java'),
+            Path(f'/Library/Java/JavaVirtualMachines/temurin-{version}.jdk/Contents/Home/bin/java'))):
+            missing.append('JDK'+version)
+    for sdk in sorted(set(re.findall(r'platforms;android-(\d+(?:\.\d+)?)',workflow))):
+        if not (home/f'Library/Android/sdk/platforms/android-{sdk}/android.jar').is_file():
+            missing.append('SDK'+sdk)
+    gradle = re.search(r'gradle-(\d+(?:\.\d+){1,3})-(bin|all)\.zip',wrapper)
+    if gradle:
+        version = gradle[1]
+        cache = home/f'.gradle/wrapper/dists/gradle-{version}-{gradle[2]}'
+        if not any(cache.glob(f'*/gradle-{version}/bin/gradle')):
+            missing.append('Gradle'+version)
+    extra = re.findall(r'(?m)^\s*path: (\.ci/[a-zA-Z0-9_-]+)\s*$', workflow)
+    siblings = re.findall(r'file\("\.\./([a-zA-Z0-9_-]+)"\)', settings)
+    if extra and not all((cwd/n).is_dir() for n in extra) and not any(
+            (cwd.parent/n).is_dir() for n in siblings):
+        missing.append('外部补丁源')
+    return '常规位置未找到'+'、'.join(missing) if missing else '仍需核对版本和补丁'
+
+
 def _scan(cwd, sha):
     entries = git._git(cwd, 'ls-tree', '-rz', '--name-only', sha).decode().split('\0')
     names = set(entries)
+    if {'scripts/ci_select.py', 'scripts/test_ci_select.py'} <= names and any(
+            n.startswith('services/') and n.endswith('/requirements.txt') for n in names):
+        return dict(stack='Monorepo',commands=[['team-scope','ci_select']],
+                    reason='上游 CI 路由和测试，限离线可验证的 Python 服务、CI 工具及文档')
+    if {'.github/scripts/pr_scope.py','scripts/check_architecture.py',
+        'scripts/tests/test_architecture.py','gradle/wrapper/gradle-wrapper.properties',
+        '.github/workflows/pr-checks.yml','gradlew'} <= names:
+        return dict(stack='Android', commands=[['team-scope','pr_scope']],
+                    reason='限非 Android 范围及架构测试，编译另配。'+_android_needs(cwd,sha,names))
     stacks = [label for manifest, label in (
         ('package.json', 'Node'), ('pyproject.toml', 'Python'), ('Cargo.toml', 'Rust'),
         ('go.mod', 'Go'), ('Package.swift', 'Swift'), ('pom.xml', 'Maven')) if manifest in names]
@@ -231,6 +272,9 @@ def _missing_tools(commands):
     tools = {cmd[0] for cmd in commands}
     if any(cmd[0]=='python3' and cmd[-2:] == ['-m', 'pytest'] for cmd in commands):
         tools.add('pytest')
+    if 'team-scope' in tools:
+        tools.remove('team-scope')
+        tools.add('python3')
     if 'flutter' in tools and flutter_sdk():
         tools.remove('flutter')
     if 'cargo' in tools and (rust_toolchain()/'bin/cargo').is_file():
@@ -272,7 +316,8 @@ def _entry(alias, path, profiles):
         reason = _REASONS.get(str(exc), '待核验')
     if mode=='单人' and alias not in profiles:
         if stack=='—' and _detached(cwd):
-            return dict(stack='Python',mode='团队副本',reason='仅根目录 Python 快照和独立分支')
+            from detached_project import profile
+            return profile(cwd)
         reason='团队只读规划，'+reason
     elif mode=='团队待准备':
         reason='团队只读规划，'+reason

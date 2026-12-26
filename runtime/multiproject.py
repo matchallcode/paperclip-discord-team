@@ -45,7 +45,7 @@ def project(q,root):
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
     copy_id=None
-    if not (cwd/'.git').exists():
+    if not (cwd/'.git').exists() or (cwd/'Cargo.toml').is_file():
         from detached_project import eligible,snapshot
         if eligible(cwd):
             try:
@@ -91,7 +91,8 @@ def project(q,root):
     check(set(paths)==set(AUTHORS) and all(isinstance(x,list) and x for x in paths.values()),'assignment')
     names=[source_path(f) for files in paths.values() for f in files]
     if copy_id:
-        check(all(re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*[.]py',n) for n in names),'detached_scope')
+        from detached_project import editable
+        check(all(editable(cwd,n) for n in names),'detached_scope')
     check(len(set(f.lower() for f in names))==len(names),'overlapping_files')
     reviewers=set(q.get('reviewers',REVIEWERS))
     check(reviewers and reviewers<=REVIEWERS and set(q['criteria'])==reviewers,'criteria')
@@ -199,7 +200,7 @@ def project(q,root):
         if state.get('suites'):
             return receipt()
         try:
-            result=verify(tree,conf['commands'],native=conf['native'])
+            result=verify(tree,conf['commands'],native=conf['native'],changed=names)
         except SuiteFailure as exc:
             check(fingerprint(tracked(tree))==digest,'snapshot_changed')
             signature=fingerprint(exc.diagnostic)

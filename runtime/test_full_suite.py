@@ -143,3 +143,36 @@ fs.writeFileSync('input','test')
             suite.verify(self.source,[suite.FLUTTER_INSTALL,suite.FLUTTER_ANALYZE],native=[suite.FLUTTER_TEST])
         self.assertEqual(run.call_count,3)
         self.assertTrue(all(step.kwargs.get('sealed',True) for step in run.call_args_list))
+
+    def test_team_scope_requires_immutable_selector_and_sealed_single_stage(self):
+        cmds=[['team-scope','ci_select']]
+        for changed, native, code in [
+            ([],[],'invalid_scope'), (['scripts/ci_select.py'],[],'selector_changed'),
+            (['scripts/CI_SELECT.py'],[],'selector_changed'), (['README.md'],cmds,'invalid_scope')]:
+            with self.assertRaisesRegex(Stop,code):
+                suite.verify(self.source,cmds,native=native,changed=changed)
+
+    @skipUnless(sys.platform=='darwin','macOS sandbox')
+    def test_upstream_selectors_run_only_in_sandbox_and_fail_on_uncovered_matrix(self):
+        scripts=self.source/'scripts'
+        (scripts/'tests').mkdir(parents=True)
+        (self.source/'.github/scripts').mkdir(parents=True)
+        test='import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): pass'
+        (scripts/'test_ci_select.py').write_text(test)
+        (scripts/'tests/test_architecture.py').write_text(test)
+        (scripts/'check_architecture.py').write_text("open('marker','w').close()")
+        (self.source/'.github/scripts/pr_scope.py').write_text(
+            "def android_change(p): return p.startswith('app/')\ndef forbidden_path(p): return False")
+        (scripts/'ci_select.py').write_text(
+            "METADATA_FILES={'README.md'}\nCI_ONLY_FILES=set()\n"
+            "def select_checks(paths): return {'python_services':[]}\n"
+            "select_website_checks=select_extra_checks=select_checks\n"
+            "def select_extended_checks(paths): return {'php': 'docs/x.md' in paths}")
+        for name,extra,code in [('ci_select','docs/x.md','additional_ci_required'),
+                                ('pr_scope','app/Main.kt','android_build_required')]:
+            cmd=[['team-scope',name]]
+            result=suite.verify(self.source,cmd,changed=['README.md'])
+            self.assertEqual(result['counts'][0]['unittest_pass'],1)
+            with self.assertRaisesRegex(suite.SuiteFailure,code):
+                suite.verify(self.source,cmd,changed=['README.md',extra])
+        self.assertFalse((self.source/'marker').exists())

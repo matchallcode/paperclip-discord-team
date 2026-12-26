@@ -22,7 +22,7 @@ scripts/stage-team.sh ../team-release
 
 在已配置的私有父频道使用真实的 Discord 成员提及。下面的项目名需要预先绑定。
 
-- `@Codex 审核一下 demo-app 最新的 PR` 会自动从绑定仓库读取提交、CI 和脱敏差异。可改为 `@Antigravity review demo-app PR 42`。大 PR 会明确标注抽样范围。
+- `@Codex 审核一下 demo-app 最新的 PR` 会自动从绑定仓库读取提交、CI 和脱敏差异。可改为 `@Antigravity review demo-app PR 42`。大 PR 按文件清单分批审查，显示进度、脱敏与非文本数量，全部批次返回后发汇总和逐批原文。
 - `@Codex 修复 demo-app 的导出并跑完整测试` 会提供开工卡。也可以用 `@Antigravity 本机 demo-app 需求` 精确选项目。确认后在真实目录使用原生工具。多项目歧义请拆成独立请求。
 - `@Muse 用云电脑检查公开页面并报告依据` 或直接提及任一 Dot。独立的临时编程验证可用 `@OpenClaw 云端实验 写一个 Python 函数并测试`，不操作项目仓库。云端使用各自账号提供的工具。发起人直接交办的任务和代理转述的材料有不同权限。
 

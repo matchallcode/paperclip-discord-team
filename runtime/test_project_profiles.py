@@ -174,3 +174,16 @@ class TestProjectProfiles(TestCase):
             with patch('project_profiles.discover',return_value=dict(proposal,**bad)):
                 with self.assertRaisesRegex(Stop,'missing_suite'):
                     multiproject.config('demo',self.repo)
+
+    def test_ci_select_and_android_discovery_never_import_repo(self):
+        for selector, files, stack, action in (
+            ('scripts/ci_select.py', ['scripts/test_ci_select.py','services/sample/requirements.txt'], 'Monorepo', 'ci_select'),
+            ('.github/scripts/pr_scope.py',['scripts/check_architecture.py','scripts/tests/test_architecture.py',
+                'gradle/wrapper/gradle-wrapper.properties','.github/workflows/pr-checks.yml','gradlew'],
+                'Android', 'pr_scope')):
+            self.commit({selector:'raise SystemExit(99)', **dict.fromkeys(files,'fixture')})
+            found = profiles.inventory()['demo']
+            self.assertEqual((found['stack'],found['mode']),(stack,'团队本地'))
+            self.assertEqual(multiproject.config('demo',self.repo)['commands'],[['team-scope',action]])
+            self.git('rm',selector)
+            self.git('commit','-m','remove selector')
