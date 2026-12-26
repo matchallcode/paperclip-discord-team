@@ -1,3 +1,4 @@
+import {dashboard} from './dashboard.mjs'
 import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
 import {accept} from './acceptance.mjs'
 import {timeline,commandCards,clawStream} from './live.mjs'
@@ -329,14 +330,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     await notify('仓库任务需要明确目标和两个文件路径。例如「开发 owner/仓库名 src/name.ts tests/name.test.ts 具体需求」。')
     row.state='attention';save(row);return
    }
-   const info=await ops({...target,op:'inspect'},{stopped})
+   const {outline,...info}=await ops({...target,op:'inspect',...(target.multi?{brief:d.text}:{})},{stopped})
+   if(target.multi&&outline)opts.outline=outline
    if(stopped())return
    if(!info.ok){await notify(target.multi?'本机团队配置或 Git 基线未通过校验 · '+(info.error||'unknown'):'无法核对 GitHub 仓库和默认分支，已停止。');row.state='attention';save(row);return}
    d.repo=target.multi?{...target,...info}:{...target,base:info.base,baseSha:info.baseSha,repoId:info.repoId,visibility:info.visibility};save(row)
   }
   async function mergeCard(r,prefix=''){
     const nonce=randomUUID(),hash=mergeHash(d)
-    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+(d.repo.multi?'双方互审通过，四方同意，完整检查 '+r.tests+' 条。修改 '+Object.keys(r.hashes).length+' 个文件。':d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。')+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
+    const content=prefix+(d.acceptance?'发布前用例 4/4，发布后独立复核 4/4 通过。\n':'')+'**合并确认 · '+hash.slice(0,12)+'**\n'+r.url+'\n'+r.branch+' → '+d.repo.base+'\n候选 '+r.head+'\n基线 '+d.repo.baseSha+'\n'+(d.repo.multi?'双方互审通过，'+Object.keys(d.moduleReview.decisions).length+' 位独立评审同意。合并后仅尝试快进匹配的干净默认分支。完整检查 '+r.tests+' 条。修改 '+Object.keys(r.hashes).length+' 个文件。':d.repo.source+' · '+d.repo.test+'\n文件级测试通过 '+r.tests+' 项，双方审查通过。')+safeBody(r.ciSummary||'项目 CI 未核实。')+'仅发起人可确认，24 小时有效。停止将保留 PR。'
     const card=await discord.postMessage('paperclip',t,{content,components:[{type:1,components:['确认合并','停止'].map((label,i)=>({type:2,style:i?4:3,label,custom_id:'team:merge:'+(i?'stop':'approve')+':'+row.message+':'+nonce}))}]})
     d.merge={status:'pending',card:card.id,hash,nonce,expires:Date.now()+86400000}
     storeCard(row,card)
@@ -351,7 +353,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(stopped())return
    if(g.result.ok){
     g.status='merged'
-    g.notice={content:safeBody('✅ 已合并 '+r.url+' 到 '+d.repo.base+'。合并提交 '+g.result.mergeSha)+'\n[pdt:'+session('merged').slice(0,16)+']',attempts:0,after:g.card}
+    g.notice={content:safeBody('✅ 已合并 '+r.url+' 到 '+d.repo.base+'。合并提交 '+g.result.mergeSha+(g.result.follow?' · '+g.result.follow:''))+'\n[pdt:'+session('merged').slice(0,16)+']',attempts:0,after:g.card}
     row.state='done';save(row);await deliver(row.message);return
    }
    if(g.result.ciRetry){await mergeCard(r,'⚠️ 尚未合并。上次 CI 核验未通过，请先核对最新检查。\n');return}
@@ -503,6 +505,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   let {roles,text,fixedRoles}=parse(m,config.bots)
   if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
+  {
+   const view=dashboard({db,text,owner:m.author.id,thread:m.channelId,parent})
+   if(view){
+    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'dashboard:'+m.author.id,'view',Date.now()).changes)
+     await send('paperclip',m.channelId,safeBody(view).slice(0,1950))
+    return noop
+   }
+  }
   if(root&&/^(?:!models|模型设置|设置模型)$/i.test(text)){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'models:'+m.author.id,'panel',Date.now()).changes)await prefs.panel.show(m.author.id)
    return noop
@@ -562,9 +572,23 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'projects:'+m.author.id,'list',Date.now()).changes){
     let keys=[]
     try{keys=Object.keys(projects(runtime.projectFile))}catch{}
-    await send('paperclip',m.channelId,safeBody('已绑定的本机项目 · '+keys.length+'\n'+keys.join('、')+'\n用法：@Codex 本机 项目名 需求').slice(0,1900))
+    let inventory={}
+    try{inventory=(await ops({op:'inventory',multi:true},{stopped:()=>false})).inventory||{}}catch{}
+    let page='已绑定的本机项目 · '+keys.length+'\n单人用「@Codex 本机 项目名 需求」，协作用「@Codex 本机团队 项目名 需求」。'
+    for(const key of keys){
+     const info=inventory[key]
+     const line='\n'+key+' · '+(info?[info.mode,info.stack,info.reason].filter(Boolean).join(' · '):'单人，团队能力未核实')
+     if(page.length+line.length>1800){await send('paperclip',m.channelId,safeBody(page));page='本机项目（续）'}
+     page+=line
+    }
+    await send('paperclip',m.channelId,safeBody(page))
    }
    return noop
+  }
+  if(priorLocal?.local&&/^(?:本机团队|本机|本地项目)(?:[\s：:]|$)/u.test(text)&&
+    text.match(/^(?:本机|本地项目)[\s：:]+([^\s：:]+)/u)?.[1]!==priorLocal.local.alias){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'项目或模式不匹配。请从主频道发起新任务，原串未执行。')
+    return noop
   }
   if(priorLocal?.local||/^(本机|本地项目)(?:[\s：:]|$)/u.test(text)){
    if(priorLocal?.local&&priorLocal.initiator!==m.author.id)return noop
@@ -645,7 +669,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   schedule({...row,state:'running',data:d});return true
  }
  runtime.retryPreflight=retryPreflight
- runtime.resumeTeam=()=>{maintain();for(const row of db.prepare("select * from team_discussion where state='running' order by at,rowid").all())schedule({...row,recovering:true,data:JSON.parse(row.payload)})
+ runtime.resumeTeam=(startupRows)=>{maintain();for(const row of db.prepare("select * from team_discussion where state='running' order by at,rowid").all())if(!startupRows||startupRows.get(row.message)===row.payload)schedule({...row,recovering:true,data:JSON.parse(row.payload)})
   const file=new URL('./retry-preflight.json',import.meta.url)
   if(existsSync(file)){
    try{

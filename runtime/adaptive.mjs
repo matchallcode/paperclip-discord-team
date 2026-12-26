@@ -183,7 +183,10 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
     if(expired())return pause('timeout','已达到 45 分钟时间预算。')
     if(noTasks&&(build||pending().length))return pause('delegation_disabled','已禁止委派，未发出任务。开发需要独立实现和测试，请明确允许分工后再开发。')
     if(build&&(d.fixedRoles?.conflict||(a.team&&!respects(a.team,d.fixedRoles))))return pause('role_conflict','请指定 Codex 和反重力分别负责实现与测试，两个职责不能重复。')
-    if((build&&!build.ready)||a.allowed.some(r=>!names[r]))return pause('unavailable','成员配置有变化。')
+    // A disabled non-participant should not strand a previously selected team.
+    // A selected reviewer remains mandatory through every revision.
+    const needed=multi&&a.team?a.participants:a.allowed
+    if((build&&!build.ready)||needed.some(r=>!names[r]))return pause('unavailable','成员配置有变化。')
     a.jobs??=plan()
     const jobs=a.jobs
     const keys=[...new Set([...Object.keys(a.calls),...jobs.map(j=>j.key)])]

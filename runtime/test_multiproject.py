@@ -9,6 +9,7 @@ from execute import Stop
 from gitops import GIT, Refused, digest, run
 import multiproject as module
 import workspace
+from full_suite import verify as REAL_VERIFY
 
 
 class MultiProjectTests(TestCase):
@@ -53,7 +54,7 @@ class MultiProjectTests(TestCase):
                     proposal='Two independent modules',models={},criteria={r:'check' for r in module.REVIEWERS})
         self.tree=self.root/self.q['session']
 
-    def edit(self,tree,paths,proposal,models,criteria):
+    def edit(self,tree,paths,proposal,models,criteria,**kwargs):
         hashes={}
         for files in paths.values():
             for name in files:
@@ -137,3 +138,38 @@ class MultiProjectTests(TestCase):
         with self.assertRaisesRegex(Stop,'suite_failed'):
             self.dispatch('suite',nativeApproved=True)
         self.assertFalse(self.git('branch','--list','team/*'))
+
+    def test_crash_before_author_manifest_rejects_external_edits(self):
+        self.develop.side_effect=Stop('interrupted')
+        with self.assertRaisesRegex(Stop,'interrupted'):
+            self.candidate()
+        (self.tree/'a.ts').write_text('changed externally')
+        with self.assertRaisesRegex(Stop,'snapshot_changed'):
+            self.candidate()
+        self.develop.assert_called_once()
+
+    @__import__('unittest').skipUnless(__import__('sys').platform=='darwin','uses Seatbelt')
+    def test_real_failure_repair_and_replay_with_one_reviewer(self):
+        settings=dict(commands=[['python3','-B','-m','unittest','discover']],native=[])
+        self.profile.write_text(json.dumps({'local':settings}))
+        self.q.update(settings,paths={'codex':['calc.py'],'antigravity':['test_calc.py']},
+                      criteria={'dot':'value'},reviewers=['dot'])
+        def write(tree,paths,*args,repair=None,**kwargs):
+            files={'calc.py':'n=2' if repair else 'n=1',
+                   'test_calc.py':'import calc, unittest\nclass Test(unittest.TestCase):\n def test_n(self): self.assertEqual(calc.n,2)\n'}
+            for name,value in files.items():
+                (tree/name).write_text(value)
+            return dict(hashes={k:digest(v.encode()) for k,v in files.items()},reviews={r:'PASS ok' for r in paths})
+        self.develop.side_effect=write
+        self.verify.side_effect=REAL_VERIFY
+        first=self.candidate()
+        failure=self.dispatch('suite')
+        self.assertTrue(failure['repairable'])
+        self.assertNotIn('diagnostic',failure)
+        fixed=self.dispatch('repair')
+        self.assertNotEqual(fixed['digest'],first)
+        self.assertEqual(self.dispatch('repair'),fixed)
+        self.assertEqual(self.develop.call_count,2)
+        self.q['candidate']=fixed['digest']
+        self.assertTrue(self.dispatch('suite')['ok'])
+        self.assertTrue(self.dispatch('deliver',decisions={'dot':'PASS'})['ok'])

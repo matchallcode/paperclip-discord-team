@@ -1,5 +1,5 @@
 import {bind} from './workspace.mjs'
-const reviewers=['muse','claw','dot','dot2']
+const allReviewers=['muse','claw','dot','dot2']
 export function projectTarget(text,file){
  const m=text.match(/^本机团队\s+(\S+)\s+([\s\S]+)$/)
  if(!m)return
@@ -14,16 +14,19 @@ export function projectTarget(text,file){
 }
 export function request(d,message){
  return {...d.repo,paths:d.plan.paths,models:d.models,session:message,
-   developer:'codex',tester:'antigravity',proposal:d.text+'\n'+d.plan.proposal,criteria:d.moduleReview.criteria}
+   developer:'codex',tester:'antigravity',proposal:d.text+'\n'+d.plan.proposal,criteria:d.moduleReview.criteria,...(d.plan.reviewers?{reviewers:d.plan.reviewers}:{})}
 }
 export async function modules({d,ops,post,ask,session,message,save,stopped,notify,permission,resume,receipt}){
+ const reviewers=d.plan.reviewers??allReviewers
+ if(!reviewers.length||reviewers.some(r=>!allReviewers.includes(r)||!d.adaptive.participants.includes(r))||
+    d.adaptive.participants.some(r=>allReviewers.includes(r)&&!reviewers.includes(r)))throw Error('review_scope')
  const g=d.development
  const state=d.moduleReview??={criteria:{},decisions:{},attempt:0}
  const pause=async reason=>{
   if(stopped())return
   g.status='resumable'
   save()
-  const blocked=Object.values(state.decisions).includes('FIX')||state.started&&!state.candidate
+  const blocked=Object.values(state.decisions).includes('FIX')
   await notify('项目暂停 · '+reason+'。未合并。'+(blocked?'请重新提案。':'原审批有效期内可发送「重试发布」复核已有检查点。'))
  }
  async function collect(after){
@@ -76,18 +79,34 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
  if(!await collect(false))return pause('缺少独立标准')
  if(stopped())return
  const input=request(d,message)
- const run=(op,extra={})=>ops({...input,op,...extra},{stopped,post})
+ const run=(op,extra={})=>ops({...input,op,...extra},{stopped,post:(r,k,text)=>post(r,op+':'+(state.repairs||0)+':'+k,text)})
  g.status='executing';save()
  if(!state.candidate){
-  if(resume&&state.started)return pause('上次生成中断，不能自动重放写入，请重新提案')
+  if(resume&&state.started)await notify('正在核对已保存的作者批次，基线和范围不变时续作。')
   state.started=true;save()
   const result=await run('modules')
   if(stopped())return
   if(!result.ok)return pause(result.error||'开发或互审失败')
   state.candidate=result;save()
  }
- const candidate=state.candidate.digest
- if(!state.suite){
+ const update=async()=>{
+  const ids=Object.keys(state.candidate.sessions||{})
+  if(ids.length)await notify('已保存原生会话 · '+ids.join('、')+'。发送「会话接手」查看。')
+ }
+ if(!resume)await update()
+ while(!state.suite){
+  const candidate=state.candidate.digest
+  if(state.pendingRepair){
+   const fixed=await run('repair',{candidate})
+   if(stopped())return
+   if(!fixed.ok||!fixed.digest||fixed.digest===candidate)return pause(fixed.error||'修复未产生新候选')
+   state.candidate=fixed
+   state.pendingRepair=false
+   state.decisions={}
+   save()
+   await notify('已完成局部修复与重新互审 · 新候选 '+fixed.digest.slice(0,12)+'，原命令许可已失效。')
+   continue
+  }
   if(d.repo.native.length){
    const detail=d.repo.native.map(c=>c.join(' ')).join(' && ')+' · 候选 '+candidate.slice(0,16)+' · 临时副本，外层不隔离文件与网络'
    if(!await permission(detail))return pause('原生命令未获许可')
@@ -96,6 +115,13 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
   await notify('开始运行已批准的完整项目检查 · '+candidate.slice(0,12))
   const suite=await run('suite',{candidate,nativeApproved:!!d.repo.native.length})
   if(stopped())return
+  if(!suite.ok&&suite.repairable===true&&suite.digest===candidate&&(state.repairs||0)<2){
+   state.repairs=(state.repairs||0)+1
+   state.pendingRepair=true
+   save()
+   await notify('检查失败 · '+suite.error+'，第 '+state.repairs+' 次返修。仅向本机作者提供脱敏诊断。')
+   continue
+  }
   if(!suite.ok||suite.digest!==candidate)return pause(suite.error||'测试未通过')
   state.suite=suite;save()
   await notify('完整项目检查通过 · '+suite.suites+' 条命令，退出码均为 0。框架汇总（unittest 为运行数）'+JSON.stringify(suite.counts??[])+'。正在独立复核。')
@@ -103,7 +129,7 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
  if(!await collect(true))return pause(Object.values(state.decisions).includes('FIX')?'存在阻塞意见，请调整需求重新提案':'缺少复核')
  if(stopped())return
  g.status='executing';save()
- const result=await run('deliver',{candidate,decisions:state.decisions})
+ const result=await run('deliver',{candidate:state.candidate.digest,decisions:state.decisions})
  if(!result.ok)return pause(result.error||'交付未确认')
  return result
 }

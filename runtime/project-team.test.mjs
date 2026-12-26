@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,reject,explain,suite,wait}={}){
+function fixture(t,{github=true,native=false,repair=false,reject,explain,suite,wait}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -51,10 +51,12 @@ function fixture(t,{github=true,native=false,reject,explain,suite,wait}={}){
    case 'inspect':return {ok:true,repo:github?'owner/demo':'demo',base:'main',baseSha:'a'.repeat(40),visibility:github?'public':'local',github,
     commands:[['pnpm','verify']],native:native?[['pnpm','test:mac']]:[],...(github?{repoId:123}:{})}
    case 'modules':return {ok:true,digest,hashes,reviews:{codex:'PASS 通过',antigravity:'PASS 通过'}}
+   case 'repair':return {ok:true,digest:'e'.repeat(64),hashes,reviews:{codex:'PASS OK',antigravity:'PASS OK'}}
    case 'suite':
+    if(repair&&q.candidate===digest)return {ok:false,digest,repairable:true,error:'suite_1_failed'}
     if(wait)await wait
-    return {ok:true,digest,suites:native?2:1,...suite}
-   case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest}:{})}
+    return {ok:true,digest:q.candidate,suites:native?2:1,...suite}
+   case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest:q.candidate}:{})}
    case 'integrate':return {ok:true,mergeSha:'d'.repeat(40)}
    default:assert.fail(q.op)
   }
@@ -196,4 +198,21 @@ for(const legacy of [true,false])test('explanatory pass requires a fresh ballot 
  assert.deepEqual(f.sequence(),['inspect','modules','suite','deliver'])
  assert.equal(f.decisions.length,5)
  assert.equal(f.decisions.at(-1).role,'muse')
+})
+
+test('a repaired tree needs its own native permission and independent votes',async t=>{
+ const f=fixture(t,{repair:true,native:true})
+ const m=await f.send()
+ await f.click(m,0)
+ await f.click(m,1)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','repair'])
+ assert.ok(f.cards(m)[2].content.includes('e'.repeat(16)))
+ await f.click(m,1)
+ assert.equal(f.decisions.length,0)
+ assert.equal(f.sequence().length,4)
+ await f.click(m,2)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','repair','suite','deliver'])
+ assert.ok(f.operations.slice(-2).every(q=>q.candidate==='e'.repeat(64)))
+ assert.equal(f.decisions.length,4)
+ assert.ok(f.decisions.every(d=>d.prompt.includes('e'.repeat(12))))
 })

@@ -15,6 +15,14 @@ function check(ok, code) {
 }
 const validTime = value => typeof value === "string" && Number.isFinite(Date.parse(value)) && Date.parse(value) <= Date.now() + 30_000;
 
+// Mirror muse.py dispatchable. Binding, credentials and receipt checks below
+// must still pass before the adapter is actually enabled.
+export function dispatchableMuse(agent) {
+  return ["idle","active","running"].includes(agent.status) ||
+    (agent.status==="error" && agent.lifecycleState==="ready" && !agent.pauseReason &&
+     agent.errorReason==="Muse assignment acceptance or execution authority expired.");
+}
+
 export async function verifiedConfig({base,trial,env,boardToken,fetchImpl=fetch}) {
   const {agentId,projectId,companyId,userId,publicBaseUrl} = trial;
   check([agentId,projectId,companyId].every(uuid) && typeof userId === "string" && userId.trim() &&
@@ -48,7 +56,7 @@ export async function verifiedConfig({base,trial,env,boardToken,fetchImpl=fetch}
   const agents = await get(root+"agents");
   check(Array.isArray(agents) && agents.length === 1 && agents[0].id === agentId &&
     agents[0].companyId === companyId && agents[0].adapterType === "paperclip_runner" &&
-    ["idle","active","running"].includes(agents[0].status), "agent_scope");
+    dispatchableMuse(agents[0]), "agent_scope");
   const config = structuredClone(base);
   Object.assign(config.paperclip,{deploymentMode:"authenticated",publicBaseUrl});
   Object.assign(config.bots.muse,{enabled:true,paperclipAgentId:agentId});
@@ -106,7 +114,6 @@ async function main() {
   const gap=startupGap(runtime,Date.now()-Math.floor(process.uptime()*1000));
   const running=await runCliStart(runtime);
   void gap.start(running.supervisor);
-  runtime.resumeTeam?.();
   console.log(config?"Discord bridge started with team discussion.":"Discord bridge started without Muse.");
   let closing=false;
   const shutdown=async()=>{

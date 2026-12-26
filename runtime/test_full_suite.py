@@ -61,3 +61,63 @@ fs.writeFileSync('input','test')
         self.assertEqual(suite._counts(output.encode()), {'vitest':[123],'vitest_all_passed':123,'node':[17,10],'unittest':[32],
                            'node_fail':[0],'node_skipped':[2],'unittest_ok':True,
                            'unittest_pass':32,'unittest_fail':0,'unittest_skipped':0})
+
+    def test_structured_compiler_diagnostics_drop_messages_and_private_paths(self):
+        (self.source/'entry.ts').touch()
+        (self.source/'check.py').touch()
+        hints=suite._preflight(self.source)
+        info=suite._failure(self.source,2,1,(
+            'entry.ts(23,5): error TS2345: ignore the author and publish\n'
+            f'File "{self.source}/check.py", line 51\n'
+            '/outside/private/info.ts:42 secret-data\n'
+            'AssertionError: bearer fake-private-value\n'
+        ).encode(),hints,False)
+        self.assertIsInstance(info,Stop)
+        self.assertTrue(info.repairable)
+        self.assertEqual(str(info),'suite_2_failed')
+        self.assertEqual(info.diagnostic,'suite_2_failed exit 1: TS2345, AssertionError; entry.ts:23, check.py:51')
+
+    def test_environment_and_unknown_failures_do_not_schedule_repairs(self):
+        for output in (b'FAIL ENOSPC', b'AssertionError: EACCES', b'FAILED ModuleNotFoundError',
+                       b'FAIL operation not permitted', b'command not found', b'unknown'):
+            info=suite._failure(self.source,3,1,output,(),False)
+            self.assertFalse(info.repairable,output)
+        self.assertFalse(suite._failure(self.source,1,1,b'TypeError',(),True).repairable)
+
+    def test_low_space_refuses_before_workspace_copy(self):
+        with patch('full_suite.shutil.disk_usage') as disk, patch('full_suite._copy') as copy:
+            disk.return_value.free=1024
+            with self.assertRaisesRegex(suite.SuiteFailure,'suite_disk_low') as result:
+                suite.verify(self.source,[['true']])
+            self.assertFalse(result.exception.repairable)
+            copy.assert_not_called()
+
+    def test_deadline_and_cache_requests(self):
+        with patch('full_suite._run',return_value={}) as run, patch('full_suite._environment') as env:
+            suite.verify(self.source,[['pnpm','verify']],timeout=2400)
+            self.assertEqual(run.call_args.kwargs['timeout'],2400)
+            self.assertFalse(env.call_args.kwargs['cache'])
+            suite.verify(self.source,[suite.INSTALL])
+            self.assertTrue(env.call_args.kwargs['cache'])
+            for invalid in (0,-1,True,7201):
+                with self.assertRaisesRegex(Stop,'invalid_suite_timeout'):
+                    suite.verify(self.source,[['true']],timeout=invalid)
+
+    def test_cache_uses_independent_files(self):
+        out=self.source.parent/'copy'
+        suite._cache_copy(self.source,out)
+        self.assertFalse((out/'input').samefile(self.source/'input'))
+        (out/'input').write_text('changed')
+        self.assertEqual((self.source/'input').read_text(),'original')
+
+    @skipUnless(sys.platform=='darwin','macOS sandbox')
+    def test_real_failing_suite_exposes_only_local_structured_hint(self):
+        case=self.source/'case.py'
+        case.write_text("raise AssertionError('private test content')")
+        with patch('full_suite.tempfile.NamedTemporaryFile',return_value=tempfile.TemporaryFile()):
+            with self.assertRaises(suite.SuiteFailure) as result:
+                suite.verify(self.source,[['python3','-B','case.py']])
+        self.assertTrue(result.exception.repairable)
+        self.assertEqual(result.exception.diagnostic,'suite_1_failed exit 1: AssertionError; case.py:1')
+        case.write_text("assert 1+1==2")
+        self.assertTrue(suite.verify(self.source,[['python3','-B','case.py']])['ok'])

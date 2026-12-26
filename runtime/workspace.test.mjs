@@ -109,3 +109,11 @@ test('trailing progress reaches Discord while a remote worker stays silent',asyn
  assert.equal(edits.length,1)
  assert.match(edits[0],/waiting/)
 })
+
+test('an explicit unknown alias or team switch never continues the previous local workspace',t=>{
+ const h=setup(t)
+ const previous={alias:'demo',role:'codex'}
+ for(const text of ['本机 typo 写入','本机团队 demo 写入']){
+  assert.throws(()=>workspaceRequest(text,['codex'],previous,h.projectFile))
+ }
+})

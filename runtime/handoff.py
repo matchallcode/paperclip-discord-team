@@ -30,7 +30,7 @@ def _write(path, text):
 
 
 def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
-                  prompt: str, answer: str, thread: str, *, events=None) -> None:
+                  prompt: str, answer: str, thread: str, *, events=None, team=False) -> None:
     # Never copy private chat text, tool output or model-generated commands.
     del prompt, answer
     if (role not in ('codex', 'antigravity') or not re.fullmatch('[0-9]{17,20}', thread)
@@ -45,11 +45,16 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
     _private_dir(target)
     if role == 'codex':
         program = Path('/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex')
-        args = ['resume', '--include-non-interactive', session]
+        args = ['resume', '--include-non-interactive']
+        if team:
+            args += ['--sandbox', 'read-only']
+        args.append(session)
         desktop = 'exec /usr/bin/open ' + shlex.quote('codex://threads/' + session)
     else:
         program = top.parent.parent / 'agy/standalone/agy'
         args = ['--sandbox', '--conversation', session]
+        if team:
+            args += ['--mode', 'plan']
         # Only metadata from the approved turn is written. On local launch, replay
         # the same CLI thread through ACP for a fresh cross-turn file summary.
         counts = events or {}
@@ -67,6 +72,8 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
               '[[ "$(/usr/bin/stat -f %d:%i .)" = ' +
               shlex.quote(f'{cwd.stat().st_dev}:{cwd.stat().st_ino}') +
               " ]] || { echo '项目目录已更换，请重新绑定。'; exit 1; }\n")
+    if team:
+        before += "echo '这是团队作者的隔离会话目录，非项目工作区。请等待团队任务结束后再接手。'\n"
     binary = 'bin=' + shlex.quote(str(path)) + '\n'
     checked = binary + "[[ -x \"$bin\" ]] || { echo '原生程序已更换，请重新配置。'; exit 1; }\n"
     command = checked + 'exec "$bin" ' + shlex.join(args)
@@ -80,7 +87,8 @@ def write_handoff(root: Path, cwd: Path, role: str, session: str, alias: str,
                "echo '请在本机打开下方私密链接，勿转发。图形界面使用上游权限设置，按 Ctrl+C 退出。'\n"
                'exec "$bin" --hub --add-dir "$PWD"')
         _write(target / 'antigravity-hub.command', before + hub)
-        for mode in ('transcript', 'bind'):
+        # Single-user bindings must not redirect a team author mid-review.
+        for mode in (('transcript',) if team else ('transcript', 'bind')):
             script = Path(__file__).resolve().with_name('sync_legacy.py')
             cmd = shlex.join([sys.executable, '-I', '-B', str(script), mode, thread, session])
             _write(target / ('antigravity-' + mode + '.command'), before + checked + 'exec ' + cmd + ' "$bin"')

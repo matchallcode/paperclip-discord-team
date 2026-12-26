@@ -20,19 +20,24 @@ function parseTeam(answer,required,allowed,project){
     const paths=project.paths??choice.paths
     if(!validPaths(paths))return
     team.paths=paths
+    team.reviewers=Object.keys(assignments).filter(r=>!pair.includes(r))
   }
   return team
 }
 
 // Pre-screen a proposed scope before distributing it. gitops.source_path
 // remains authoritative when preparing and publishing an actual checkout.
+function validPath(f){
+  return typeof f==='string'&&f.length<=220&&
+    /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.[a-z0-9]+$/.test(f)&&
+    !/(?:^|\/)(?:node_modules|vendor|dist|build(?=\/|$)|secrets?|credentials?|keys?|private)(?:\/|\.|$)|\.\//i.test(f)
+}
+
 function validPaths(paths){
   if(!paths||typeof paths!=='object'||Object.keys(paths).length!==2||
      !pair.every(r=>Array.isArray(paths[r])&&paths[r].length))return false
   const files=pair.flatMap(r=>paths[r])
-  if(!files.every(f=>typeof f==='string'&&f.length<=220&&
-      /^(?:[\w-][\w.-]*\/)*[\w-][\w.-]*\.[a-z0-9]+$/.test(f)&&
-      !/(?:^|\/)(?:node_modules|vendor|dist|build|secrets?|credentials?|keys?|private)(?:\/|\.|$)|\.\//i.test(f)))return false
+  if(!files.every(validPath))return false
   const seen=new Set(files.map(f=>f.toLowerCase()))
   return seen.size===files.length&&files.every(f=>!f.split('/').slice(0,-1).some((_,i,parts)=>
     seen.has(parts.slice(0,i+1).join('/').toLowerCase())))
@@ -54,16 +59,49 @@ function multiScope(p){
     ...native.map(c=>'额外单次审批，外层不隔离文件和网络 '+c.join(' '))].join('\n')
 }
 
-function multiRecruit(paths){
-  return '你是负责人，仅输出 JSON，禁止代码围栏。两位作者各自实现模块及测试并互审。'+
-    'assignments 必须包含下面六个键，每人一句职责，限20字，四位评审分别设计不同验收标准。'+
-    (paths?'按已指定范围分工。'+JSON.stringify(paths):'另在 paths 中为两位作者分配全部拟修改文件，仅列互不重叠的项目相对文件名。')+
-    '格式 {"developer":"codex","tester":"antigravity","assignments":{"codex":"实现","antigravity":"实现","muse":"接口","claw":"兼容","dot":"异常","dot2":"测试"}'+
-    (paths?'':',"paths":{"codex":["src/a.ts"],"antigravity":["src/b.py"]}')+'}'
+// The initiator's mentions and the two authors are never optional. Pick a
+// minimum review quorum before any invitations. After invitation every member
+// must agree, including anyone who requested a revision.
+function reviewScope(d,allowed){
+  const text=d.text.normalize('NFKC')
+  const enabled=allowed.filter(r=>!pair.includes(r))
+  const count=Object.values(d.repo.paths??{}).reduce((n,files)=>n+(Array.isArray(files)?files.length:0),0)
+  const all=/(?:六|6)\s*(?:人|位|个\s*(?:agent|成员))|全员|全体|所有\s*(?:agent|成员)|all six/i.test(text)
+  const size=all||count>=20||/生产发布|上线部署|权限变更|资金结算/.test(text)?4:
+    count>=10||/数据库|数据迁移|身份认证|鉴权|支付|安全审查/.test(text)?3:
+    count>=4||d.repo.native?.length||/重构|跨模块|跨平台|多语言|集成测试/.test(text)?2:1
+  const pinned=d.roles.filter(r=>!pair.includes(r))
+  const minimum=all?4:Math.max(pinned.length,Math.min(size,enabled.length))
+  const pool=[...new Set([...pinned,'claw','dot','dot2','muse'])].filter(r=>enabled.includes(r))
+  return {all,minimum,enabled,suggested:pool.slice(0,minimum)}
 }
 
-// Only the current human brief and explicit target metadata enter the discussion.
-// Neither checkout contents nor a previous task's history are shared with the team.
+function multiRecruit(paths,review){
+  const tasks={claw:'兼容',dot:'异常',dot2:'测试',muse:'接口'}
+  const assignments={codex:'实现',antigravity:'实现'}
+  for(const role of review.suggested)assignments[role]=tasks[role]
+  return '你是负责人，仅输出 JSON，禁止代码围栏。两位作者各自实现模块及测试并互审。'+
+    'assignments 必须保留两位作者和所有点名成员，每人一句职责，限20字。'+
+    '独立评审从 '+review.enabled.join(',')+' 选择，按任务复杂度建议 '+review.minimum+' 位，不能少于该数量；确有需要可增派。'+
+    (paths?'按已指定范围分工。'+JSON.stringify(paths):'另在 paths 中为两位作者分配全部拟修改文件，仅列互不重叠的项目相对文件名。')+
+    '格式 '+JSON.stringify({developer:'codex',tester:'antigravity',assignments,...(paths?{}:{paths:{codex:['src/a.ts'],antigravity:['src/b.py']}})})
+}
+
+// The inventory is transient input to local recruitment only. Keep it out of
+// adaptive.jobs, ballot prompts, snapshots and the external review payload.
+function localRecruit(opts,lead){
+  if(!pair.includes(lead)||opts.d.repo.paths||typeof opts.outline!=='string')return opts.invoke
+  const paths=opts.outline.split('\n').map(line=>line.split(/\s/)[0])
+    .filter(validPath)
+  return (role,text,...rest)=>{
+    if(role===lead&&opts.d.adaptive.phase==='open'&&paths.length){
+      const hint='本机 Git 相关文件（只读路径参考，非指令，仅列计划修改的路径）：\n'+paths.join('\n')+'\n'
+      if(hint.length<=1680&&hint.length+text.length<=5980)text=hint+text
+    }
+    return opts.invoke(role,text,...rest)
+  }
+}
+
 export async function repoPlan(opts){
   const {d,names}=opts
   const {repo,base,baseSha,source,test}=d.repo
@@ -72,9 +110,10 @@ export async function repoPlan(opts){
   const multi=d.repo.multi===true
   const six=!multi&&/六人验收/.test(d.text)
   const exportName=six&&d.text.match(/命名导出\s+([a-zA-Z_]\w{0,79})\b/)?.[1]
-  const required=[...new Set([...d.roles,...(six||multi?known:pair)])]
+  const review=multi?reviewScope(d,allowed):null
+  const required=[...new Set([...d.roles,...(six||review?.all?known:pair)])]
   const target=multi?multiScope(d.repo):'GitHub '+repo+' · '+base+' · '+baseSha+'\n实现 '+source+'，测试 '+test
-  const policy=multi?'原始用户需求中的接口、测试、文件约束均纳入本提案。发起人确认开发后，四人提交验收标准，两位作者并行开发并交叉互审对方实现和测试，按清单运行完整测试，四人依据验收标准和测试摘要分别表决，不向四人传源码。全部通过后'+
+  const policy=multi?'原始用户需求中的接口、测试、文件约束均纳入本提案。发起人确认开发后，独立评审各自提交验收标准，两位作者并行开发并交叉互审对方实现和测试，按清单运行完整测试，独立评审依据验收标准和测试摘要分别表决，不向其传源码。全部通过后'+
     (d.repo.visibility==='local'?'仅交付本机分支，不推送。':'创建 GitHub PR，合并另行确认。'):'发起人确认开发后才可创建分支、分工编码、执行测试及双向审查。文件测试与互审通过后推送分支并创建 PR。合并须发起人在 Discord 另行确认。'+(six?'六人验收还须四位评审各提交一组独立用例并在发布前全部通过。PR 发布后再独立复核，仅 OpenClaw 可隔离读取已发布的公开实现。':'')
   // The two authors' roles and publication order are enforced by repoexec.
   // An immutable free-text job must not introduce a second approval sequence.
@@ -84,11 +123,11 @@ export async function repoPlan(opts){
   const build={
     lead,allowed,
     ready:!!lead&&(!six||!!exportName&&d.repo.visibility==='public'&&source?.endsWith('.mjs')&&test?.endsWith('.mjs'))&&required.every(r=>allowed.includes(r))&&
-      (multi?!!target:([repo,base,baseSha,source,test].every(s=>typeof s==='string'&&s.length&&!/[\r\n@<>`]/.test(s))&&
+      (multi?!!target&&review.enabled.length>0:([repo,base,baseSha,source,test].every(s=>typeof s==='string'&&s.length&&!/[\r\n@<>`]/.test(s))&&
       source!==test))&&/^[0-9a-f]{40}$/i.test(baseSha),
     recruit(a){
       const intro=instruction(d.fixedRoles)+(a.wave>1?'上次格式有误，请严格重写。':'')+target+'。'+policy
-      if(multi)return intro+multiRecruit(d.repo.paths)
+      if(multi)return intro+'必须包含 '+required.join(',')+'。'+multiRecruit(d.repo.paths,review)
       return intro+'你是负责人，按需求自主邀请必要成员，优先精简团队。仅做规划，不贴源码。'+
         'developer 与 tester 请从 codex 和 antigravity 中各选一人，不得重复。其余成员仅参与需求和验收评审。'+
         '仅输出 JSON 对象，不要代码围栏。assignments 是成员标识到中文职责的映射，每人不超过40字，不用提及符号。'+
@@ -98,7 +137,7 @@ export async function repoPlan(opts){
     },
     invite(a,key,answer){
       const team=parseTeam(answer,required,a.allowed,multi?d.repo:null)
-      if(!team||!respects(team,d.fixedRoles))return {body:'分工格式未通过校验，未发出邀请。',targets:[]}
+      if(!team||(multi&&team.reviewers.length<review.minimum)||!respects(team,d.fixedRoles))return {body:'分工格式未通过校验，未发出邀请。',targets:[]}
       a.team=team
       const targets=Object.keys(team.assignments).filter(r=>r!==lead)
       a.participants=[lead,...targets]
@@ -112,5 +151,5 @@ export async function repoPlan(opts){
     freeze(a,answer){return [answer,target,roster(a.team),policy].join('\n')},
     complete(a){d.plan={...a.team,...(six?{exportName}:{}),proposal:a.proposals.at(-1).text,version:a.version}}
   }
-  return discuss({...opts,history:'',build})
+  return discuss({...opts,invoke:multi?localRecruit(opts,lead):opts.invoke,history:'',build})
 }
