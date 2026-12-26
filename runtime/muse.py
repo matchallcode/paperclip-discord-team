@@ -244,6 +244,8 @@ def wait_for_result(board, issue, provider, progress):
             delay = 6
         except (urllib.error.URLError, TimeoutError):
             delay = 6
+        if progress and time.monotonic() >= deadline - 1080:
+            progress.once('slow_worker')
         if delay > 2 and progress:
             progress.once('retry')
         time.sleep(delay)

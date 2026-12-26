@@ -94,6 +94,7 @@ const clawLabels=Object.freeze({
  compaction:'正在压缩上下文',completed:'模型端点响应传输结束',failed:'模型端点传输失败'
 })
 const remoteLabels=Object.freeze({
+ slow_worker:'已等候两分钟，继续核验原任务。请检查接收器，无需重复派单。',
  binding_verified:'已校验远端绑定',issue_bound:'已关联远端任务',run_queued:'远端运行已排队',
  run_running:'远端运行中',session_started:'远端会话已启动',provider_dispatch:'已请求远端分派',
  provider_settled:'远端操作已结束',turn_started:'远端回合开始',turn_completed:'远端回合结束',

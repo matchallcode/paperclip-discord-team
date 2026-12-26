@@ -131,3 +131,12 @@ class RemoteProgress(TestCase):
         self.board.run['status']='failed'
         self.assertIsNone(self.read('muse'))
         self.assertNotIn({'progress':'share_verified'},self.events)
+
+    @patch('muse.time.sleep')
+    @patch('muse.time.monotonic',side_effect=[0,1,2,120,121,300,301,1201])
+    @patch('muse.result',return_value=None)
+    def test_slow_worker_notifies_once_without_duplicate_dispatch(self, poll, clock, sleep):
+        answer=wait_for_result(self.board, ISSUE, 'muse', self.progress)
+        self.assertEqual(answer['error'],'muse_pending_timeout')
+        self.assertEqual(self.events.count({'progress':'slow_worker'}),1)
+        self.assertEqual(self.events[-1],{'progress':'timeout'})
