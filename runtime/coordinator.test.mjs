@@ -220,3 +220,36 @@ test('pending Keychain reads are single-flight and cannot outlive project permis
  assert.deepEqual(calls,[])
  assert.match(api.status(),/未配置/)
 })
+
+test('automatic team size only narrows unassigned read-only requests',async t=>{
+ const h=await setup(t)
+ h.runtime.advisor.classify=async()=>({intent:'discuss',merge:'hold',source:'local',team:'codex'})
+ for(const [prompt,count] of [['协调 看看后端的调用关系',1],['协调 分别看看后端的调用关系',2]]){
+  const id=await h.send(prompt,h.thread,false)
+  assert.equal(h.row(id).state,'done')
+  const d=JSON.parse(h.row(id).payload)
+  assert.equal(Object.keys(d.parallelDelivery).length,count)
+  assert.ok(d.parallelDelivery['parallel:codex'])
+ }
+})
+test('rich evidence stays wired and model changes invalidate pending analysis',async t=>{
+ let calls=0,change=false
+ const file=temp(t)+'/coordinator.json',db=new DatabaseSync(':memory:')
+ t.after(()=>db.close())
+ writeFileSync(file,JSON.stringify({local:{model:'wired',baseUrl:'http://10.10.10.2:8080/v1'},cloud:{enabled:true,model:'cloud',keychain:true,projects:['demo'],monthlyLimit:1}}),{mode:0o600})
+ const a=coordinatorFor(db,{file,fetchImpl:async(url,o)=>{
+  calls++
+  assert.match(url,/10\.10\.10\.2/)
+  const data=JSON.parse(o.body)
+  if(calls===1)assert.equal(data.messages[1].content[1].type,'image_url')
+  if(change)writeFileSync(file,'{}')
+  return Response.json({choices:[{finish_reason:'stop',message:{content:'details'}}]})
+ }})
+ assert.equal(await a.analyze('vision','demo','shot',{image:'https://invalid'}),null)
+ assert.equal(await a.analyze('preflight','demo','token=value'),null)
+ assert.equal(await a.analyze('memory','demo','a'.repeat(12001)),null)
+ assert.equal((await a.analyze('vision','demo','shot',{image:'data:image/png;base64,eA=='})).source,'local')
+ change=true
+ assert.equal(await a.analyze('memory','demo','summary'),null)
+ assert.equal(calls,2)
+})

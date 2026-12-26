@@ -1,3 +1,4 @@
+import {diagnoseFailure} from './recovery-advice.mjs'
 import {bind} from './workspace.mjs'
 const legacyReviewers=['muse','claw','dot','dot2']
 const allReviewers=[...legacyReviewers,'grok']
@@ -238,6 +239,8 @@ export async function modules(options){
   const key=op+':'+(state.repairs||0)
   if((state.authorRetries??={})[key])return result
   state.authorRetries[key]=result.error;save()
+  await diagnoseFailure(options,key,result.error,'原生会话和已完成批次不变，重试一次')
+  if(stopped())return result
   await notify('本机作者中断 · '+result.error+'，保留已完成批次并从原生会话重试一次。')
   await (options.sleep??(ms=>new Promise(resolve=>setTimeout(resolve,ms))))(15000)
   return stopped()?result:execute()
@@ -289,6 +292,12 @@ export async function modules(options){
   await notify('开始运行已批准的完整项目检查 · '+candidate.slice(0,12))
   const suite=await run('suite',{candidate,nativeApproved:!!d.repo.native.length})
   if(stopped())return
+  if(!suite.ok&&suite.digest===candidate&&/^suite_\d+_failed$/.test(suite.error)){
+   const tags=(Array.isArray(suite.tags)?suite.tags:[]).filter(x=>/^(?:[A-Za-z]{1,24}Error|ERR_ASSERTION|TS\d{4,5}|E\d{4}|compile)$/.test(x))
+   await diagnoseFailure(options,'suite:'+(state.repairs||0),[suite.error,...tags.slice(0,8)].join(' '),
+    suite.repairable===true&&(state.repairs||0)<2?'按原返修预算修复并重新互审、测试':'停止返修并核对失败原因')
+   if(stopped())return
+  }
   if(!suite.ok&&suite.repairable===true&&suite.digest===candidate&&(state.repairs||0)<2){
    state.repairs=(state.repairs||0)+1
    state.pendingRepair=true

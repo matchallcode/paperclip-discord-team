@@ -121,6 +121,11 @@ function projectRequest(raw,config,d,start,end){
   // On restart only recover an explicit single-bot PR lookup. Never
   // reinterpret cloud tools, attachments or a follow-up as review consent.
   const alias=(d.target||d.local)?.alias
+  // A missed explicit, numbered PR read is safe to recover. Free-form
+  // coordination may start development and must never be replayed here.
+  if(!raw.mentions.length&&!raw.attachments.length&&alias&&raw.type===0&&
+     /^协调[ ：:]+(?:一起)?审查\s*PR\s*#?[1-9]\d*$/iu.test(text)&&
+     contextualPR(text.replace(/^协调[ ：:]+(?:一起)?/u,''),alias))return {message,queue:false}
   if(roles[0]==='grok'&&(queue||raw.attachments.length||!alias||
      !(prLookup(text,[alias])??contextualPR(text,alias))))return
   if(fixedRoles||roles.length!==raw.mentions.length||roles.length>1||

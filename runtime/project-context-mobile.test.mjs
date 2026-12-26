@@ -2,7 +2,7 @@ import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {createHash} from 'node:crypto'
-import {peerContext} from './project-context.mjs'
+import {peerContext,rememberProject,locate} from './project-context.mjs'
 import {chunkDiscordMessage} from './build/redaction.js'
 
 function fixture(t){
@@ -133,4 +133,98 @@ test('10k owner turns keep a bounded window, the project anchor, the peer sessio
  assert.equal(old.count,15)
  assert.equal(JSON.parse(old.text)[2].request,'task 33')
  assert.equal((await read({d:{...scope,local:{...local,alias:'other',prompt:'查看任务 '+linked}}})),undefined)
+})
+
+test('rolling advisory memory is bounded, scoped to local owner sessions and never sent to a cloud consultation',async t=>{
+ const {db,scope,local,target,bots,thread,next,insert,read}=fixture(t)
+ let prompt
+ const advisor={analyze:async(kind,alias,text)=>{
+  assert.equal(kind,'memory');assert.equal(alias,local.alias);assert.ok(text.length<=12000)
+  prompt=text
+  return {source:'local',text:'remembered'+'x'.repeat(800)}
+ }}
+ const run=async(text,change={})=>{
+  const message=next()
+  insert(message,{...scope,local:{...local,prompt:text},text,development:{status:'completed',approvedBy:scope.initiator,
+   authorization:'owner-native',result:{session:'test',delivered:{bot:bots.codex.botUserId,answer:'visible'+'z'.repeat(25000)+'tail'}}},
+   sent:{'native:codex':true},receipts:{'native:codex:0':next()},...change})
+  await rememberProject({db,config:{bots},advisor,row:{message,thread,state:'done'}})
+ }
+ await run('not delivered',{sent:{}})
+ assert.equal(prompt,undefined)
+ await run('first')
+ assert.match(prompt,/visible.*tail/)
+ await run('second')
+ assert.match(prompt,/remembered/)
+ const note=locate(db,scope,local).memory
+ assert.ok(note.length<660)
+ const handoff=await read({d:{...scope,local:{...local,role:'antigravity'}}})
+ assert.equal(JSON.parse(handoff.text).at(-1).answer,note)
+ assert.equal(handoff.count,2)
+ assert.equal(db.prepare('select count(*) as n from team_project_memory').get().n,1)
+ for(const change of [{initiator:next()},{guild:next()},{parent:next()},{local:{...local,pin:'other'}}])
+  assert.equal(await read({d:{...scope,local,...change}}),undefined)
+ assert.equal(await read({teamOnly:true,d:{...scope,target,projectConsult:{},roles:['grok']}}),undefined)
+})
+
+test('local PR memory accepts delivered reports only and rejects superseded, cloud or late updates',async t=>{
+ const {db,scope,target,bots,thread,next,insert,parallel}=fixture(t)
+ const input={...parallel,parallelRead:false,projectConsult:{teamReview:true},sent:{'review:codex':true},
+  receipts:{'review:codex:0':next()},answers:{'review:codex':'published','review:antigravity':'undelivered'}}
+ const run=analyze=>{
+  const message=next()
+  insert(message,input)
+  return rememberProject({db,config:{bots},advisor:{analyze},row:{message,thread,state:'done'}})
+ }
+ let resume
+ const late=run(()=>new Promise(resolve=>{resume=resolve}))
+ await run(async(_,__,text)=>{
+  assert.match(text,/published/);assert.doesNotMatch(text,/undelivered/)
+  return {source:'local',text:'recent'}
+ })
+ resume({source:'local',text:'old'})
+ await late
+ await run(async()=>({source:'cloud',text:'cloud'}))
+ assert.match(locate(db,scope,target).memory,/recent$/)
+ await run(async()=>{
+  db.exec("update team_discussion set state='stopped' where rowid=(select max(rowid) from team_discussion)")
+  return {source:'local',text:'stale'}
+ })
+ assert.match(locate(db,scope,target).memory,/recent$/)
+})
+
+test('memory retains at most 256 bindings and drops unmatched parallel responses',async t=>{
+ const {db,scope,target,bots,thread,next,insert,parallel}=fixture(t)
+ const id=s=>createHash('sha256').update(s).digest('hex')
+ const key='parallel:codex'
+ let calls=0
+ const advisor={analyze:async()=>({source:'local',text:'note '+(++calls)})}
+ for(let i=0;i<258;i++){
+  const message=next()
+  insert(message,{...parallel,target:{...target,pin:'binding'+i},sent:{[key]:true},receipts:{[key+':0']:next()},
+   answers:{[key]:'posted'},parallelDelivery:{[key]:{bot:bots.codex.botUserId,digest:id(i?'posted':'other')}}})
+  await rememberProject({db,config:{bots},advisor,id,row:{message,thread,state:'done'}})
+ }
+ assert.equal(calls,257)
+ assert.equal(db.prepare('select count(*) as n from team_project_memory').get().n,256)
+ assert.equal(locate(db,scope,{...target,pin:'binding1'}).memory,undefined)
+ assert.match(locate(db,scope,{...target,pin:'binding257'}).memory,/note 257$/)
+})
+
+test('merge notices can race summary generation, Mac-only requests never leave',async t=>{
+ const {db,scope,target,bots,thread,next,insert}=fixture(t)
+ const write=async text=>{
+  const message=next()
+  insert(message,{...scope,target,repo:target,text,merge:{status:'merged',notice:{}},
+   development:{status:'passed',approvedBy:scope.initiator,result:{ok:true,number:7}}})
+  const advisor={analyze:async()=>{
+   db.prepare("update team_discussion set payload=json_set(payload,'$.merge.notice.sent','ok','$.notices',json('{}')) where message=?").run(message)
+   return {text:'checked',source:'local'}
+  }}
+  await rememberProject({db,config:{bots},advisor,row:{message,thread,state:'done'}})
+ }
+ await write('仅本机检查')
+ assert.equal(locate(db,scope,target).memory,undefined)
+ await write('检查')
+ assert.match(locate(db,scope,target).memory,/checked/)
 })

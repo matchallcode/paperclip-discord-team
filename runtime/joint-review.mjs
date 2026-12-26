@@ -1,5 +1,8 @@
+import {skipWired} from './task-policy.mjs'
 // One GitHub snapshot, independent reviewers. Never send a local report or
 // native history to another provider. A review receipt isn't a merge vote.
+import {createHash} from 'node:crypto'
+import {recoverRead,diagnosePR} from './recovery-advice.mjs'
 import {prLookup,contextualPR} from './pr-lookup.mjs'
 import {grokContext} from './grok-context.mjs'
 import {redactText} from './build/redaction.js'
@@ -10,14 +13,41 @@ export function reviewRef(text,aliases,current){
 }
 
 const same=(a,b)=>b?.ok===true&&['repo','number','base','head','count'].every(k=>a[k]===b[k])
-export async function jointReview({d,notify,stopped,session,post,invoke,save,ops,valid,enqueue,progress}){
+// Advisory evidence is isolated from each reviewer's input, approvals and
+// native history. An oversized snapshot goes straight to full native reviews.
+async function preflight(advisor,alias,snap,title,check){
+ const body=snap.preview
+ if(snap.oversized||body?.length>33000)return '快照超过本地预审预算，交由原生审查分批核对。'
+ if(!body?.trim()||redactText(body).redacted)return
+ const digest=createHash('sha256').update(body).digest('hex').slice(0,12)
+ const batches=[]
+ for(let start=0;start<body.length;){
+  let end=Math.min(start+11002,body.length)
+  if(end<body.length&&/[\uDC00-\uDFFF]/.test(body[end]))end--
+  batches.push(body.slice(start,end))
+  start=end
+ }
+ const notes=[]
+ for(const [i,batch] of batches.entries()){
+  if(!check())return
+  const label='第 '+(i+1)+'/'+batches.length+' 批'
+  const result=await advisor.analyze('preflight',alias,title+' · '+label+' · 批次可能跨文件或续段。仅报告可验证的风险、相对位置和测试建议，控制在 180 字内，不摘录源码。\n'+batch)
+  if(result?.source!=='local'||!result.text?.trim()||redactText(result.text).redacted)return
+  const text=result.text.trim()
+  notes.push(label+' · '+(text.length>420?text.slice(0,410)+'…（节选）':text))
+ }
+ return '快照 '+digest+' · 全部 '+batches.length+' 批已返回 · '+snap.withheld+' 个文件含脱敏或不可见内容。仅作线索，不计入审查回执。\n'+notes.join('\n')
+}
+
+export async function jointReview({d,advisor,notify,stopped,session,post,invoke,save,ops,valid,enqueue,progress}){
  const c=d.projectConsult,{alias,pin}=d.target
  const lookup=reviewRef(d.text,[alias],alias)
  const check=()=>!stopped()&&valid()&&lookup&&lookup.alias===alias&&c.lookup.alias===alias&&
   lookup.number===c.lookup.number&&d.roles.length>=2&&new Set(d.roles).size===d.roles.length
  if(!check())throw Error('scope')
  const input={alias,pin,multi:true}
- const readPin=number=>ops({...input,op:'review-pin',number},{stopped})
+ const readPin=(number,stage='pr-pin')=>recoverRead({d,advisor,notify,save,stopped:()=>!check(),stage,
+  read:()=>ops({...input,op:'review-pin',number},{stopped})})
  const snap=await readPin(c.snapshot?.number??lookup.number)
  if(!check()||!snap?.ok||!Number.isSafeInteger(snap.number)||snap.number<=0||
     (lookup.number!==null&&snap.number!==lookup.number)||!Number.isSafeInteger(snap.count)||snap.count<1||
@@ -29,6 +59,22 @@ export async function jointReview({d,notify,stopped,session,post,invoke,save,ops
  const title=repo+' PR #'+number+' · '+base.slice(0,12)+' → '+head.slice(0,12)+' · '+count+' 文件'
  await notify('**独立只读审查** '+title+'\n本机按固定提交读取差异和仓库上下文。'+
   (d.roles.includes('grok')?'Grok 只读取单独核准的完整文本差异。':'')+'各自回报，不自动合并。')
+ async function preview(){
+  if(!check())return
+  if(!c.preflight){
+   let note
+   if(count>100)note='超过 100 个文件，交由原生审查分批核对。'
+   else try{
+    const data=await ops({...input,op:'review-pin',number,expected,preflight:true},{stopped})
+    if(!check())return
+    if(same(expected,data))note=await preflight(advisor,alias,data,title,check)
+   }catch{ /* disclose unavailability without interrupting independent reviews */ }
+   if(!check())return
+   c.preflight=note||'本地预审未取得完整结果，原生审查继续。'
+   save()
+  }
+  if(check())await notify('**本地预审** '+title+'\n'+c.preflight)
+ }
  async function review(role){
   const key='review:'+role
   if(d.sent[key])return
@@ -66,8 +112,15 @@ export async function jointReview({d,notify,stopped,session,post,invoke,save,ops
   if(!check())throw Error('changed')
   await post(role,key,d.answers[key])
  }
- await Promise.allSettled(d.roles.map(review))
- if(!check()||!same(expected,await readPin(number))||!check())throw Error('revision')
+ // One local model slot. Keep its requests serial without delaying reviewers.
+ async function advice(){
+  if(skipWired(d.text)||!advisor?.localEnabled?.())return
+  try{await preview()}finally{
+   if(check()&&advisor.readChecks===true)await diagnosePR({d,advisor,save,stopped:()=>!check(),notify,snap})
+  }
+ }
+ await Promise.allSettled([...d.roles.map(review),advice()])
+ if(!check()||!same(expected,await readPin(number,'pr-recheck'))||!check())throw Error('revision')
  const missing=d.roles.filter(r=>!d.sent['review:'+r])
  if(missing.length){
   await notify('审查未完成 · 缺少 '+missing.join('、')+' 的有效回执。请检查权限、材料大小或运行状态。已送达的意见仅对应上述版本。')

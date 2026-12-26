@@ -39,8 +39,10 @@ export async function parallelRead({d,ops,invoke,post,session,stopped,save,notif
  }
  d.parallelBase=info.baseSha
  save()
- await notify('并行只读分析 · 本机 HEAD '+info.baseSha.slice(0,12)+' · 可按需核对已提交符号的引用位置，未读取未提交改动，不执行开发或发布。')
- const results=await Promise.allSettled(authors.map(async role=>{
+ await notify('只读分析 · 本机 HEAD '+info.baseSha.slice(0,12)+' · 可按需核对已提交符号的引用位置，未读取未提交改动，不执行开发或发布。')
+ const selected=authors.includes(d.routing?.solo)?[d.routing.solo]:authors
+ if(d.routing?.finished)await notify('协调 · '+({local:'有线模型',cloud:'云端备用'}[d.routing.source]||'原生规则')+' · '+selected.join(' + '))
+ const results=await Promise.allSettled(selected.map(async role=>{
   if(!valid())return false
   const key='parallel:'+role
   if(d.sent[key])return true
@@ -74,7 +76,7 @@ export async function parallelRead({d,ops,invoke,post,session,stopped,save,notif
   return valid()&&d.sent[key]===true
  }))
  if(!valid())return false
- const failed=authors.filter((_,i)=>results[i].value!==true)
+ const failed=selected.filter((_,i)=>results[i].value!==true)
  if(failed.length)await notify('只读分析未全部完成 · '+failed.join('、')+' 未确认交付，已保留其他回复。')
  return !failed.length
 }

@@ -19,18 +19,21 @@ def inspect_pr(q, cwd):
     number = q['number']
     check(number is None or type(number) is int and 0 < number <= 2147483647, 'github_number')
     repo = _origin(cwd)
-    if q['op'] == 'review-pin':
+    preview = q['op'] == 'review-pin' and q.get('preflight') is True
+    if q['op'] == 'review-pin' and not preview:
         _, number, _, identity = resolve_pr(repo, number, api)
         check(directory(q) == cwd and _origin(cwd) == repo, 'github_project_changed')
         return _pin(repo, number, identity)
 
-    role, choice, expected = q['role'], q.get('choice'), q['expected']
-    check(q['op'] == 'review-local' and role in ('codex', 'antigravity'), 'review_scope')
-    if choice is None or choice == {}:
-        choice = (dict(model='gpt-6.3-astra', effort='medium') if role == 'codex' else
-                  dict(model='gemini-4-neon', effort='xhigh'))
-    check(isinstance(choice, dict), 'invalid_model')
-    choice_args(role, choice)
+    expected = q['expected']
+    if not preview:
+        role, choice = q['role'], q.get('choice')
+        check(q['op'] == 'review-local' and role in ('codex', 'antigravity'), 'review_scope')
+        if choice is None or choice == {}:
+            choice = (dict(model='gpt-6.3-astra', effort='medium') if role == 'codex' else
+                      dict(model='gemini-4-neon', effort='xhigh'))
+        check(isinstance(choice, dict), 'invalid_model')
+        choice_args(role, choice)
     check(isinstance(expected, dict) and expected.get('repo') == repo and
           type(expected.get('number')) is int and 0 < expected['number'] <= 2147483647 and
           (number is None or number == expected['number']) and
@@ -41,7 +44,8 @@ def inspect_pr(q, cwd):
     # After latest has been resolved, never let another PR take its place.
     def progress(text):
         emit(role=role, text=text)
-    progress(f"PR #{expected['number']} · 核验提交并提取完整差异和仓库上下文")
+    if not preview:
+        progress(f"PR #{expected['number']} · 核验提交并提取完整差异和仓库上下文")
     snap = snapshot(cwd, expected['number'], context=True)
     pin = _pin(snap.repo, snap.number, snap.identity)
     check(all(expected.get(k) == pin[k] for k in ('repo','number','head','base','count')), 'github_pr_changed')
@@ -51,6 +55,18 @@ def inspect_pr(q, cwd):
     seen = {int(n) for part in snap.parts for n in re.findall(r'(?m)^--- F([1-9][0-9]*) ', part)}
     check(len(snap.files) == pin['count'] and {x['id'] for x in snap.files} == ids == seen,
           'github_incomplete_diff')
+
+    withheld = sum(f['kind'] != 'text' or f['redacted'] > 0 for f in snap.files)
+    if preview:
+        # The advisory pass is optional. Never sample a large PR or persist
+        # its source in the discussion ledger. Keep review-pin IPC under 64K.
+        import json
+        check(directory(q) == cwd, 'github_project_changed')
+        if len(snap.header) + sum(map(len, snap.parts)) < 33000:
+            body = snap.header + '\n' + ''.join(snap.parts)
+            if len(json.dumps(body, ensure_ascii=False).encode('utf-16-le')) < 120000:
+                return dict(pin, preview=body, withheld=withheld)
+        return dict(pin, oversized=True)
 
     if role == 'codex':
         from codex_native import run
@@ -72,5 +88,4 @@ def inspect_pr(q, cwd):
     _, report = analyze(snap, ask, progress, workers=3 if role == 'codex' else 1)
     check(directory(q) == cwd, 'github_project_changed')
     check(shareable(report, cwd) == report.strip(), 'github_unsafe_response')
-    withheld = sum(f['kind'] != 'text' or f['redacted'] > 0 for f in snap.files)
     return dict(pin, answer=report, withheld=withheld)

@@ -101,3 +101,28 @@ export async function checkCI(repo,pr,sha,state,{api=github,save=async()=>{},now
     return wait('GitHub 暂不可用或回执不明，稍后核对')
   }
 }
+
+// Read-only joint review. Reuse the CI log filter, never the rerun endpoint.
+// Inspect one failed job at a time so raw log buffers don't accumulate.
+export async function failedCheck({repo,head},stopped,api=github){
+ if(!/^[\w-]+\/[\w.-]+$/.test(repo)||repo.includes('..')||!/^[a-f0-9]{40}$/.test(head)||stopped())return
+ const base='repos/'+repo
+ const checks=await api(base+'/commits/'+head+'/check-runs?per_page=100')
+ const failures=checks.check_runs.filter(c=>c.head_sha===head&&c.status==='completed'&&
+  ['failure','timed_out','action_required','cancelled'].includes(c.conclusion))
+ if(!failures.length||stopped())return
+ const tags=[]
+ for(const c of failures.slice(0,2)){
+  if(stopped())return
+  tags.push(c.conclusion)
+  if(c.app?.slug!=='github-actions'||!id(c.id))continue
+  try{
+   const route=base+'/actions/jobs/'+c.id
+   const job=await api(route)
+   if(stopped()||job.head_sha!==head||job.id!==c.id||job.conclusion!==c.conclusion)continue
+   const {infra,defect,hint}=diagnose(await api(route+'/logs'))
+   tags.push(infra?'infra':null,defect?'defect':null,hint)
+  }catch{} // No access to logs. Only the observed conclusion is known.
+ }
+ return '失败或中止的检查数（首 100 项）'+failures.length+'，前两项可核实的标识 '+tags.filter(Boolean).join(' ')
+}

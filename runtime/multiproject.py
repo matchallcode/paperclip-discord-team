@@ -10,6 +10,12 @@ AUTHORS=('codex','antigravity')
 REVIEWERS={'muse','claw','dot','dot2'}  # Existing plans without a roster
 SUPPORTED_REVIEWERS=REVIEWERS | {'grok'}
 
+def _suite_tags(diagnostic):
+    # Never export raw failures or filenames. Keep the same labels on resume.
+    return re.findall(r'\b(?:[A-Za-z]{1,24}Error|ERR_ASSERTION|TS\d{4,5}|E\d{4}|compile)\b',
+                      diagnostic.partition(';')[0])[:8]
+
+
 def fingerprint(value):
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
@@ -271,7 +277,8 @@ def project(q,root):
         if state.get('failedSuite') and state.get('diagnostic'):
             # Crash between writing the private failure and reporting the next
             # action. Do not rerun a failed command or exhaust its retry budget.
-            return dict(ok=False,error=state['failedSuite'],digest=digest,repairable=True)
+            return dict(ok=False,error=state['failedSuite'],digest=digest,repairable=True,
+                        tags=_suite_tags(state['diagnostic']))
         try:
             result=verify(tree,conf['commands'],native=conf['native'],changed=names)
         except SuiteFailure as exc:
@@ -283,7 +290,8 @@ def project(q,root):
                 state['diagnostic']=exc.diagnostic
                 state['failures'].append(signature)
                 save(record,state)
-            return dict(ok=False,error=str(exc),digest=digest,repairable=retry)
+            return dict(ok=False,error=str(exc),digest=digest,repairable=retry,
+                        tags=_suite_tags(exc.diagnostic))
         check(result['ok'] and result['suites']==len(conf['commands']+conf['native']) and fingerprint(tracked(tree))==digest,'suite_failed')
         state['suites']=result['suites']
         state['counts']=result.get('counts',[])

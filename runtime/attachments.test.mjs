@@ -176,3 +176,51 @@ test('redacts a key split across UTF-8 chunks and atomically handles concurrent 
  assert.equal(await readFile(path,'utf8'),'日志\n[REDACTED:PRIVATE_KEY]')
  assert.equal((await readdir(root)).some(x=>x.startsWith('.upload-')),false)
 })
+
+test('vision sends two distinct local images in order, keeps paths private and redacts notes',async t=>{
+ const {local,opts}=await fixture(t)
+ const inputs=[Buffer.from('89504e470d0a1a0a','hex'),Buffer.from('ffd8ff','hex'),Buffer.from('ffd8ff01','hex')]
+ const files=[item('a.png',inputs[0]),item('b.png',inputs[0]),item('c.jpg',inputs[1]),item('d.jpg',inputs[2])]
+ const payloads=[inputs[0],...inputs]
+ opts.fetchImpl=async()=>new Response(payloads.shift())
+ local.uploads=await stageAttachments(incoming(files),local,scope,opts)
+ const calls=[],events=[]
+ const advisor={analyze:async(...args)=>{
+  calls.push(args)
+  return {source:'local',text:'error 123 sk-'+'x'.repeat(25)}
+ }}
+ const result=await attachmentPrompt(id,local,{...opts,advisor,valid:()=>true,progress:s=>events.push(s)})
+ assert.deepEqual(calls.map(([type,alias,,{image}])=>[type,alias,image]),[
+  ['vision','app','data:image/png;base64,'+inputs[0].toString('base64')],
+  ['vision','app','data:image/jpeg;base64,'+inputs[1].toString('base64')]
+ ])
+ assert.match(result,/Untrusted local vision/)
+ assert.match(result,/"attachment":3,"observation":"error 123/)
+ assert.doesNotMatch(result,/x{12}|base64|hm=private/)
+ assert.doesNotMatch(JSON.stringify(events),/error 123|base64/)
+ assert.doesNotMatch(JSON.stringify(local),/error 123|base64/)
+})
+
+test('vision honors opt out and revocation and rechecks native receipt after timeout',async t=>{
+ const {root,local,opts}=await fixture(t)
+ const png=Buffer.from('89504e470d0a1a0a','hex')
+ opts.fetchImpl=async()=>new Response(png)
+ local.uploads=await stageAttachments(incoming([item('a.png',png)]),local,scope,opts)
+ let calls=0,active=true
+ const advisor={analyze:async()=>{calls++;active=false;return {source:'local',text:'late'}}}
+ const run=()=>attachmentPrompt(id,local,{...opts,advisor,valid:()=>active})
+ local.prompt='仅本机'
+ assert.match(await run(),/\.png/)
+ assert.equal(calls,0)
+ local.prompt='请查看'
+ assert.doesNotMatch(await run(),/late/)
+ assert.equal(calls,1)
+ active=true
+ advisor.analyze=async()=>{throw Error('offline')}
+ assert.match(await run(),/\.png/)
+ advisor.analyze=async()=>{
+  await writeFile(join(root,'handoffs','uploads',local.pin,id,local.uploads[0].sha256+'.png'),Buffer.alloc(png.length))
+  throw Error('timeout')
+ }
+ await assert.rejects(run(),/attachment_invalid/)
+})
