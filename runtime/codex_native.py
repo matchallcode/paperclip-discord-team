@@ -31,16 +31,20 @@ def _uuid(value):
         raise ValueError('codex_bad_session')
     return value
 
-def _check_scope(session,read_only,network,ephemeral,permission):
-    if type(ephemeral) is not bool or (ephemeral and (read_only is not True or session is not None)):
+def _check_scope(session,read_only,network,ephemeral,permission,owner_tools=False):
+    # Explicit trusted caller capability, never inferred from model output or a network grant.
+    if type(owner_tools) is not bool or (owner_tools and
+            (read_only is not False or network is not True or not callable(permission))):
+        raise ValueError('codex_owner_scope')
+    if type(ephemeral) is not bool or (ephemeral and ((not owner_tools and read_only is not True) or session is not None)):
         raise ValueError('codex_ephemeral_scope')
     if type(network) is not bool or (network and (read_only or not callable(permission))):
         raise ValueError('codex_network_scope')
 
-def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False, ephemeral=False, on_created=None):
+def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False, ephemeral=False, on_created=None, owner_tools=False):
     """Caller binds UUID and workspace to one initiator and serializes turns."""
-    _check_scope(session,read_only,network,ephemeral,permission)
-    if on_created is not None and (not callable(on_created) or session or ephemeral or not read_only):
+    _check_scope(session,read_only,network,ephemeral,permission,owner_tools)
+    if on_created is not None and (not callable(on_created) or session or ephemeral or not (read_only or owner_tools)):
         raise ValueError('codex_session_callback_scope')
     root=cwd.resolve(strict=True)
     if not root.is_dir() or not prompt.strip():
@@ -77,7 +81,7 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         timer.start()
         try:
             if permission is not None:
-                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network,ephemeral=ephemeral,on_created=on_created)
+                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network,ephemeral=ephemeral,on_created=on_created,owner_tools=owner_tools)
             proc.stdin.write(prompt.encode('utf-8'))
             proc.stdin.close()
             for line in proc.stdout:
@@ -157,8 +161,8 @@ def _review(root, method, params, changes, permission):
             and '/Users/' not in detail and permission({'kind':kind,'detail':detail}) is True)
 
 
-def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False, ephemeral=False, on_created=None):
-    _check_scope(session,read_only,network,ephemeral,permission)
+def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False, ephemeral=False, on_created=None, owner_tools=False):
+    _check_scope(session,read_only,network,ephemeral,permission,owner_tools)
     # One official stdio connection per turn. Never grant a persistent policy amendment.
     def send(**msg):
         proc.stdin.write((json.dumps(dict(jsonrpc='2.0',**msg))+'\n').encode())
@@ -185,6 +189,8 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
         options.update(approvalPolicy='never',sandbox='read-only',
                        config={'web_search':'disabled','mcp_servers':{}},
                        developerInstructions='Use only the supplied text. No tools, files, network or commands.')
+    if owner_tools:
+        options.update(approvalPolicy='never',sandbox='danger-full-access',config={'web_search':'live'})
     if ephemeral:
         options['ephemeral']=True
     if session:
@@ -195,14 +201,17 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
     # Refuse to send a private diff if the installed server ignored ephemeral.
     if info['thread'].get('ephemeral',False) is not ephemeral:
         raise RuntimeError('codex_persistence_mismatch')
+    valid_sandbox = (sandbox.get('type') == 'dangerFullAccess' if owner_tools else
+                     sandbox.get('type') == ('readOnly' if read_only else 'workspaceWrite')
+                     and sandbox.get('networkAccess') is network)
     if ((session and session != sid) or info['cwd'] != str(root)
             or info['approvalPolicy'] != options['approvalPolicy'] or info['approvalsReviewer'] != 'user'
             or (read_only and info.get('model') != model)
-            or sandbox['type'] != ('readOnly' if read_only else 'workspaceWrite') or sandbox['networkAccess'] is not network
+            or not valid_sandbox
             or any(Path(x).resolve()!=root for x in sandbox.get('writableRoots',[]))):
         raise RuntimeError('codex_scope_mismatch')
     if on_created is not None:
-        if session or ephemeral or not read_only:
+        if session or ephemeral or not (read_only or owner_tools):
             raise ValueError('codex_session_callback_scope')
         on_created(sid)
     tid = call(3,'turn/start',dict(threadId=sid,effort=effort,model=model,

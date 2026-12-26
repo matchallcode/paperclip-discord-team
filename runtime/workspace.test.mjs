@@ -145,3 +145,23 @@ test('long review keeps the last finding and every page in the original thread',
  const body=pages.map(x=>x.content.split('\n').slice(1,-1).join('\n')).join('\n')
  assert.equal(body,report)
 })
+test('opted-in owner sends the original PR request to one native session with tools',async t=>{
+ const h=setup(t),p=h.root+'/owner-tools.json'
+ const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
+ h.runtime.ownerFile=p
+ writeFileSync(p,JSON.stringify({enabled:true,guild,parent,initiator:h.owner}),{mode:0o600})
+ const thread=await h.send('审查 demo PR #609')
+ assert.equal(h.row(thread).state,'done')
+ assert.equal(h.cards(thread).length,0)
+ const l=h.executions[0].input.local
+ assert.equal(l.prompt,'审查 demo PR #609')
+ assert.equal(l.githubReview,undefined)
+ assert.equal(l.ownerTools,true)
+ assert.equal(l.network,true)
+ await h.send('审查 PR #610',thread)
+ assert.equal(h.executions[1].input.local.session,'00000000-0000-4000-8000-000000000123')
+ chmodSync(p,0o644)
+ const next=await h.send('继续 核对测试',thread,false)
+ assert.equal(h.row(next).state,'pending')
+ assert.equal(h.executions.length,2)
+})

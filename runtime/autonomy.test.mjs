@@ -40,3 +40,12 @@ test('recover monitoring without another publish and only hand off on green CI f
   async run(f){assert.equal(f.head,result.head);called++;return {...result,head:'b'.repeat(40)}}})
  assert.equal(called,1);assert.equal(checked,3);assert.ok(reported);assert.equal(d.ci.head,r.head);assert.equal(d.merge,undefined)
 })
+
+import {contextualPR} from './pr-lookup.mjs'
+test('resolve a bare review only in one bound project',()=>{
+ for(const text of ['审查 PR #609','review #609','审核一下 PR609'])
+  assert.deepEqual(contextualPR(text,'demo'),{alias:'demo',number:609})
+ assert.deepEqual(contextualPR('审核最新 PR','demo'),{alias:'demo',number:null})
+ for(const text of ['review other PR 1','review PR #0','review PR 1 and merge','review PR 2\nstop'])
+  assert.equal(contextualPR(text,'demo'),undefined)
+})

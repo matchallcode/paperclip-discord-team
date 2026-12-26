@@ -1,12 +1,12 @@
 import {locate} from './project-context.mjs'
 import {policyFor,authorized,supervise,report} from './autonomy.mjs'
 import {updateCard} from './progress-card.mjs'
-import {prLookup,projectMention} from './pr-lookup.mjs'
+import {prLookup,projectMention,contextualPR} from './pr-lookup.mjs'
 import {dashboard} from './dashboard.mjs'
 import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
 import {accept} from './acceptance.mjs'
 import {timeline,commandCards,clawStream} from './live.mjs'
-import {workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
+import {nativeOwner,workspaceRequest,projects,approvedScope,bind} from './workspace.mjs'
 import {preferences,describe} from './modelprefs.mjs'
 import {readFileSync,renameSync,lstatSync} from 'node:fs'
 import {repoPlan} from './repoplan.mjs'
@@ -326,11 +326,21 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(d.local){
    const l=d.local,g=d.development
+   const direct=l.ownerTools===true&&nativeOwner(d,l.role,runtime.ownerFile)&&
+    d.guild===guildId&&d.parent===parent&&owners.includes(d.initiator)&&approvedScope(d)&&!l.githubReview
+   if(l.ownerTools&&!direct){row.state='attention';save(row);return}
+   if(!g&&direct&&!row.recovering){
+    if(stopped()||bind(l.alias,runtime.projectFile)!==l.pin){row.state='attention';save(row);return}
+    d.development={status:'approved',hash:hashPlan(row.message,t,d),approvedBy:d.initiator,
+     approvedAt:Date.now(),authorization:'owner-native',expires:Date.now()+3600000}
+    save(row)
+    return work(row)
+   }
    if(!g&&l.githubReview){
     if(row.recovering||!approvedScope(d)||!owners.includes(d.initiator)||!enabled(l.role)||l.session||
        bind(l.alias,runtime.projectFile)!==l.pin){row.state='attention';save(row);return}
     d.development={status:'reading'};save(row)
-    await notify('只读审查 · '+l.alias+' · '+(l.githubReview.number?'PR #'+l.githubReview.number:'最新 PR')+' · 正在核对 GitHub 差异与 CI，不执行仓库代码。')
+    await notify('只读审查 · '+l.alias+' · '+(l.githubReview.number?'PR #'+l.githubReview.number:'最新 PR')+' · 正在读取 GitHub 差异、基线、调用方、相关测试和 CI，不执行仓库代码。')
     const updates=timeline(discord,l.role,t,active[l.role],stopped)
     const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
       {post:(_role,_key,text)=>updates(text),stopped,permission:async()=>false})
@@ -370,6 +380,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    const permission=async(request,signal)=>{
     if(!valid())return false
+    if(direct)return nativeOwner(d,l.role,runtime.ownerFile)
     await progress(request.kind==='edit'?'等待文件审批':'等待命令审批')
     const allowed=await commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:l.alias,name:active[l.role],
      valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},request,signal)
@@ -710,13 +721,13 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(current&&/^继续开发[ ：:]+./.test(text))text='本机团队 '+current.alias+' '+text.replace(/^继续开发[ ：:]+/,'')
   if(text==='项目上下文')return noop
-  const priorLocal=/^本机团队\s/.test(text)||(/^本机\s/.test(text)&&roles[0]!==previousData?.local?.role)?null:previousData
+  let priorLocal=/^本机团队\s/.test(text)||(/^本机\s/.test(text)&&roles[0]!==previousData?.local?.role)?null:previousData
   const route=target=>{
    const found=locate(db,scope,target)
    if(!root&&current&&(current.alias!==target.alias||current.pin!==target.pin))return false
    if(!found)return {}
    if(!root&&!current)return false
-   if(!root&&found.thread!==m.channelId||found.busy&&!replace&&!steer||superseded(m.id,found.thread)){
+   if(!root&&found.thread!==m.channelId||found.busy&&!replace&&!steer&&(!target.githubReview||found.running)||superseded(m.id,found.thread)){
     if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'project:'+m.author.id,'busy',Date.now()).changes)
      void send('paperclip',m.channelId,'请回到原项目串。上轮执行或审批未结束时不会重复开工。https://discord.com/channels/'+guildId+'/'+found.thread).catch(()=>{})
     return false
@@ -724,11 +735,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return found
   }
   let lookup
-  if(root&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
+  if((root||current)&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
-   lookup=prLookup(text,aliases)
-   const alias=lookup?.alias||projectMention(text,aliases)
+   lookup=prLookup(text,aliases)??contextualPR(text,current?.alias)
+   if(lookup)priorLocal=null
+   if(current&&priorLocal?.local&&roles[0]!==priorLocal.local.role&&nativeOwner(scope,roles[0],runtime.ownerFile))priorLocal=null
+   const inProject=current&&nativeOwner(scope,roles[0],runtime.ownerFile)&&!priorLocal?.local&&
+    !/^(?:本机|本地项目|团队|讨论|继续开发)/u.test(text)
+   const alias=lookup?.alias||(root&&projectMention(text,aliases))||(inProject&&current.alias)
    if(alias)text='本机 '+alias+' '+text
   }
   if(/^(?:本机项目|项目列表)$/.test(text)){
@@ -762,7 +777,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
    if(old&&!priorLocal?.local&&!current)return warn('请在主频道单独发起本机任务。')
-   if(old&&['running','pending'].includes(old.state))return warn('本串已在执行或等待批准，请先完成或停止。')
+   if(old&&['running','pending'].includes(old.state)&&!lookup)return warn('本串已在执行或等待批准，请先完成或停止。')
    let l
    try{
     const previous=priorLocal?.local
@@ -774,7 +789,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      l=workspaceRequest(text,roles,{...previous,session},runtime.projectFile)
     }else l=workspaceRequest(text,roles,null,runtime.projectFile)
     if(!l||!models[l.role])throw Error()
-    if(lookup)l.githubReview={number:lookup.number}
+    if(!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles&&nativeOwner(scope,l.role,runtime.ownerFile)){
+     l.ownerTools=true
+     l.network=true
+    }else if(lookup)l.githubReview={number:lookup.number}
     else l.network=true
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
    const home=route(l)

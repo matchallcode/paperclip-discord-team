@@ -49,3 +49,14 @@ export function projectMention(text,aliases){
  const choices=new Set(hits.filter(h=>!hits.some(x=>x.i<=h.i&&x.end>=h.end&&x.end-x.i>h.end-h.i)).map(x=>x.alias))
  if(choices.size===1)return [...choices][0]
 }
+
+// Only the validated project thread can supply an omitted repository.
+export function contextualPR(text,alias){
+ if(!alias||typeof text!=='string'||/[\p{Cc}\p{Cf}]/u.test(text))return
+ const body=text.normalize('NFKC').trim()
+ const m=body.match(prefix)
+ if(!m)return
+ const rest=body.slice(m[0].length)
+ if(!/^(?:(?:最新(?:的|一个|一条)?|latest) *(?:pr|pull request|拉取请求|合并请求)|(?:pr|pull request|拉取请求|合并请求) *#? *[1-9][0-9]*|#[1-9][0-9]*)[。.!?]?$/iu.test(rest))return
+ return prLookup('review '+alias+' '+(rest.startsWith('#')?'PR ':'')+rest,[alias])
+}

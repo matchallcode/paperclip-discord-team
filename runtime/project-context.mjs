@@ -22,6 +22,19 @@ export function locate(db,{guild,parent,initiator},target){
   const note=(d.merge?.status==='merged'?'已合并':d.merge?.status==='pending'?'等待合并确认':row.state)+pr+head
   history.push([note,d.text?.slice(0,170),d.plan?.proposal?.slice(0,90),d.ci?.summary?.slice(0,80),d.adaptive?.reason].filter(Boolean).join(' · '))
  }
+ // Other roles may have filled the recent history. Restore by project and
+ // role even if the last native turn is older than the display window.
+ if(rows.length===12)for(const role of ['codex','antigravity']){
+  if(sessions[role])continue
+  const previous=db.prepare(`select json_extract(payload,'$.development.result.session') as sid
+    from team_discussion where thread=? and state='done'
+    and json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=?
+    and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.local.alias')=?
+    and json_extract(payload,'$.local.pin')=? and json_extract(payload,'$.local.role')=?
+    and json_type(payload,'$.local.githubReview') is null and json_extract(payload,'$.development.result.session') is not null
+    order by at desc,rowid desc limit 1`).get(thread,guild,parent,initiator,target.alias,target.pin,role)
+  if(previous)sessions[role]=previous.sid
+ }
  const context=redactText(history.slice(0,4).reverse().join('\n')).text.slice(-1100)
- return {thread,context,sessions,busy:recent.some(x=>['pending','running'].includes(x.state))}
+ return {thread,context,sessions,running:recent.some(x=>x.state==='running'),busy:recent.some(x=>['pending','running'].includes(x.state))}
 }
