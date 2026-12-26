@@ -10,7 +10,7 @@ import {install} from './team.mjs'
 import {clawStream} from './live.mjs'
 import {bind} from './workspace.mjs'
 
-function fixture(t,{enabled=true,outline='lib/math.py · add:12',reply}={}){
+function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',reply}={}){
  const h=harness(),root=realpathSync(mkdtempSync(join(tmpdir(),'pdt-grok-')))
  t.after(()=>{h.db.close();rmSync(root,{recursive:true,force:true})})
  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
@@ -28,7 +28,9 @@ function fixture(t,{enabled=true,outline='lib/math.py · add:12',reply}={}){
    text.includes('综合问题和发言')?'P1 确认边界':reply?.(r,text)||'确认参数上界。'
   return {answer,confirmed:choice}
  }
- const inspect=async q=>{ops.push(q);return q.op==='grok-pr'?{ok:true,brief:'.'.repeat(3100)+'last-change'}:{ok:true,baseSha:'a'.repeat(40),outline}}
+ const inspect=async q=>{ops.push(q)
+  if(q.op==='grok-permission')return {ok:true,scope:(revoked?'b':'a').repeat(64)}
+  return q.op==='grok-pr'?{ok:true,scope:'a'.repeat(64),brief:'.'.repeat(3100)+'last-change'}:{ok:true,baseSha:'a'.repeat(40),outline}}
  const router=install({...h.runtime,ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},
   invoke,assert.fail,inspect).coordinator.inboundRouter
  const send=async(text,channelId=parent,roles=['grok'],extra={})=>{
@@ -119,7 +121,7 @@ test('single explicit Grok PR review receives every approved change without clou
  const row=await send('审查 PR #604',thread)
  assert.equal(row.state,'done')
  assert.equal(row.d.projectConsult.lookup.number,604)
- assert.deepEqual(ops.map(q=>[q.op,q.alias,q.number]),[['grok-pr','demo',604]])
+ assert.deepEqual(ops.map(q=>[q.op,q.alias,q.number]),[['grok-pr','demo',604],['grok-permission','demo',undefined]])
  assert.deepEqual(calls.map(c=>[c.r,c.cloud]),[['grok',false]])
  assert.match(calls[0].text,/last-change/)
  assert.equal(row.d.adaptive.status,'single')
@@ -157,7 +159,14 @@ test('explicit code review in a project thread is a lookup even though it contai
  await send('检查参数边界',thread)
  const row=await send('code review PR #42',thread)
  assert.equal(row.d.build,false)
- assert.equal(ops.at(-1).op,'grok-pr')
- assert.equal(ops.at(-1).number,42)
+ assert.equal(ops.at(-2).op,'grok-pr')
+ assert.equal(ops.at(-2).number,42)
  assert.equal(calls.at(-1).cloud,false)
+})
+
+test('revocation between loading a PR and taking the worker slot prevents delivery',async t=>{
+ const {send,native,calls,ops}=fixture(t,{revoked:true})
+ await send('审查 PR #604',native())
+ assert.deepEqual(ops.map(q=>q.op),['grok-pr','grok-permission'])
+ assert.deepEqual(calls,[])
 })

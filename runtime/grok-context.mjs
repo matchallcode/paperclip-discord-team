@@ -4,7 +4,7 @@ import {repository} from './repo.mjs'
 
 // The router checks the owner, single structured mention and thread binding.
 // Require the actual request to select this same PR before reading the repo.
-export async function grokContext({target,lookup,text,stopped},read=repository){
+export async function grokContext({target,lookup,text,stopped,onScope},read=repository){
  const {alias,pin}=target
  const requested=prLookup(text,[alias])??contextualPR(text,alias)
  if(stopped()||target.multi!==true||!requested||lookup.alias!==alias||
@@ -13,5 +13,6 @@ export async function grokContext({target,lookup,text,stopped},read=repository){
  const brief=result?.brief
  if(stopped()||result?.ok!==true||typeof brief!=='string'||brief.length>3400||
    !validateAndSanitizeMuseBrief(brief).allowed)throw Error('grok_pr_unavailable')
+ onScope?.(result.scope)
  return brief
 }

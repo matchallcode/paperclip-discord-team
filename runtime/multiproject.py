@@ -45,12 +45,18 @@ def project(q,root):
         from project_profiles import inventory
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
+    if q['op']=='grok-permission':
+        from github_context import _origin
+        profile=_profile(q['alias'])
+        check(profile and profile.get('grokReview') is True and
+              _origin(cwd)==profile.get('repo') and directory(q)==cwd,'grok_pr_disabled')
+        return dict(ok=True,scope=fingerprint(profile))
     if q['op']=='grok-pr':
         from grok_context import review
         profile=_profile(q['alias'])
         result=review(q,cwd,profile)
         check(directory(q)==cwd and _profile(q['alias'])==profile,'grok_pr_scope_changed')
-        return result
+        return dict(result,scope=fingerprint(profile))
     if q['op']=='parallel-read':
         # Read the owner's committed local state, even when the configured
         # delivery branch is ahead. Never stage local changes or contact GitHub.

@@ -65,3 +65,18 @@ class GrokContext(TestCase):
              patch.object(ctx, 'api', side_effect=[self.info,[self.item],self.info]):
             with self.assertRaisesRegex(Stop, 'grok_pr_scope_changed'):
                 multiproject.project(request, None)
+
+    def test_dispatch_scope_matches_only_unchanged_opt_in_and_origin(self):
+        import multiproject
+        import github_context
+        q = dict(alias='demo', op='grok-permission')
+        with patch.object(multiproject, 'directory', return_value='/example'), \
+             patch.object(multiproject, '_profile', return_value=self.profile), \
+             patch.object(github_context, '_origin', return_value='team/demo'):
+            self.assertEqual(multiproject.project(q,None)['scope'],multiproject.fingerprint(self.profile))
+            self.profile['repo']='team/other'
+            with self.assertRaises(Stop):
+                multiproject.project(q,None)
+            self.profile.update(repo='team/demo',grokReview=False)
+            with self.assertRaises(Stop):
+                multiproject.project(q,None)

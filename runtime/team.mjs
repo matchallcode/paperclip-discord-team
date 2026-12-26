@@ -289,9 +289,16 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
     await feeds.get(r)('正在请求成员回复')
    }
-   const res=await enqueue('agent:'+r,()=>{
+   const res=await enqueue('agent:'+r,async()=>{
     if(stopped())return {error:'stopped'}
     if(!validConsult())return {error:'project_changed'}
+    if(d.projectConsult?.lookup){
+     const {alias,pin}=d.target
+     const expected=d.projectConsult.scope
+     if(r!=='grok'||!(/^[a-f0-9]{64}$/.test(expected)))return {error:'project_changed'}
+     const current=await ops({op:'grok-permission',alias,pin,multi:true},{stopped})
+     if(!current?.ok||current.scope!==expected||stopped()||!validConsult())return {error:'project_changed'}
+    }
     if(d.adaptive){
      const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
      const review=(d.plan?.exportName||d.repo?.multi)&&d.adaptive.status==='consensus'&&
@@ -354,7 +361,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     let brief
     if(lookup){
      if(d.roles.length!==1||lookup.alias!==alias||d.cloudRoles?.length)throw Error('pr_scope')
-     brief=await grokContext({target:d.target,lookup,text:d.text,stopped},ops)
+     brief=await grokContext({target:d.target,lookup,text:d.text,stopped,onScope:scope=>{d.projectConsult.scope=scope}},ops)
     }else{
      const info=await ops({op:'parallel-read',multi:true,alias,pin,brief:d.text},{stopped})
      if(!info?.ok||!info.outline||!/^[a-f0-9]{40}$/.test(info.baseSha))throw Error('project_index')
