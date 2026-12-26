@@ -99,7 +99,7 @@ def main(q):
         text=answer.strip()
         if SENSITIVE.search(text) or str(Path.home()) in text:text='结果可能包含敏感信息，请在 Mac 客户端查看。'
         exported=True
-        try:write_handoff(ROOT,cwd,role,new,local['alias'],local['prompt'],text,q['thread'],events=counts,desktop_bound=desktop)
+        try:write_handoff(ROOT,cwd,role,new,local['alias'],local['prompt'],text,q['thread'],events=counts,**({'desktop_bound':True} if desktop else {}))
         except Exception:exported=False
         return dict(ok=True,session=new,answer=text[:3400],events=counts,handoff=exported)
 

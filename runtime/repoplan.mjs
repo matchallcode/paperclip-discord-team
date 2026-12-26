@@ -212,7 +212,7 @@ export async function repoPlan(opts){
       return {body:'**拟议分工 · 等待表决和发起人确认**\n'+target+'\n'+roster(team)+'\n'+policy,targets}
     },
     brief(a){
-      return target+'\n'+policy+'\n'+roster(a.team)+'\n分工已固定。仅讨论需求与验收，不转派、不输出源码、不声称读过仓库或执行过测试。遇到阻塞请用【阻塞】说明。'
+      return target+'\n'+policy+'\n'+roster(a.team)+'\n分工已固定。仅讨论需求与验收，不转派、不输出源码、不声称读过仓库或执行过测试。仅在当前确有无法解决的障碍时使用【阻塞】并说明原因。禁止在提案中用此标记描述未来的验收条件或假设风险。'
     },
     draft:multi?'明确签名、模块依赖、测试入口和异常边界。保留用户原始约束，具体回答异议。评审按上述证据范围复核。仅执行本机配置中的命令，不能承诺额外命令。':'正文明确接口签名、返回值、边界、异常和可执行的验收示例。不要重复分工、基线与审批流程。',
     freeze(a,answer){return [answer,target,roster(a.team),policy].join('\n')},
