@@ -349,9 +349,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(d.development){
    const g=d.development
    const collectOnly=d.plan.exportName&&!d.preflight?.started
-   const resume=d.repo&&['executing','resuming','passed'].includes(g.status)
+   const resume=d.repo&&['executing','resuming','passed','collecting'].includes(g.status)
    if((!resume&&(row.recovering||g.status!=='approved'))||!unanimous(d)||hashPlan(row.message,t,d)!==g.hash||g.approvedBy!==d.initiator||
       d.guild!==guildId||d.parent!==parent||!owners.includes(d.initiator)||resume&&Date.now()>=g.expires)throw Error('gate')
+   async function pauseAcceptance(reason){
+    g.status='resumable'
+    try{await notify(reason)}finally{row.state='attention';save(row)}
+   }
+   if(row.recovering&&collectOnly)return pauseAcceptance('发布前用例收集中断。请发起人发送「重试发布」补齐，未自动开工。')
    g.status='executing';save(row)
    if(!resume)await notify('发起人已确认 P'+d.plan.version+' · '+g.hash.slice(0,12)+'。开始在独立目录实现和编写测试，随后交叉审查并运行测试。')
    if(stopped())return
@@ -362,14 +367,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      g.status='collecting';save(row)
      if(!await accept({before:true,d,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
       if(stopped())return
-      g.status='resumable';row.state='attention';save(row)
-      await notify('发布前验收用例不完整，已暂停。可发送「重试发布」补齐。');return
+      return pauseAcceptance('发布前验收用例不完整，已暂停。可发送「重试发布」补齐。')
      }
      preflight={exportName:d.plan.exportName,cases:d.preflight.cases}
-     if(!d.preflight.started){
-      if(row.recovering)throw Error('approval_interrupted')
-      d.preflight.started=true
-     }
+     d.preflight.started=true
      g.status='executing';save(row)
     }
     const r=g.result=await ops({...d.repo,preflight,op:resume&&!collectOnly?'resume':'build',session:row.message,models:d.models,developer,tester,proposal:'需求 '+d.text+'\n方案 '+proposal},{post,stopped})
@@ -382,8 +383,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      await notify('发布前四项验收通过。已发布 '+r.url+'。正在核验公开候选并收集四组独立验收用例。')
      if(!await accept({d,r,ops,ask,post,session,stopped,save:()=>save(row),message:row.message})){
       if(stopped())return
-      g.status='resumable';row.state='attention';save(row)
-      await notify('独立验收未通过，禁止合并。发送「重试发布」可复核同一提交并补齐缺失用例。');return
+      return pauseAcceptance('独立验收未通过，禁止合并。发送「重试发布」可复核同一提交并补齐缺失用例。')
      }
     }
     await mergeCard(r);return
