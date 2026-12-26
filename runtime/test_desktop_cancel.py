@@ -66,3 +66,11 @@ class DesktopCancel(TestCase):
         self.assertEqual(json.loads(self.receipt.read_bytes()), {'ok': True})
         self.hook('Stop', terminationReason='ERROR', fullyIdle=True)
         self.assertEqual(json.loads(self.receipt.read_bytes()), {'ok': False})
+
+    def test_drain_queued_result_without_spinning_or_allowing_tools(self):
+        self.row()
+        self.hook('Stop',terminationReason='TERMINAL_CUSTOM_HOOK',fullyIdle=False)
+        self.assertFalse(self.hook('PreInvocation'))
+        self.assertEqual(self.hook('PreToolUse')['decision'],'deny')
+        self.assertEqual(self.hook('PostInvocation')['terminationBehavior'],'terminate')
+        self.assertFalse(self.receipt.exists())

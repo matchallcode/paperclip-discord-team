@@ -392,7 +392,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(peer)await progress('项目共享记录 · '+peer.count+' 轮'+(peer.missing?' · '+peer.missing+' 轮无法核验，未载入':''))
    if(stopped())return
    if(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile)))return fail('本人授权或项目已变更')
-   const local=peer?.text?{...l,sharedContext:peer.text}:l
+   const local=peer?.text?{...l,sharedContext:peer.text,...(peer.peerSession?{peerSession:peer.peerSession}:{})}:l
    const input={op:'workspace',thread:t,models:d.models,local,developer:l.role}
    if(Buffer.byteLength(JSON.stringify(input))+1>16*1024*1024)return fail('项目历史超出 16 MiB 传输上限，未截断或执行')
    const result=await execute(input,
@@ -404,6 +404,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
    if(!result.ok&&l.role==='antigravity'){
+    if(result.error?.startsWith('desktop_creat'))return fail('新桌面会话尚未核验，请检查 App 的 Sidecar 和项目状态，未重复建会话')
     if(result.error==='desktop_project_ambiguous')return fail('项目有多个桌面对话，请在反重力里只置顶目标对话后重试')
     if(result.error==='desktop_discovery_unavailable')return fail('无法读取桌面项目索引，请检查反重力版本')
     if(result.error==='close_antigravity_desktop')return fail('请先保存并完全退出 Antigravity 桌面应用，再从本串续聊')

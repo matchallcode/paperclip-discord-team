@@ -181,6 +181,9 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
                 continue
             if obj.get('id') == i and 'result' in obj:
                 return obj['result']
+            if (owner_tools and session and method=='thread/resume' and obj.get('id')==i
+                    and 'already has an active writer' in str(obj.get('error',{}))):
+                return None
             raise RuntimeError('codex_request_failed')
         raise RuntimeError('codex_disconnected')
 
@@ -199,6 +202,16 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
     if session:
         options.update(threadId=session,excludeTurns=True)
     info = call(2,'thread/resume' if session else 'thread/start',options)
+    forked = info is None
+    if forked:
+        # Only before any prompt has been submitted. The live App keeps its lock.
+        check_thread=call(4,'thread/read',dict(threadId=session,includeTurns=False))['thread']
+        if (check_thread.get('id')!=session or check_thread.get('cwd')!=str(root)
+                or check_thread.get('ephemeral') or check_thread.get('status',{}).get('type')=='active'):
+            raise RuntimeError('codex_busy')
+        info=call(5,'thread/fork',dict(options,ephemeral=True))
+        ephemeral=True
+        event('fork')
     sid = _uuid(info['thread']['id'])
     sandbox = info['sandbox']
     # Refuse to send a private diff if the installed server ignored ephemeral.
@@ -207,7 +220,7 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
     valid_sandbox = (sandbox.get('type') == 'dangerFullAccess' if owner_tools else
                      sandbox.get('type') == ('readOnly' if read_only else 'workspaceWrite')
                      and sandbox.get('networkAccess') is network)
-    if ((session and session != sid) or info['cwd'] != str(root)
+    if ((session and not forked and session != sid) or (forked and session==sid) or info['cwd'] != str(root)
             or info['approvalPolicy'] != options['approvalPolicy'] or info['approvalsReviewer'] != 'user'
             or (read_only and info.get('model') != model)
             or not valid_sandbox
@@ -242,9 +255,9 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
             if read_only and cancelled:
                 raise RuntimeError('codex_tool_denied')
             if cancelled and p['turn']['status'] in ('interrupted','completed'):
-                return sid,'本轮权限未获批准，已取消后续操作。此前已执行的操作不会自动回滚。'
+                return (session if forked else sid),'本轮权限未获批准，已取消后续操作。此前已执行的操作不会自动回滚。'
             if p['turn']['status'] == 'completed' and isinstance(answer,str) and answer.strip():
-                return sid,answer.strip()
+                return (session if forked else sid),answer.strip()
             raise RuntimeError('codex_turn_failed')
         if p.get('turnId') != tid:
             continue

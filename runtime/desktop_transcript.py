@@ -64,22 +64,37 @@ def stop_hook(data):
         return
     if event != 'Stop':
         if not _requested(sid, marker):
+            if event == 'PreToolUse':
+                from desktop_command import hook
+                return hook(data,sid,marker)
             return
         if event == 'PreToolUse':
             return {'decision':'deny', 'reason':'Stopped from Discord'}
+        # After a non-idle terminal callback the App may keep scheduling
+        # a drain invocation. Block its tools and terminate it after dispatch
+        # instead of repeatedly aborting before it can consume the queued result.
+        if event=='PreInvocation' and _receipt(sid,marker).with_suffix('.drain').exists():
+            return
         return {'terminationBehavior':'terminate'}
     reason = data.get('terminationReason')
     cancelled = reason in ('TERMINAL_CUSTOM_HOOK', 'USER_CANCELED')
     ok = reason in ('NO_TOOL_CALL', 'TERMINAL_STEP_TYPE') and not data.get('error')
-    if (ok or cancelled) and data.get('fullyIdle') is not True:
-        return
+    if ok and data.get('fullyIdle') is not True:return
     _STOPS.mkdir(mode=0o700, exist_ok=True)
     st = _STOPS.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         return
+    if cancelled and data.get('fullyIdle') is not True:
+        _receipt(sid,marker).with_suffix('.drain').touch(mode=0o600)
+        return
     with tempfile.NamedTemporaryFile('w', dir=_STOPS, delete=False) as f:
         json.dump({'ok':False,'cancelled':True} if cancelled else {'ok':ok}, f)
-    os.replace(f.name, _receipt(sid,marker))
+    receipt = _receipt(sid,marker)
+    os.replace(f.name,receipt)
+    if data.get('fullyIdle') is True:
+        receipt.with_suffix('.drain').unlink(missing_ok=True)
+        for active in _STOPS.glob(receipt.stem+'.*.active'):
+            active.unlink(missing_ok=True)
 
 
 def _open(sid):

@@ -85,7 +85,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
    and json_extract(payload,'$.development.approvedBy')=?
    order by at,rowid`).all(thread,guild,parent,initiator,local.alias,local.pin,initiator)
  const turns=[],wire={codex:new Map(),antigravity:new Map()},offline=new Set()
- let missing=0
+ let missing=0,peerSession
  for(const {message,payload} of history){
   if(stopped())return
   const h=JSON.parse(payload),r=h.development.result,role=h.local.role,key='native:'+role
@@ -110,7 +110,8 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
    }
   }
   if(!answer){missing++;continue}
+  if(role!==local.role)peerSession=r.session
   turns.push({message,role,request:clean(h.text),answer:clean(answer)})
  }
- if(turns.length||missing)return {through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
+ if(turns.length||missing)return {...(peerSession?{peerSession}:{}),through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
 }
