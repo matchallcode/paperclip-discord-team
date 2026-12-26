@@ -33,7 +33,7 @@ function stage(state,d){
 
 function progress(d){
  const lines=[],a=d.adaptive,r=d.moduleReview
- const team=members(a?.participants||d.roles)
+ const team=members(a?.participants||(d.parallelRead&&d.routing?.solo?[d.routing.solo]:d.roles))
  if(team.length)lines.push(team.map(t=>names[t]).join(' · '))
  if(Number.isSafeInteger(a?.version)&&a.version>0&&Array.isArray(a.ballots)){
   const votes=new Map(a.ballots.filter(b=>b.version===a.version).map(b=>[b.role,b.vote]))

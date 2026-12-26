@@ -26,6 +26,7 @@ function health(db,discord,names,t,scope,project){
     json_extract(payload,'$.local.role') AS role,
     json_extract(payload,'$.development.status') AS status,
     json_extract(payload,'$.parallelRead') AS parallel,
+    json_extract(payload,'$.routing.solo') AS solo,
     json_extract(payload,'$.models') AS models,
     json_extract(payload,'$.sent') AS sent,
     json_extract(payload,'$.remoteCalls') AS remoteCalls,
@@ -53,8 +54,8 @@ function health(db,discord,names,t,scope,project){
   }
   if(row.parallel){
    for(const role of ['codex','antigravity']){
-    if(outcomes.has(role))continue
-    if(row.state==='running')outcomes.set(role,'并行分析中')
+    if(outcomes.has(role)||row.solo&&row.solo!==role)continue
+    if(row.state==='running')outcomes.set(role,row.solo?'只读分析中':'并行分析中')
     else if(row.state==='attention')outcomes.set(role,'未确认交付')
     else if(row.state==='stopped')outcomes.set(role,'已停止跟进')
    }
@@ -135,7 +136,7 @@ export function projectCards(runtime,names,stop){
   const lines=panel(row).split('\n').slice(1,-1)
   if(!lines[0])return '等待任务记录'
   if(d.local)lines[0]=lines[0].replace('开发与互审中','本机执行中')
-  if(d.parallelRead&&row.state==='running')lines[0]=lines[0].replace('讨论中','并行分析中')
+  if(d.parallelRead&&row.state==='running')lines[0]=lines[0].replace('讨论中',d.routing?.solo?'只读分析中':'并行分析中')
   const ci=new Map([['pending','等待中'],['passed','通过'],['failed','失败'],['blocked','需核对']]).get(d.ci?.status)
   if(ci)lines.push('GitHub CI '+ci)
   if(mergeHeld(row)&&d.merge?.status!=='merged')lines.push('已暂停合并')

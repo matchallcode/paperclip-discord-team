@@ -285,12 +285,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return posted
   }
   const configLine=d.models?'\n模型设置 · '+describe(d.models):''
-  if(d.projectContext&&(!d.local?.ownerTools||d.sourceChannel!==t))await notify('**项目续接 · '+(d.target?.alias||d.local?.alias)+'**\n'+safeBody(d.text).slice(0,950)+'\n来源 https://discord.com/channels/'+guildId+'/'+d.sourceChannel+'/'+row.message)
+  if(d.projectContext&&(!d.local?.ownerTools||d.sourceChannel!==t)&&(!d.routing||d.sourceChannel!==t))await notify('**项目续接 · '+(d.target?.alias||d.local?.alias)+'**\n'+safeBody(d.text).slice(0,950)+'\n来源 https://discord.com/channels/'+guildId+'/'+d.sourceChannel+'/'+row.message)
   if(!stopped()&&d.projectContext&&d.sourceChannel===parent&&!d.linkAttempted){
    d.linkAttempted=true;save(row)
    await send('paperclip',parent,'项目续接 · https://discord.com/channels/'+guildId+'/'+t+'/'+Object.values(d.notices)[0]).catch(()=>{})
   }
-  if(!d.ack&&!d.local&&!d.projectConsult?.teamReview){
+  if(!d.ack&&!d.local&&!d.parallelRead&&!d.projectConsult?.teamReview){
    d.ack=(await notify('**'+d.roles.map(k=>active[k]).join(' · ')+'**\n可互相提及、分工和确认共识。发送「停止」叫停本串，发送「调整 新要求」改变方向。'+configLine))?.id
    save(row)
   }
