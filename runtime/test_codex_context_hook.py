@@ -40,7 +40,7 @@ class Context(TestCase):
         self.assertIsNone(hook.context(self.event))
 
     def test_paired_history_without_pending(self):
-        (self.folder/(self.stem+'.txt')).unlink()
+        hook._save(self.folder,self.stem+'.json',json.dumps({'status':'accepted'}))
         pair=(fixture.THREAD,self.cwd,'pin',dict(codex=fixture.SID),'tag')
         hook._save(self.folder,'tag-antigravity.jsonl','never include this text')
         with patch.object(hook.sync,'pairs',return_value=[pair]):
@@ -55,3 +55,15 @@ class Context(TestCase):
         hook._save(self.folder,self.stem+'.json',json.dumps({'status':'accepted'}))
         self.assertIsNone(hook.refresh_index(*args))
         self.assertEqual(path.read_text(),'')
+
+    def test_new_reply_visible_before_first_writeback_attempt(self):
+        receipt=self.folder/(self.stem+'.json')
+        receipt.unlink()
+        path=receipt.with_suffix('.txt')
+        path.unlink()
+        with patch.object(hook.wb,'inject') as send:
+            result=hook.context(self.event)
+            self.assertIn('pending-',str(result))
+            self.assertTrue(path.read_text())
+            self.assertFalse(receipt.exists())
+            send.assert_not_called()

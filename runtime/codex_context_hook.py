@@ -28,13 +28,24 @@ def _pending(scope, sid, cwd):
             if not all(isinstance(x,str) and re.fullmatch('[0-9]{17,20}', x) for x in (msg,thread)):
                 continue
             try:
-                if wb._scope(sync.ROOT, thread, json.loads(payload)) != (cwd,sid):
+                d=json.loads(payload)
+                if wb._scope(sync.ROOT, thread, d) != (cwd,sid):
                     continue
                 target = _directory(sync.ROOT, thread)
                 receipt = target / ('codex-fork-'+msg+'.json')
-                if sync._json(receipt)['status'] not in ('busy','unavailable'):
-                    continue
                 path = receipt.with_suffix('.txt')
+                try:
+                    status=sync._json(receipt)['status']
+                except FileNotFoundError:
+                    status='pending'
+                if status not in ('busy','unavailable','pending'):
+                    continue
+                # Index a newly delivered result independently of retry order.
+                # Never mutate a delivery receipt or call the model here.
+                if not path.exists():
+                    answer,reason=wb._report(cwd,d['development']['result']['delivered'].get('answer'))
+                    if reason:continue
+                    _save(target,path.name,answer)
                 private(path, stat.S_ISREG)
                 if path.stat().st_size:
                     yield thread, path
