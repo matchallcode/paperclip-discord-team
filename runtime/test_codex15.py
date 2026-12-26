@@ -122,3 +122,27 @@ class NativeApproval(unittest.TestCase):
             sent=[json.loads(line) for line in proc.stdin.getvalue().splitlines()]
             self.assertEqual(sent[-1]['method'],'thread/start')
             self.assertIs(sent[-1]['params']['ephemeral'],True)
+
+    def test_locked_owner_inherits_via_ephemeral_fork_only(self):
+        fork='bbbb0000-bbbb-cccc-dddd-eeeeeeeeeeee'
+        scope=dict(threadId=fork,turnId='t')
+        for ephemeral in (True,False):
+            messages=[
+                dict(id=1,result={}),dict(id=2,error=dict(message='already has an active writer')),
+                dict(id=4,result=dict(thread=dict(id=SID,cwd=str(self.root)))),
+                dict(id=5,result=dict(thread=dict(id=fork,ephemeral=ephemeral),cwd=str(self.root),
+                     approvalPolicy='never',approvalsReviewer='user',sandbox=dict(type='dangerFullAccess'))),
+                dict(id=3,result=dict(turn={'id':'t'})),
+                dict(method='item/completed',params=dict(**scope,item=dict(type='agentMessage',text='OK'))),
+                dict(method='turn/completed',params=dict(**scope,turn=dict(id='t',status='completed')))]
+            proc=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b''.join(
+                (json.dumps(m)+'\n').encode() for m in messages)))
+            def run():
+                return _server(proc,self.root,'question','model','medium',SID,lambda _:None,
+                               self.approve,network=True,owner_tools=True)
+            if ephemeral:
+                self.assertEqual(run(),(SID,'OK'))
+            else:
+                with self.assertRaisesRegex(RuntimeError,'persistence_mismatch'):
+                    run()
+            self.assertEqual(proc.stdin.getvalue().count(b'turn/start'),int(ephemeral))
