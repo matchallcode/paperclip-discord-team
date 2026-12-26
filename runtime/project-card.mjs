@@ -1,6 +1,7 @@
 import {catalog} from './modelprefs.mjs'
 import {nativeOwner,bind,projects} from './workspace.mjs'
 import {dashboard} from './dashboard.mjs'
+import {redactText} from './build/redaction.js'
 import {createHash} from 'node:crypto'
 
 const states={ok:'已同步',busy:'原会话占用中',running:'同步中',unavailable:'暂不可用',uncertain:'回执待核对',error:'同步失败',degraded:'部分同步',unpaired:'未配对',pending:'等待同步'}
@@ -108,18 +109,53 @@ export function projectCards(runtime,names,stop){
   try{snapshot=projects(runtime.syncFile||new URL('./native-sync-status.json',import.meta.url))}catch{}
   return describeSync(snapshot,t,runtime.syncFault)
  }
+ function mergeHeld(row){
+  return row.scope.mergeHeld===true||runtime.isMergeHeld?.(row.message)===true
+ }
+ function canHold(row){
+  return ['running','pending'].includes(row.state)&&row.scope.autonomy?.agentMerge===true&&
+   typeof runtime.holdMerge==='function'&&!mergeHeld(row)
+ }
+ function coordinator(){
+  try{
+   const value=runtime.coordinatorStatus?.()
+   if(typeof value==='string'&&value&&value.length<=120&&!/[\r\n@<>`]/.test(value)&&!redactText(value).redacted)return '**协调器** · '+value
+  }catch{}
+  return ''
+ }
+ function panel(row,action='任务面板'){
+  return dashboard({db,text:action,owner:row.scope.initiator,thread:row.thread,parent})||'暂无本轮记录。'
+ }
+ function summary(row){
+  const d=row.scope
+  const lines=panel(row).split('\n').slice(1,-1)
+  if(!lines[0])return '等待任务记录'
+  if(d.local)lines[0]=lines[0].replace('开发与互审中','本机执行中')
+  if(d.parallelRead&&row.state==='running')lines[0]=lines[0].replace('讨论中','并行分析中')
+  const ci=new Map([['pending','等待中'],['passed','通过'],['failed','失败'],['blocked','需核对']]).get(d.ci?.status)
+  if(ci)lines.push('GitHub CI '+ci)
+  if(mergeHeld(row)&&d.merge?.status!=='merged')lines.push('已暂停合并')
+  return lines.join('\n')
+ }
  async function show(t,u,manual=false){
   if(busy.has(t))return
   busy.add(t)
   try{
    const row=current(t,u), prior=find(t)
    if(!row||prior&&prior.owner!==u||!prior&&!manual)return
-   const summary=dashboard({db,text:'任务面板',owner:u,thread:t,parent}).split('\n').slice(1,3).join('\n').replace('开发与互审中','本机执行中')
    const bots=health(db,discord,names,t,row.scope,row.project)
    const active=['running','pending'].includes(row.state)
-   const buttons=[['刷新状态','view'],['查看回填','queue'],['重新同步','sync'],...(active?[['停止本轮','stop']]:[])]
-   const components=[{type:1,components:buttons.map(([label,a])=>({type:2,label,style:a==='stop'?4:2,custom_id:'team:project:'+a+':'+row.message}))}]
-   const text=['**项目状态** · '+summary,sync(t),'**Discord 连接** · 本项目近 50 轮任务状态、发起时间及模型设置',bots,'实时模型额度未知，绿色仅表示 Discord 已连接。'].join('\n')
+   const buttons=[
+    [...(active?[['停止本轮','stop']]:[]),...(canHold(row)?[['暂停合并','hold']]:[]),['刷新状态','view']],
+    [['任务详情','details'],['差异摘要','diff'],['测试结果','tests']],
+    [['查看回填','queue'],['重新同步','sync']]
+   ]
+   const components=buttons.map(group=>({type:1,components:group.map(([label,a])=>({
+    type:2,label,style:a==='stop'?4:2,custom_id:'team:project:'+a+':'+row.message
+   }))}))
+   const text=['**项目状态** · '+summary(row),coordinator(),sync(t),
+    '**Discord 连接** · 本项目近 50 轮任务状态、发起时间及模型设置',bots,
+    '实时模型额度未知，绿色仅表示 Discord 已连接。'].filter(Boolean).join('\n').slice(0,1950)
    // Keep the timestamp of the last visible change instead of editing every heartbeat.
    const digest=createHash('sha256').update(JSON.stringify([text.replace(/上次成功 <t:\d+:R>/g,'上次成功'),components])).digest('hex')
    if(!manual&&prior?.digest===digest)return
@@ -136,14 +172,21 @@ export function projectCards(runtime,names,stop){
  async function handle(ix){
   if(ix.receivedByBot!=='paperclip')return
   const {channelId:t,userId:u}=ix
-  const action=/^team:project:(view|queue|sync|stop):(\d{17,20})$/.exec(ix.customId)
+  const action=/^team:project:(view|queue|sync|stop|hold|details|tests|diff):(\d{17,20})$/.exec(ix.customId)
   let row
   try{if(action&&ix.guildId===g&&find(t)?.card===ix.messageId&&find(t)?.owner===u)row=current(t,u)}catch{}
-  const ok=row&&(action[1]!=='stop'||row.message===action[2])
+  const ok=row&&(['view','queue','sync'].includes(action[1])||row.message===action[2])
   const reply=content=>discord.respondToInteraction('paperclip',ix.interactionId,ix.interactionToken,{content,ephemeral:true}).catch(()=>{})
   if(!ok)return reply('状态卡已过期或无权操作，请在项目串发送「项目状态」。')
   if(action[1]==='queue')return reply(sync(t))
-  if(action[1]==='stop'){
+  const detail={details:'任务面板',diff:'差异摘要',tests:'测试结果'}[action[1]]
+  if(detail)return reply(panel(row,detail))
+  if(action[1]==='hold'){
+   if(!canHold(row))return reply('本轮无法暂停合并，请刷新状态。')
+   let result
+   try{result=runtime.holdMerge(t,u,row.message)}catch{}
+   await reply(typeof result==='string'&&result?result:'未确认暂停，请核对合并状态。')
+  }else if(action[1]==='stop'){
    if(!['running','pending'].includes(row.state))return reply('本轮已结束。')
    const result=stop({id:ix.interactionId,channelId:t},false)
    await reply('已请求停止本轮。')

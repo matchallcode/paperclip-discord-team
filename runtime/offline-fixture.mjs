@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {install} from './team.mjs'
 
-export function harness({task='开发一个 Python 加法函数 add', expected,projectFile}={}){
+export function harness({task='开发一个 Python 加法函数 add', expected,projectFile,advisor,parallelInfo}={}){
   let seq=121123456789012345n
   const id=()=>String(++seq)
   const guildId=id(),parentChannelId=id(),owner=id(),other=id()
@@ -34,7 +34,7 @@ export function harness({task='开发一个 Python 加法函数 add', expected,p
   }
   const router={handleInboundMessage:async()=>{}}
   const coordinator={inboundRouter:router,handleInteraction:async x=>fallback.push(x)}
-  const runtime={projectFile,config,discord,store:{db,getThreadBindingByThreadId:()=>null},coordinator}
+  const runtime={advisor,projectFile,config,discord,store:{db,getThreadBindingByThreadId:()=>null},coordinator}
   const team={developer:'codex',tester:'antigravity',assignments:{codex:'实现加法',antigravity:'边界与异常测试'}}
   const flags={veto:false}
   const selected=[]
@@ -91,6 +91,7 @@ export function harness({task='开发一个 Python 加法函数 add', expected,p
   const operations=[]
   async function ops(q){
    operations.push(q.op)
+   if(q.op==='parallel-read'&&parallelInfo)return parallelInfo
    if(expected && q.op==='build')assert.deepEqual(q.models,expected)
    if(q.op==='inspect')return {ok:true,base:'main',baseSha:'a'.repeat(40),visibility:'public',repoId:123}
    if(q.op==='build')return {ok:true,number:1,url:'https://github.com/'+q.repo+'/pull/1',head:'b'.repeat(40),tests:4,branch:'team/test'}

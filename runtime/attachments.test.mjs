@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {mkdtemp,readFile,writeFile,rm,stat,symlink,mkdir,realpath} from 'node:fs/promises'
+import {mkdtemp,readFile,writeFile,rm,stat,symlink,mkdir,realpath,readdir} from 'node:fs/promises'
 import {join} from 'node:path'
 import {tmpdir} from 'node:os'
 import {normalizeWireDiscordMessage} from './build/discord-client.js'
@@ -121,4 +121,58 @@ test('live router handles owner uploads once and follows an original project thr
  }
  assert.equal(calls,2)
  assert.equal(h.executions.length,3)
+})
+
+test('streams split signatures to disk before requesting more bytes and deduplicates identical files in a batch',async t=>{
+ const {root,local,opts}=await fixture(t)
+ const dir=join(root,'handoffs','uploads',local.pin,id)
+ const png=Buffer.from('89504e470d0a1a0a','hex')
+ let writes=0
+ opts.fetchImpl=async()=>({status:200,body:(async function*(){
+  yield png.subarray(0,3)
+  const temp=(await readdir(root)).find(x=>x.startsWith('.upload-'))
+  assert.equal((await stat(join(root,temp,'part'))).size,3)
+  await assert.rejects(stat(dir),{code:'ENOENT'})
+  writes++
+  yield png.subarray(3)
+ })()})
+ const uploads=await stageAttachments(incoming([item('a.png',png),item('b.png',png,'120000000000000006')]),local,scope,opts)
+ assert.equal(writes,2)
+ assert.deepEqual(uploads[0],uploads[1])
+ assert.deepEqual(await readdir(dir),[uploads[0].sha256+'.png'])
+ assert.equal((await readdir(root)).some(x=>x.startsWith('.upload-')),false)
+})
+
+test('discards private batch on download failure or revoked owner, without publishing earlier files',async t=>{
+ const {root,local,opts}=await fixture(t)
+ const msg=incoming([item(),item('b.log',data,'120000000000000006')])
+ for(const revoke of [false,true]){
+  let calls=0
+  opts.fetchImpl=async()=>{
+   if(++calls===2){
+    if(!revoke)throw Error('network')
+    await writeFile(opts.ownerFile,'{}')
+   }
+   return new Response(data)
+  }
+  await assert.rejects(stageAttachments(msg,local,scope,opts),/attachment_unavailable/)
+  assert.equal(calls,2)
+  await assert.rejects(stat(join(root,'handoffs','uploads',local.pin,id)),{code:'ENOENT'})
+  assert.equal((await readdir(root)).some(x=>x.startsWith('.upload-')),false)
+ }
+})
+
+test('redacts a key split across UTF-8 chunks and atomically handles concurrent redelivery',async t=>{
+ const {root,local,opts}=await fixture(t)
+ const bytes=Buffer.from('日志\n-----BEGIN PRIVATE KEY-----\nSAMPLE\n-----END PRIVATE KEY-----')
+ opts.fetchImpl=async()=>({status:200,body:(async function*(){
+  for(const x of bytes)yield Uint8Array.of(x)
+ })()})
+ const msg=incoming([item('x.log',bytes)])
+ const [a,b]=await Promise.all([stageAttachments(msg,local,scope,opts),stageAttachments(msg,local,scope,opts)])
+ assert.deepEqual(a,b)
+ assert.equal(a[0].redacted,true)
+ const path=join(root,'handoffs','uploads',local.pin,id,a[0].sha256+'.log')
+ assert.equal(await readFile(path,'utf8'),'日志\n[REDACTED:PRIVATE_KEY]')
+ assert.equal((await readdir(root)).some(x=>x.startsWith('.upload-')),false)
 })

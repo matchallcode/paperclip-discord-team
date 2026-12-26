@@ -51,14 +51,15 @@ const clean=text=>redactText(text).text.replace(/[\u0000-\u0008\u000b-\u001f\u00
 
 // Old rows only recorded Discord receipts. Fetch around each uncovered receipt
 // instead of paging through unrelated chat. Reuse pages within this request.
-async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,message,receipts){
- const key='native:'+role,parts=[]
+async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,message,receipts,key='native:'+role){
+ const parts=[]
  for(const [i,receipt] of receipts.entries()){
   if(stopped())return
   if(!wire.has(receipt)){
    const page=await discord.request(role,RequestMethod.Get,Routes.channelMessages(thread),
      {query:new URLSearchParams({limit:'100',around:receipt})})
    if(!Array.isArray(page)||page.length>100)return
+   wire.clear() // Bound receipt cache to the most recent page per bot.
    for(const m of page){
     if(m?.channel_id===thread&&(m.guild_id==null||m.guild_id===guild)&&
        m.author?.id===bot.botUserId&&m.author.bot===true&&!m.webhook_id&&m.type===0&&
@@ -77,28 +78,109 @@ async function recover({discord,names,id,thread,guild,stopped},wire,role,bot,mes
 export async function peerContext({db,discord,config,names,id,thread,d,stopped=()=>false}){
  const {guild,parent,initiator,local}=d
  if(!snowflake(thread)||local.ownerTools!==true||!['codex','antigravity'].includes(local.role))return
- const history=db.prepare(`select message,payload from team_discussion
-   where thread=? and state='done' and json_extract(payload,'$.guild')=?
-   and json_extract(payload,'$.parent')=? and json_extract(payload,'$.initiator')=?
+ // Fetch only keys first. Preserve the original brief and latest peer's
+ // session even after a long run of work by the same author.
+ const args=[thread,guild,parent,initiator,local.alias,local.pin]
+ const scope=`from team_discussion where thread=? and state='done'
+   and json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=?
+   and json_extract(payload,'$.initiator')=?`
+ const native=`${scope}
    and json_extract(payload,'$.local.alias')=? and json_extract(payload,'$.local.pin')=?
    and json_extract(payload,'$.local.ownerTools')=1 and json_type(payload,'$.local.githubReview') is null
    and json_extract(payload,'$.development.authorization')='owner-native'
    and json_extract(payload,'$.development.status')='completed'
-   and json_extract(payload,'$.development.approvedBy')=?
-   order by at,rowid`).all(thread,guild,parent,initiator,local.alias,local.pin,initiator)
- const supplements=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_steer'").get()?
-  db.prepare(`SELECT json_extract(payload,'$.local.prompt') AS text FROM team_steer
-   WHERE thread=? AND origin=? AND state='sent' AND json_extract(payload,'$.initiator')=?
-    AND json_extract(payload,'$.local.pin')=? ORDER BY CAST(message AS INTEGER)`):null
- const turns=[],wire={codex:new Map(),antigravity:new Map()},offline=new Set()
+   and json_extract(payload,'$.development.approvedBy')=?`
+ const team=`${scope} and json_type(payload,'$.local') is null
+   and json_extract(payload,'$.target.alias')=? and json_extract(payload,'$.target.pin')=?
+   and json_extract(payload,'$.target.multi')=1`
+ const peer=local.role==='codex'?'antigravity':'codex'
+ // Explicit links to older owner tasks can recover them outside the window.
+ const linked=local.prompt?.match(/(?<!\d)\d{17,20}(?!\d)/g)?.at(-1)??''
+ const history=db.prepare(`with
+    recent as (select rowid as rid ${native} order by at desc,rowid desc limit 12),
+    first as (select rowid as rid ${native} order by at,rowid limit 1),
+    other as (select rowid as rid ${native} and json_extract(payload,'$.local.role')=?
+              order by at desc,rowid desc limit 1),
+    shared as (select rowid as rid ${team} order by at desc,rowid desc limit 2),
+    linked as (select rowid as rid ${scope} and message=?)
+    select rowid as rid,message from team_discussion where rowid in
+      (select rid from recent union select rid from first union select rid from other union select rid from shared union select rid from linked)
+      order by at,rowid`).all(...args,initiator,...args,initiator,...args,initiator,peer,...args,
+        thread,guild,parent,initiator,linked)
+ if(!history.length)return
+ const load=db.prepare("select payload from team_discussion where rowid=? and message=? and thread=? and state='done'")
+ const additions=new Map()
+ if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_steer'").get()){
+  const list=history.map(()=>'?').join(',')
+  const extra=db.prepare(`SELECT origin,json_extract(payload,'$.local.prompt') AS text FROM team_steer
+    WHERE origin IN (${list}) AND thread=? AND state='sent'
+    AND json_extract(payload,'$.guild')=? AND json_extract(payload,'$.parent')=?
+    AND json_extract(payload,'$.initiator')=? AND json_extract(payload,'$.local.alias')=?
+    AND json_extract(payload,'$.local.pin')=? ORDER BY CAST(message AS INTEGER)`)
+  for(const {origin,text} of extra.iterate(...history.map(r=>r.message),...args)){
+   if(!additions.has(origin))additions.set(origin,[])
+   additions.get(origin).push(text)
+  }
+ }
+ const turns=[],wire=new Map(),offline=new Set()
  let missing=0,peerSession
- for(const {message,payload} of history){
+ const receiptIds=(h,key)=>Object.keys(h.receipts||{}).filter(k=>k.startsWith(key+':'))
+   .map((_,i)=>h.receipts[key+':'+i])
+ async function fetchAnswer(role,bot,message,receipts,key){
+  if(offline.has(role))return
+  if(!wire.has(role))wire.set(role,new Map())
+  try{return await recover({discord,names,id,thread,guild,stopped},wire.get(role),role,bot,message,receipts,key)}
+  catch{offline.add(role)}
+ }
+ for(const {message,rid} of history){
   if(stopped())return
-  const h=JSON.parse(payload),r=h.development.result,role=h.local.role,key='native:'+role
+  const payload=load.get(rid,message,thread)?.payload
+  if(!payload)continue
+  const h=JSON.parse(payload)
+  if(h.guild!==guild||h.parent!==parent||h.initiator!==initiator)continue
+  if(!h.local){
+   // Only share public, attributed replies on the same binding. Never
+   // copy internal candidate evidence, instructions, tool logs or ballots.
+   const bound=x=>x?.multi===true&&x.alias===local.alias&&x.pin===local.pin
+   if(!snowflake(message)||!bound(h.target)||typeof h.text!=='string')continue
+   const parallel=h.parallelRead===true&&!h.repo&&!h.development&&
+     ['codex','antigravity'].every(r=>h.roles?.includes(r))
+   const reviewed=bound(h.repo)&&h.development?.approvedBy===initiator&&
+     h.development.status==='passed'&&h.development.result?.ok===true
+   const planning=h.planningOnly===true&&!h.repo&&!h.development
+   if(!parallel&&!reviewed&&!planning)continue
+   for(const [key,sent] of Object.entries(h.sent||{})){
+    if(sent!==true)continue
+    const match=parallel?/^parallel:(codex|antigravity)$/.exec(key):
+     reviewed?/^decision:(claw|muse|dot|dot2):(\d+)$/.exec(key):
+     /^\d+:(codex|antigravity|claw|muse|dot|dot2)$/.exec(key)
+    if(!match)continue
+    const role=match[1],bot=config.bots[role],receipts=receiptIds(h,key)
+    if(!parallel&&!h.adaptive?.participants?.includes(role))continue
+    if(reviewed&&Number(match[2])!==h.moduleReview?.attempt)continue
+    if(planning&&!h.adaptive?.posts?.[key]?.body?.startsWith('**观点**'))continue
+    if(!bot||bot.enabled===false||!snowflake(bot.botUserId)||!receipts.length||!receipts.every(snowflake)){
+     missing++;continue
+    }
+    // New dual turns already checkpointed the exact body digest at delivery.
+    // Stale, missing or legacy proof always goes back to the Discord receipts.
+    const delivery=parallel&&h.parallelDelivery?.[key],body=h.answers?.[key]
+    const answer=delivery?.bot===bot.botUserId&&typeof body==='string'&&
+      typeof id==='function'&&delivery.digest===id(body)?clean(body):
+      await fetchAnswer(role,bot,message,receipts,key)
+    if(stopped())return
+    if(!answer){missing++;continue}
+    turns.push({message,role,request:clean(h.text),answer,receipts})
+   }
+   continue
+  }
+  if(h.local.alias!==local.alias||h.local.pin!==local.pin||h.local.githubReview||
+     h.development?.authorization!=='owner-native'||h.development.approvedBy!==initiator||
+     h.development.status!=='completed')continue
+  const r=h.development.result,role=h.local.role,key='native:'+role
   if(!['codex','antigravity'].includes(role)||h.sent?.[key]!==true||h.local.ownerTools!==true)continue
   const bot=config.bots[role]
-  const receipts=Object.keys(h.receipts||{}).filter(k=>k.startsWith(key+':'))
-    .map((_,i)=>h.receipts[key+':'+i])
+  const receipts=receiptIds(h,key)
   if(!snowflake(message)||!r?.session||h.local.prompt!==h.text||typeof h.text!=='string'||
      !bot||bot.enabled===false||!snowflake(bot.botUserId)||!receipts.length||!receipts.every(snowflake)){
    missing++;continue
@@ -106,8 +188,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
   let answer
   if(r.delivered?.bot===bot.botUserId&&typeof r.delivered.answer==='string')answer=r.delivered.answer
   else if(!offline.has(role)){
-   try{answer=await recover({discord,names,id,thread,guild,stopped},wire[role],role,bot,message,receipts)}
-   catch{offline.add(role)}
+   answer=await fetchAnswer(role,bot,message,receipts,key)
    if(stopped())return
    if(answer){
     r.delivered={bot:bot.botUserId,answer}
@@ -117,8 +198,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
   }
   if(!answer){missing++;continue}
   if(role!==local.role)peerSession=r.session
-  const additions=supplements?.all(thread,message,initiator,local.pin).map(x=>x.text)||[]
-  turns.push({message,role,request:clean([h.text,...additions].join('\n追加：')),answer:clean(answer)})
+  turns.push({message,role,request:clean([h.text,...(additions.get(message)||[])].join('\n追加：')),answer:clean(answer)})
  }
  if(turns.length||missing)return {...(peerSession?{peerSession}:{}),through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
 }

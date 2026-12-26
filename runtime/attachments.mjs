@@ -2,7 +2,7 @@
 // No repository writes, shell invocation, archive extraction or redirects.
 import {createHash} from 'node:crypto'
 import {constants} from 'node:fs'
-import {mkdir,lstat,open,realpath} from 'node:fs/promises'
+import {mkdir,lstat,open,realpath,mkdtemp,rename,rm} from 'node:fs/promises'
 import {fileURLToPath} from 'node:url'
 import {join,extname} from 'node:path'
 import {bind,nativeOwner} from './workspace.mjs'
@@ -14,15 +14,15 @@ const textFiles=new Set('txt log md mdx csv tsv json jsonl yaml yml toml xml htm
 const magic={png:'89504e470d0a1a0a',jpeg:'ffd8ff',jpg:'ffd8ff',gif:'47494638',webp:'52494646',pdf:'255044462d',zip:'504b0304'}
 const validExt=ext=>textFiles.has(ext)||Object.hasOwn(magic,ext)
 const snowflake=s=>typeof s==='string'&&/^\d{17,20}$/.test(s)
-const digest=bytes=>createHash('sha256').update(bytes).digest('hex')
 function check(ok){if(!ok)throw Error('attachment_invalid')}
 
-async function folder(root,pin,id,create=false){
+async function folder(root,pin,id,createParents=false){
  check(typeof pin==='string'&&/^[a-f0-9]{64}$/.test(pin)&&snowflake(id))
  let path=await realpath(root)
  for(const segment of ['handoffs','uploads',pin,id]){
   path=join(path,segment)
-  if(create)try{await mkdir(path,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}
+  if(createParents&&segment===id)return path
+  if(createParents)try{await mkdir(path,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}
   const st=await lstat(path)
   check(st.isDirectory()&&st.uid===process.getuid()&&!(st.mode&0o077)&&await realpath(path)===path)
  }
@@ -41,31 +41,44 @@ function validate(m,a){
  return {url:u,ext,size:a.size}
 }
 
-async function load({url,ext,size},fetchImpl,signal){
+// Stream binaries into a private batch directory. Text redaction deliberately
+// sees one complete file (<=8 MiB) so split UTF-8 and multiline keys are safe.
+async function load({url,ext,size},fetchImpl,signal,temp){
  const res=await fetchImpl(url,{redirect:'error',credentials:'omit',signal})
  check(res.status===200&&!res.redirected&&res.body)
- const chunks=[]
- let n=0
- for await(const part of res.body){
-  n+=part.length
-  check(n<=size)
-  chunks.push(part)
- }
- check(n===size)
- let bytes=Buffer.concat(chunks,n),redacted=false
- if(textFiles.has(ext)){
-  check(!bytes.includes(0))
-  const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
-  const clean=redactText(text)
-  redacted=clean.redacted
-  if(redacted)bytes=Buffer.from(clean.text)
- }else{
-  const header=Buffer.from(magic[ext],'hex')
-  check(bytes.subarray(0,header.length).equals(header))
-  if(ext==='webp')check(bytes.toString('ascii',8,12)==='WEBP')
- }
- check(bytes.length<=20*MiB)
- return {bytes,info:{sha256:digest(bytes),bytes:bytes.length,ext,redacted}}
+ const hash=createHash('sha256')
+ const text=textFiles.has(ext)?Buffer.allocUnsafe(size):null
+ const prefix=Buffer.alloc(12)
+ let n=0,redacted=false
+ const file=await open(temp,'wx',0o600)
+ try{
+  for await(const part of res.body){
+   check(part instanceof Uint8Array&&n+part.length<=size)
+   if(text)text.set(part,n)
+   else{
+    if(n<prefix.length)prefix.set(part.subarray(0,prefix.length-n),n)
+    hash.update(part)
+    await file.writeFile(part)
+   }
+   n+=part.length
+  }
+  check(n===size)
+  if(text){
+   check(!text.includes(0))
+   const clean=redactText(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(text))
+   redacted=clean.redacted
+   const bytes=redacted?Buffer.from(clean.text):text
+   n=bytes.length
+   check(n>0&&n<=20*MiB)
+   hash.update(bytes)
+   await file.writeFile(bytes)
+  }else{
+   const header=Buffer.from(magic[ext],'hex')
+   check(n>=header.length&&prefix.subarray(0,header.length).equals(header))
+   if(ext==='webp')check(prefix.toString('ascii',8,12)==='WEBP')
+  }
+  return {sha256:hash.digest('hex'),bytes:n,ext,redacted}
+ }finally{await file.close()}
 }
 
 async function verify(dir,info){
@@ -77,7 +90,15 @@ async function verify(dir,info){
  try{
   const st=await file.stat()
   check(st.isFile()&&st.uid===process.getuid()&&st.nlink===1&&!(st.mode&0o077)&&st.size===bytes)
-  check(digest(await file.readFile())===sha256)
+  const hash=createHash('sha256'),buf=Buffer.allocUnsafe(64*1024)
+  let n=0
+  while(n<bytes){
+   const {bytesRead}=await file.read(buf,0,Math.min(buf.length,bytes-n))
+   check(bytesRead>0)
+   hash.update(buf.subarray(0,bytesRead))
+   n+=bytesRead
+  }
+  check(hash.digest('hex')===sha256&&(await file.stat()).size===bytes)
   return path
  }finally{await file.close()}
 }
@@ -92,20 +113,32 @@ export async function stageAttachments(m,l,scope,{ownerFile,projectFile,root=def
   const files=m.attachments.map(a=>validate(m,a))
   check(files.reduce((sum,f)=>sum+f.size,0)<=32*MiB)
   const signal=AbortSignal.timeout(60000)
-  const results=[]
-  for(const f of files)results.push(await load(f,fetchImpl,signal))
-  check(allowed())
-  const dir=await folder(root,l.pin,m.id,true)
-  for(const {bytes,info} of results){
-   let file
-   try{
-    file=await open(join(dir,info.sha256+'.'+info.ext),'wx',0o600)
-    await file.writeFile(bytes)
-   }catch(e){if(e.code!=='EEXIST')throw e}
-   finally{await file?.close()}
-   await verify(dir,info)
-  }
-  return results.map(({info})=>info)
+  const results=[],staged=new Set()
+  const batch=await mkdtemp(join(await realpath(root),'.upload-'))
+  let published=false
+  try{
+   for(const f of files){
+    check(allowed())
+    const tmp=join(batch,'part')
+    const info=await load(f,fetchImpl,signal,tmp)
+    const name=info.sha256+'.'+info.ext
+    if(staged.has(name))await rm(tmp)
+    else await rename(tmp,join(batch,name))
+    staged.add(name)
+    results.push(info)
+   }
+   check(allowed())
+   const dest=await folder(root,l.pin,m.id,true)
+   // Publish the entire set atomically. A concurrent replay can only reuse
+   // an existing, fully verified batch, never overwrite a received file.
+   check(allowed())
+   try{await rename(batch,dest);published=true}
+   catch(e){if(!['ENOTEMPTY','EEXIST'].includes(e.code))throw e}
+   const dir=await folder(root,l.pin,m.id)
+   for(const info of results)await verify(dir,info)
+   check(allowed())
+   return results
+  }finally{if(!published)await rm(batch,{force:true,recursive:true})}
  }catch{throw Error('attachment_unavailable')}
 }
 

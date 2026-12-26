@@ -113,3 +113,16 @@ test('queued input cannot change a running native task into a team replacement a
   assert.equal(h.sent.filter(m=>m.channelId===h.thread&&m.content?.includes('未取消')).length,1)
  }finally{await h.release()}
 })
+
+test('withdraw last queued owner turn without interrupting the current native turn',async t=>{
+ const h=await setup(t)
+ const one=await h.send('排队 第一项',h.thread,false)
+ const two=await h.send('排队 第二项',h.thread,false)
+ await h.send('撤回排队',h.thread,false)
+ assert.equal(h.status(two),'withdrawn')
+ assert.equal(h.status(one),'queued')
+ assert.equal(h.row(h.thread).state,'running')
+ await h.release()
+ assert.equal(h.executions.length,2)
+ assert.equal(h.status(one),'dispatched')
+})

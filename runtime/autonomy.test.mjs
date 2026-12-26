@@ -59,11 +59,25 @@ test('agent merge is opt-in, reviewer-bound, head-bound and revocable',()=>{
   const head='a'.repeat(40)
   const d={repo:{...target,...profile,multi:true,github:true},autonomy:policyFor(target,file),initiator:'user',
    text:'开发并测试',plan:{reviewers:['claw']},adaptive:{participants:['codex','antigravity','claw']},
-   moduleReview:{suite:{ok:true},decisions:{claw:'PASS'},candidate:{digest:head}},ci:{head,status:'passed'},
+   moduleReview:{suite:{ok:true,digest:head},decisions:{claw:'PASS'},candidate:{digest:head}},ci:{head,status:'passed'},
    development:{authorization:'owner-project-policy',approvedBy:'user',expires:Date.now()+50000,status:'passed',
     result:{ok:true,number:1,head,url:'https://github.com/org/repo/pull/1'}}}
   assert.ok(agentApproval(d,file))
+  for(const text of ['修复并自动合并','开发并测试','请帮我开发，CI 通过后合并','fix and merge after CI','等测试通过后合并','开发并等待 CI 通过后合并'])
+   assert.ok(agentApproval({...d,text},file),text)
+  for(const text of ['先不要直接合并','只开 PR','等人工确认后再合并','禁止自行合并','暂时不允许合并',
+   '只发 PR','仅创建一个ＰＲ','只提个PR','只需要开一个拉取请求','先别自动合并','合并前需要确认',
+   '等待我批准','我确认后再合并','我自己合并','合并由我确认','暂停合并','别擅自 merge','不要直接 MERGE',
+   '禁止提交','暂时不要 push','只改本地','no merge','do not merge','do not auto-merge',
+   'open a PR only','just create a PR','only open a pull request','hold off on merging',
+   'wait for my confirmation','merge after manual approval','let me merge','never merge',
+   'no push','do not commit','don’t merge','do not publish'])
+   assert.equal(agentApproval({...d,text},file),false,text)
+  assert.equal(agentApproval({...d,mergeHeld:true},file),false)
+  assert.equal(agentApproval({...d,rawText:'只开 PR'},file),false)
   for(const change of [{ci:{head:'b'.repeat(40),status:'passed'}},{ci:{head,status:'pending'}},{initiator:'other'},
+    {moduleReview:{...d.moduleReview,suite:{ok:false,digest:head}}},
+    {moduleReview:{...d.moduleReview,suite:{ok:true,digest:'c'.repeat(40)}}},
     {text:'先不要合并'},{plan:{reviewers:[]}},{moduleReview:{...d.moduleReview,decisions:{claw:'FIX'}}}]){
    assert.equal(agentApproval({...d,...change},file),false)
   }

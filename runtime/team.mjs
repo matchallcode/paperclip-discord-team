@@ -3,6 +3,8 @@ import {parallelRequest,parallelRead} from './parallel.mjs'
 import {stageAttachments,attachmentPrompt} from './attachments.mjs'
 import {questionCards} from './questions.mjs'
 import {watchRemote} from './remote-stop.mjs'
+import {coordinatorFor,mergeControl} from './coordinator.mjs'
+import {holdMerge,localOnly,discussionOnly} from './task-policy.mjs'
 import {projectCards} from './project-card.mjs'
 import {locate,peerContext,withSharedContext} from './project-context.mjs'
 import {agentApproval,policyFor,authorized,supervise,report} from './autonomy.mjs'
@@ -76,6 +78,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  const prefs=preferences({db,discord,guildId,parent,owners})
  const get=m=>db.prepare('select * from team_discussion where message=?').get(m)
  const byThread=t=>db.prepare('select * from team_discussion where thread=? order by at desc,rowid desc limit 1').get(t)
+ const advisor=runtime.advisor??coordinatorFor(db)
+ runtime.coordinatorStatus??=advisor.status
+ mergeControl(runtime,byThread)
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
  const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
  function approvalSummary(d,t){
@@ -220,6 +225,21 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(stopped())return
   const t=row.thread
+  // The persisted message is the only dispatch owner. A late classification cannot
+  // upgrade permissions, change a project or start a second run.
+  if(d.routing && !d.routing.finished && !d.development && !d.repo){
+   const {alias,pin}=d.target
+   if(!nativeOwner(d,'codex',runtime.ownerFile)||bind(alias,runtime.projectFile)!==pin)throw Error('route_scope')
+   const advice=row.recovering?null:await advisor.classify(alias,d.routing.task).catch(()=>null)
+   if(stopped())return
+   if(!nativeOwner(d,'codex',runtime.ownerFile)||bind(alias,runtime.projectFile)!==pin)throw Error('route_changed')
+   if(advice?.merge==='hold'||row.recovering)d.mergeHeld=true
+   if(advice&&advice.intent!=='develop'||row.recovering||!advice&&d.routing.requireAdvice){
+    d.parallelRead=true;d.build=false;d.gitTarget=false;delete d.autonomy
+   }
+   d.routing={finished:true,source:advice?.source||'native',intent:advice?.intent||'unavailable'}
+   save(row)
+  }
   const auto=d.autonomy?.enabled===true
   const refresh=phase=>auto&&!stopped()?updateCard({d,discord,t,phase,save:()=>save(row)}):Promise.resolve()
   const history=db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
@@ -313,6 +333,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     const result=direct?await directed(role,t,content,to,session(partKey).slice(0,24)):await send(role,t,content)
     d.receipts[partKey]=result.id;delete d.pendingParts[partKey];save(row)
    }
+   if(/^parallel:(codex|antigravity)$/.test(key))(d.parallelDelivery??={})[key]={bot:config.bots[role].botUserId,digest:id(body)}
    d.sent[key]=true;save(row)
    await refresh(d.development?(d.moduleReview?.suite?'独立复核':'开发与测试'):'讨论与表决')
   }
@@ -478,7 +499,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(d.merge){
    const g=d.merge,r=d.development.result
-   const reviewAuthority=()=>agentApproval(d,runtime.teamProjectFile)&&nativeOwner(d,'codex',runtime.ownerFile)&&g.head===r.head&&bind(d.repo.alias,runtime.projectFile)===d.repo.pin
+   const reviewAuthority=()=>!runtime.isMergeHeld(row.message)&&agentApproval(d,runtime.teamProjectFile)&&nativeOwner(d,'codex',runtime.ownerFile)&&g.head===r.head&&bind(d.repo.alias,runtime.projectFile)===d.repo.pin
    if(row.recovering||g.status!=='approved'||(g.authority==='reviewers'?!reviewAuthority():g.approvedBy!==d.initiator)||g.hash!==mergeHash(d)||!unanimous(d)||hashPlan(row.message,t,d)!==d.development.hash||!r.ok)throw Error('merge_gate')
    g.status='executing';save(row)
    await notify(g.authority==='reviewers'?'独立评审已同意合并，正在复核 PR、提交、基线、测试和 GitHub 检查。':'已收到发起人的合并确认，正在复核 PR、提交、基线、测试和 GitHub 检查。CI 最多等候 2 分钟，未通过可在新卡重新确认。')
@@ -536,7 +557,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      row.state='done';save(row);return
     }
     if(!/^[a-f0-9]{40}$/.test(r.head)||r.url!=='https://github.com/'+d.repo.repo+'/pull/'+r.number||!Number.isSafeInteger(r.number))throw Error('bad_pr')
-    if(!row.recovering&&auto&&valid()&&nativeOwner(d,'codex',runtime.ownerFile)&&agentApproval(d,runtime.teamProjectFile)){
+    if(!runtime.isMergeHeld(row.message)&&!row.recovering&&auto&&valid()&&nativeOwner(d,'codex',runtime.ownerFile)&&agentApproval(d,runtime.teamProjectFile)){
      d.merge={status:'approved',authority:'reviewers',reviewers:[...d.plan.reviewers],head:r.head,hash:mergeHash(d),approvedAt:Date.now(),expires:g.expires}
      save(row)
      return work(row)
@@ -678,11 +699,22 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(e.receivedByBot!=='paperclip'&&!roles.includes(e.receivedByBot))return noop
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
   if(await questions.reply(m,e.receivedByBot))return noop
+  if(old&&!m.editedTimestamp&&!m.edited_timestamp&&/^(?:暂停合并|停止自动合并|先别合并|不要合并)[！!。]?$/u.test(text)){
+   if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'hold:'+m.author.id,'hold',Date.now()).changes)
+    await send('paperclip',m.channelId,runtime.holdMerge(m.channelId,m.author.id,old.message))
+   return noop
+  }
+  if(old&&text==='撤回排队'&&!m.editedTimestamp&&!m.edited_timestamp){
+   if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'withdraw:'+m.author.id,'withdraw',Date.now()).changes)
+    await send('paperclip',m.channelId,steeringQueue.withdraw(m)?'已撤回最后一条排队指令，当前任务继续。':'没有可撤回的未投递指令。')
+   return noop
+  }
   const uploads=!!m.attachments?.length
   if(uploads){
    if(e.receivedByBot!=='paperclip')return noop
-   const previous=old&&JSON.parse(old.payload).local
-   if(!roles.length&&previous?.ownerTools)roles=[previous.role]
+   const prev=old&&JSON.parse(old.payload)
+   const previous=prev?.initiator===m.author.id&&(prev.local||prev.target)
+   if(!roles.length&&previous?.ownerTools&&previous.role)roles=[previous.role]
    if(roles.length!==1||!['codex','antigravity'].includes(roles[0])||(!previous&&!/^(?:本机|本地项目)\s/.test(text))||fixedRoles||/^(?:本机团队|团队|讨论|继续开发)/.test(text)){
     await send('paperclip',m.channelId,'附件请在本机项目串单独发给 Codex 或反重力，或用「@Codex 本机 项目名 需求」。')
     return noop
@@ -784,6 +816,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(!roles.length&&old&&JSON.parse(old.payload).local&&/^(?:继续|续聊|!continue)[\s：:]/.test(text))roles=JSON.parse(old.payload).roles
   if(!roles.length&&old&&/^继续开发[ ：:]+./.test(text)&&e.receivedByBot==='paperclip')roles=['codex']
+  const coordinate=!roles.length&&old&&e.receivedByBot==='paperclip'&&/^协调[ ：:]+./.test(text)&&!again&&!steer&&!m.editedTimestamp&&!m.edited_timestamp
+  if(coordinate){
+   if(!nativeOwner({guild:guildId,parent,initiator:m.author.id},'codex',runtime.ownerFile))return noop
+   roles=['codex','antigravity'];text=text.replace(/^协调[ ：:]+/,'')
+  }
   if(!roles.length&&text!=='项目上下文'&&!/^(?:本机项目|项目列表)$/.test(text))return old?noop:prior(e)
   if(!root&&!old&&Date.parse(m.timestamp)<installedAt)return e.receivedByBot==='paperclip'?prior(e):noop
   if(!text||m.mentionEveryone||m.mentionRoles?.length||redactText(text).redacted||/<[@#]/.test(text))return noop
@@ -808,8 +845,23 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(current&&/^继续开发[ ：:]+./.test(text))text='本机团队 '+current.alias+' '+text.replace(/^继续开发[ ：:]+/,'')
   if(text==='项目上下文')return noop
-  const duo=!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
-  if(duo)text=duo.text
+  let duo=!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
+  if(coordinate&&!duo)return noop
+  const explicitTeam=/^本机团队\s+(\S+)\s+([\s\S]+)$/u.exec(text)
+  if(explicitTeam&&discussionOnly(explicitTeam[2])){
+   if(!nativeOwner(scope,'codex',runtime.ownerFile)||fixedRoles||again||steer||m.editedTimestamp||m.edited_timestamp||
+      !enabled('antigravity')||roles.some(r=>!['codex','antigravity'].includes(r))){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'检测到只读要求，未启动开发。请单独发起只读检查。')
+    return noop
+   }
+   roles=['codex','antigravity']
+   duo={text,task:explicitTeam[2],readOnly:true}
+  }
+  if(duo?.localOnly||explicitTeam&&localOnly(explicitTeam[2])&&!duo?.readOnly){
+   if(!nativeOwner(scope,'codex',runtime.ownerFile)||fixedRoles||again||steer||m.editedTimestamp||m.edited_timestamp||roles.some(r=>!['codex','antigravity'].includes(r)))return noop
+   roles=[roles[0]]
+   text='本机 '+(duo?.alias||explicitTeam[1])+' 本轮仅限本地，遵守下列修改范围，禁止发布、推送、提交和合并。'+(duo?.task||explicitTeam[2])
+  }else if(duo)text=duo.text
   let priorLocal=/^本机团队\s/.test(text)||(/^本机\s/.test(text)&&roles[0]!==previousData?.local?.role)?null:previousData
   const route=target=>{
    const found=locate(db,scope,target)
@@ -945,7 +997,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(!home)return noop
   const autonomy=!duo?.readOnly&&multi&&(root||current?.alias===target.alias)&&!m.editedTimestamp&&!m.edited_timestamp&&!replace&&policyFor(target,runtime.teamProjectFile)
   const cloudRoles=direct&&!build?roles.filter(r=>remote.includes(r)):[]
-  const data={...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
+  const data={...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),
+   ...(multi&&holdMerge(text)?{mergeHeld:true}:{}),...(duo?{routing:{task:duo.task,requireAdvice:!!coordinate}}:{}),...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{},...(duo?.readOnly?{parallelRead:true,build:false,gitTarget:false}:{})}
   const row={message:m.id,thread:home.thread||(root?null:m.channelId),at:Date.now(),state:'running',data}
   db.exec('BEGIN IMMEDIATE')

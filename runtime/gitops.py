@@ -80,6 +80,36 @@ def api(route, body=None, method='GET', failure='github_read_failed'):
     data = json.dumps(body,ensure_ascii=False).encode() if body is not None else None
     return json.loads(run(cmd,data,failure))
 
+def check_reviews(route,rows):
+    # GitHub lists reviews chronologically. Only a later decisive review by
+    # the same stable account can supersede its outstanding change request.
+    # https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request
+    blocked=set()
+    seen=set()
+    page=1
+    while True:
+        require(isinstance(rows,list) and len(rows)<=100,'invalid_review_history')
+        for row in rows:
+            require(isinstance(row,dict),'invalid_review_history')
+            rid,state=row.get('id'),row.get('state')
+            require(type(rid) is int and rid>0 and rid not in seen,'invalid_review_history')
+            seen.add(rid)
+            if state in ('COMMENTED','PENDING','DISMISSED'):
+                continue
+            user=row.get('user')
+            actor=user.get('id') if isinstance(user,dict) else None
+            require(state in ('APPROVED','CHANGES_REQUESTED') and
+                    type(actor) is int and actor>0,'invalid_review_history')
+            if state=='APPROVED':
+                blocked.discard(actor)
+            else:
+                blocked.add(actor)
+        if len(rows)<100:
+            break
+        page+=1
+        rows=api(route+'&page='+str(page))
+    require(not blocked,'changes_requested')
+
 def digest(b):
     return hashlib.sha256(b).hexdigest()
 
@@ -413,9 +443,10 @@ class Job:
             p=self.pull()
         require(p['mergeable'] is True and p['mergeable_state']=='clean','pr_not_clean')
         commit=self.route+'/commits/'+self.head
+        review_route=self.prroute+'/reviews?per_page=100'
         with ThreadPoolExecutor(max_workers=4) as pool:
             checks,status,runs,reviews=pool.map(api,[commit+'/check-runs?per_page=100',commit+'/status?per_page=100',
-                self.route+'/actions/runs?head_sha='+self.head+'&per_page=100',self.prroute+'/reviews?per_page=100'])
+                self.route+'/actions/runs?head_sha='+self.head+'&per_page=100',review_route])
         require(checks['total_count']==len(checks['check_runs']) and
                 all(r['status']=='completed' and r['conclusion'] in ('success','neutral','skipped')
                     for r in checks['check_runs']),'checks_unfinished_or_failed')
@@ -425,7 +456,7 @@ class Job:
                     for r in runs['workflow_runs']),'actions_unfinished_or_failed')
         require(not self.required or any(ci_matches(r,self.head,self.workflow) for r in runs['workflow_runs']),
                 'project_ci_required')
-        require(len(reviews)<100 and not any(r['state']=='CHANGES_REQUESTED' for r in reviews),'changes_requested')
+        check_reviews(review_route,reviews)
         require(self.ref(self.branch)==self.head and self.ref(self.base)==self.baseSha,'ref_changed')
         return dict(**self.identity,url=self.prurl,head=self.head,number=self.number,checks=checks['total_count'],
                     statuses=status['total_count'],workflows=runs['total_count'])

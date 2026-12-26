@@ -76,6 +76,25 @@ class MultiProjectTests(TestCase):
         self.develop.assert_not_called()
         self.verify.assert_not_called()
 
+    def test_parallel_symbol_locations_are_pinned_and_exclude_source(self):
+        (self.repo/'a.ts').write_text('export function computeSale(){return "private-value"}')
+        (self.repo/'b.ts').write_text('// call\ncomputeSale()')
+        (self.repo/'private.ts').write_text('const secret = computeSale()')
+        self.git('add','.')
+        self.git('commit','-m','symbol fixture')
+        (self.repo/'a.ts').write_text('edited')
+        (self.repo/'c.ts').write_text('computeSale()')
+        with self.assertRaisesRegex(Stop,'base_changed'):
+            self.dispatch('parallel-read',find='computeSale')
+        head=self.git('rev-parse','HEAD')
+        for needle in ['../../a.ts','echo ok','secret',';','',False]:
+            with self.assertRaisesRegex(Stop,'invalid_symbol'):
+                self.dispatch('parallel-read',baseSha=head,find=needle)
+        answer=self.dispatch('parallel-read',baseSha=head,find='computeSale')
+        self.assertEqual(answer,dict(ok=True,baseSha=head,locations=[['a.ts',1],['b.ts',2]]))
+        self.assertFalse(self.tree.exists())
+        self.assertEqual((self.repo/'a.ts').read_text(),'edited')
+
     def candidate(self):
         self.q['candidate']=self.dispatch('modules')['digest']
         return self.q['candidate']
