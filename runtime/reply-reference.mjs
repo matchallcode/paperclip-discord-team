@@ -62,8 +62,11 @@ export function discussionHistory({db,row,d,thread,names,config,id}){
  const recent=rows.reverse().map(({message,payload})=>{
   const h=JSON.parse(payload)
   if(h.local||h.qwen||h.projectConsult?.lookup)return ''
+  const sameDiscussion=d.projectDiscussion&&h.projectDiscussion&&d.target?.pin&&
+   h.target?.alias===d.target.alias&&h.target.pin===d.target.pin&&h.roles?.length===1&&d.roles[0]===h.roles[0]
+  if(d.projectDiscussion&&!sameDiscussion)return ''
   const {role,key}=d.reply||{}
-  if(d.roles.length===1&&role===d.roles[0]&&!d.build&&!h.build&&!h.target&&!h.repo&&h.adaptive?.posts?.[key])
+  if(d.roles.length===1&&role===d.roles[0]&&!d.build&&!h.build&&(!h.target||sameDiscussion)&&!h.repo&&h.adaptive?.posts?.[key])
    quote=replyPart({reply:d.reply,message,thread,h,key,role,body:h.adaptive.posts[key].body,config,names,id})||quote
   if(message===d.reply?.message)return ''
   return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>

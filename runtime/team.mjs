@@ -1129,6 +1129,15 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    text='本机 '+(duo?.alias||explicitTeam[1])+' 本轮仅限本地，遵守下列修改范围，禁止发布、推送、提交和合并。'+(duo?.task||explicitTeam[2])
   }else if(duo)text=duo.text
   let priorLocal=/^本机团队\s/.test(text)||(/^本机\s/.test(text)&&roles[0]!==previousData?.local?.role)?null:previousData
+  const remote=['muse','dot','dot2','grok','claw']
+  // An explicit discussion after a native turn does not resume the native
+  // workspace. Keep the existing project-thread restrictions on cloud tools.
+  if(current&&priorLocal?.local&&roles.length===1&&remote.includes(roles[0])&&
+     !again&&!steer&&!fixedRoles&&!replace&&!uploads&&!m.editedTimestamp&&!m.edited_timestamp&&
+     priorLocal.initiator===m.author.id&&!isBuild(text)&&!/^本机|^本地项目/.test(text)){
+   if(['running','pending'].includes(old.state))return noop
+   priorLocal=null
+  }
   const route=target=>{
    const found=locate(db,scope,target)
    if(!root&&current&&(current.alias!==target.alias||current.pin!==target.pin))return false
@@ -1259,7 +1268,6 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    catch{if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'请使用本机团队 项目别名 需求，核对绑定与文件清单。');return noop}
   }else target=steer&&h.repo?.multi?null:parseRepo(text)
   // A directly requested cloud experiment never enters the repository runner.
-  const remote=['muse','dot','dot2','grok','claw']
   // Discord message threads share their starter's ID. A later speaker cannot
   // take ownership by becoming the latest row, or inherit tools via !continue.
   const starter=old&&!again&&!steer&&!fixedRoles&&roles.length===1&&remote.includes(roles[0])&&get(m.channelId)
@@ -1289,7 +1297,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(!home)return noop
   const autonomy=!duo?.readOnly&&multi&&(root||current?.alias===target.alias)&&!m.editedTimestamp&&!m.edited_timestamp&&!replace&&policyFor(target,runtime.teamProjectFile)
   const cloudRoles=direct&&!build&&!consult?.projectConsult.lookup?roles.filter(r=>remote.includes(r)):[]
-  const data={...reference(),...consult,...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),
+  const discussion=current&&!build&&!consult&&roles.length===1&&remote.includes(roles[0])&&
+    !again&&!steer&&!fixedRoles&&!replace&&!m.editedTimestamp&&!m.edited_timestamp&&
+    nativeOwner(scope,'codex',runtime.ownerFile)&&current.pin&&current.alias
+  const data={...reference(),...(discussion?{projectDiscussion:true,target:{alias:current.alias,pin:current.pin,multi:true}}:{}),...consult,...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),
    ...(multi&&holdMerge(text)?{mergeHeld:true}:{}),...(duo?{routing:{task:duo.task,requireAdvice:!!coordinate}}:{}),...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{},...(duo?.readOnly?{parallelRead:true,build:false,gitTarget:false}:{})}
   const row={message:m.id,thread:home.thread||(root?null:m.channelId),at:Date.now(),state:'running',data}
