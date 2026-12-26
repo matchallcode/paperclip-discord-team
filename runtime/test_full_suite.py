@@ -59,4 +59,5 @@ fs.writeFileSync('input','test')
     def test_only_numeric_summary_leaves_runner(self):
         output='ℹ fail 0\nℹ skipped 2\nOK\nsecret\n Tests  123 passed (123)\nℹ pass 17\n# pass 10\nRan 32 tests in 4s\n'
         self.assertEqual(suite._counts(output.encode()), {'vitest':[123],'vitest_all_passed':123,'node':[17,10],'unittest':[32],
-                           'node_fail':[0],'node_skipped':[2],'unittest_ok':True})
+                           'node_fail':[0],'node_skipped':[2],'unittest_ok':True,
+                           'unittest_pass':32,'unittest_fail':0,'unittest_skipped':0})

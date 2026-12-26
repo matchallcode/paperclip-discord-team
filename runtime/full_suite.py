@@ -85,6 +85,8 @@ def _counts(data):
             counts['vitest_all_passed']=int(row[1])
     if 'unittest' in counts and re.search(rb'^OK\s*$',data,re.M):
         counts['unittest_ok']=True
+        if len(counts['unittest'])==1:
+            counts.update(unittest_pass=counts['unittest'][0],unittest_fail=0,unittest_skipped=0)
     return counts
 
 
@@ -101,7 +103,7 @@ def _run(wd, argv, env, index, *, sealed=True):
                                 timeout=600,stdout=log,stderr=subprocess.STDOUT)
             if not proc.returncode:
                 log.seek(max(0,log.tell()-2**20))
-                return _counts(log.read(2**20))
+                return {'tests':'N/A'} if argv==INSTALL else _counts(log.read(2**20))
             if proc.returncode:
                 # Private bounded diagnostics only. No paths or output on stdout.
                 log.seek(max(0,log.tell()-65536))
