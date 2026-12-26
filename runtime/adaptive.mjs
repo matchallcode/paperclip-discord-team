@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto'
 import {noDelegation,respects} from './intent.mjs'
 // Per-owner discussion. The only model-initiated side effect is a read-only
 // question to another authorised participant. Never consume Discord bot events.
@@ -52,6 +53,7 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
     participants:[...new Set(d.roles)],allowed:build?.allowed??allowedRoles(d,names),
     tasks:[],posts:{},ballots:[],calls:{},proposals:[],skipped:[],invalidRetries:0
   }
+  const multi=build&&d.repo?.multi===true
   const labels=rs=>rs.map(r=>tags[r]).join('、')
   const now=()=>Date.now()
   const expired=()=>now()-a.startedAt>=MAX_MS
@@ -99,10 +101,19 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
       const chair=build?build.lead:a.participants.includes('codex')?'codex':a.participants[0]
       const previous=a.proposals.at(-1)
       const objections=previous?a.ballots.filter(v=>v.version===a.version&&v.vote==='revise').map(v=>tags[v.role]+'：'+d.answers[v.key]).join('\n'):''
-      const before=previous?'上版提案：'+previous.text+'\n须处理的异议：'+objections+'\n':''
+      // For a module revision the fixed manifest is already present in brief().
+      const prior=multi&&previous?d.answers[previous.key]:previous?.text
+      const before=previous?'上版提案：'+prior+'\n须处理的异议：'+objections+'\n':''
+      const instruction='综合问题和发言，逐项处理全部异议，保留已认可的细节。给出唯一可表决的完整提案 P'+(a.version+1)+'。仅输出提案正文，限'+(multi?900:300)+'字。不要委派或声称已通过。'+(build?.draft||'')
+      if(multi){
+        // Budget only the optional transcript. Never shorten the brief or objections.
+        const base=build.brief(a)+'\n'+before
+        const room=5980-job(chair,instruction,base+'讨论记录：\n').text.length
+        return [job(chair,instruction,base+(room>0?'讨论记录：\n'+context(Math.min(3000,room)):''))]
+      }
       const room=Math.max(0,Math.min(3000,5600-before.length-prefix(chair).length))
       const ctx=before+(room?'讨论记录：\n'+context(room):'')
-      return [job(chair,'综合问题和发言，逐项处理全部异议，保留已认可的细节。给出唯一可表决的完整提案 P'+(a.version+1)+'。仅输出提案正文，限300字。不要委派或声称已通过。'+(build?.draft||''),build?build.brief(a)+'\n'+ctx:ctx)]
+      return [job(chair,instruction,build?build.brief(a)+'\n'+ctx:ctx)]
     }
     const proposal=a.proposals.at(-1)
     const accepted=new Set(a.ballots.filter(b=>b.version===a.version&&b.vote!=='invalid').map(b=>b.role))
@@ -133,7 +144,9 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
     const targets=delegating?(build?[]:route(r,j.key,answer)):a.phase==='draft'?a.participants.filter(x=>x!==r):[]
     const label=a.phase==='open'?'观点':a.phase==='task'?'回应 '+j.tasks.map(i=>'T'+i).join('、'):a.phase==='draft'?'提案 P'+(a.version+1)+' · 请全员表决':'表决 P'+a.version
     const suffix=a.skipped.includes(j.key)?'\n（重复或往返过多，未再次派发）':targets.length&&delegating?'\n任务 T'+a.tasks.length+' → '+labels(targets):''
-    return {body:'**'+label+'**\n'+answer+suffix,targets}
+    const stamp=multi&&a.phase==='draft'&&answer.length>1200?
+      '提案全文 SHA-256 · '+createHash('sha256').update(answer).digest('hex')+'\n':''
+    return {body:'**'+label+'**\n'+stamp+answer+suffix,targets}
   }
   async function run(j){
     const {key,role}=j
@@ -197,7 +210,13 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
       a.phase=pending().length?'task':'draft'
     }else if(a.phase==='draft'){
       const {role,key}=jobs[0],text=build?build.freeze(a,d.answers[key]):d.answers[key]
-      if(text.length>1200)return pause('proposal_length','提案过长，无法完整表决。')
+      // Reserve room for the post-suite review (criterion, role, command summary
+      // and instructions). Each ballot still receives the entire frozen proposal.
+      if(multi){
+        const commands=[...d.repo.commands,...(d.repo.native??[])].map(c=>c.join(' ')).join('，')
+        if(text.length+d.text.length+commands.length+800>6000)
+          return pause('proposal_length','提案与需求合计过长，无法完整表决及复核。请精简说明或拆分范围。')
+      }else if(text.length>1200)return pause('proposal_length','提案过长，无法完整表决。')
       if(a.proposals.some(p=>canon(p.text)===canon(text)))return pause('no_progress','修订没有带来新的方案。')
       a.proposals.push({role,key,text,version:++a.version})
       a.invalidRetries=0;a.phase='vote'

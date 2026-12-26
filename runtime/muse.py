@@ -49,6 +49,15 @@ process.exit((process.argv[1]==='in'?validateAndSanitizeMuseBrief(text).allowed:
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args): return None
 
+def dispatchable(agent):
+    # Paperclip keeps the last failed run as status=error even on a ready
+    # lifecycle. Allow a new assignment only after a known expired lease.
+    return agent['status'] in {'running','active','idle'} or (
+        agent['status']=='error' and agent.get('lifecycleState')=='ready'
+        and not agent.get('pauseReason')
+        and agent.get('errorReason')=='Muse assignment acceptance or execution authority expired.')
+
+
 class Board:
     def __init__(self):
         src = LIVE / "trial.json"
@@ -79,7 +88,7 @@ class Board:
         p=self.api(self.root+"projects")
         require(len(a)==len(p)==1 and a[0]["id"]==self.agent and a[0]["adapterType"]=="paperclip_runner"
             and a[0]["companyId"]==p[0]["companyId"]==self.co and p[0]["id"]==self.project
-            and a[0]["status"] in {"running","active","idle"})
+            and dispatchable(a[0]))
 
     def validate(self,i):
         require(i["companyId"]==self.co and i["projectId"]==self.project and i["assigneeAgentId"]==self.agent
