@@ -178,6 +178,10 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
         answer = _load(path)
         if answer is not None:
             return validate(answer)
+        if 'batch' in data and all(v is not None for v in data['batch'].values()):
+            instruction += (' Prefer compact old/new edits over repeating unchanged code. '
+                            'Use short unique anchors. Do not run tools or write a plan. '
+                            'If interrupted, finish only this outstanding batch using the current input. ')
         choice = (models or {}).get(role)
         for attempt in range(2):
             prompt = POLICY + instruction + '\n' + payload

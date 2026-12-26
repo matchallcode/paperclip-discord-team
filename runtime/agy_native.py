@@ -399,7 +399,10 @@ def _client(cwd, session, event, permission, binary=None, *, read_only=False, de
 def _process(cmd, cwd, env, session, event, permission):
     with subprocess.Popen(cmd, cwd=cwd, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
-        timer = threading.Timer(2500 if event else 25, child.kill)
+        # Leave time for a bounded retry of read-only model turns inside
+        # the parent job deadline. Interactive development keeps its full window.
+        budget = 600 if '--include-default-customizations=false' in cmd else 2500
+        timer = threading.Timer(budget if event else 25, child.kill)
         timer.daemon = True
         timer.start()
         client = _ACP(child, cwd, session, event, permission)
