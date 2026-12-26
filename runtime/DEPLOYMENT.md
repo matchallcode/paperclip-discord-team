@@ -189,3 +189,46 @@ Codex 单批 PR 审查使用普通会话，回执格式重试复用同一会话�
 同一服务器、频道、发起人和项目目录绑定沿用一个讨论串。发「项目上下文」查看最近四次记录摘要，「继续开发 新需求」沿用项目，或在主频道重新指定同一项目。发「任务面板」「差异摘要」「测试结果」「会话接手」核对当前任务。未结束的开发及合并卡会阻止重复开工。原有历史串不删除。更换目录或身份会隔离上下文。新任务使用新的候选基线、执行记录及审批，本机作者在同一任务的各批次、互审和返修间续用原生会话。
 
 既有 Gateway 维护循环在启动补收后从 team_discussion 恢复未完成工作。保持相同指派和候选标识。原生会话 ID 在首次发出需求前持久化。拒绝票、测试失败及可诊断的 CI 失败共享最多两次返修预算，每一版重新测试与独立复核。远程基础设施异常最多重跑一次失败作业。CI 交付只接受同一 PR 的已核验提交，失败或无法确认时保留证据并暂停。分支保护和合并前复核继续生效。发起人必须在合并卡上确认，重启不自动重放合并。私有代码留在本机，独立评审使用结构化证据。任务描述和提案会发给参与者，请勿填写密钥。
+
+### GUI 保持打开时接力
+
+在安装了 [App Sidecars](https://antigravity.google/docs/sidecars/) 和
+[Stop hooks](https://antigravity.google/docs/hooks/) 的 Mac 使用此模式。
+它仅用于已启用 owner-tools 的本人单人任务。桌面 App 自己执行命令，
+遵循当前桌面权限。请勿在其他人的账户或共享主机上启用。
+
+1. 将本目录的 desktop_sidecar.py 和 desktop_transcript.py 与桥接器一起部署。
+   在 ~/.gemini/config/sidecars/pdt-mac 下创建权限 0700 的目录（即 pdt-mac 自身），
+   将以下配置保存为该目录下的 sidecar.json。将 /PATH 替换为正式运行目录。
+
+   ```json
+   {"command":"/opt/homebrew/bin/python3","args":["-B","/PATH/desktop_sidecar.py"],"restart_policy":"on-failure"}
+   ```
+
+2. 在 App 的自动化页面启用 pdt-mac。将以下键合并进 ~/.gemini/config/hooks.json，
+   保留其他配置。脚本路径使用 shell 引号，配置文件权限 0600。
+
+   ```json
+   {"pdt-mac-stop":{"Stop":[{"type":"command","command":"/opt/homebrew/bin/python3 -B '/PATH/desktop_transcript.py' stop","timeout":5}]}}
+   ```
+
+3. 在桌面打开目标对话，确认只关联一个与绑定项目完全一致的目录。
+   在私有频道发送 `@Antigravity 本机 项目别名 桌面原会话 UUID 具体要求`。
+   UUID 取自 App 中的会话链接 /c/ 后面。确认此会话的历史适合用于该私有项目串。
+   绑定后在原串直接提及或发送「继续 需求」。更换已有桌面绑定时须先在本机核对。
+   运维也可在运行目录的私有 desktop-projects.json 用项目别名映射
+   {"session":"桌面 UUID","pin":"与 projects.json 一致的目录指纹"}。
+   配置绑定优先，同一串不能静默切换到另一个 UUID。
+4. App 打开时仅通过私有 Unix socket 调用上游 agentapi send-message --as-user。
+   以单次标记、原生 Stop、模型 ID 和可见 transcript.jsonl 增量核对答复。
+   不读取 transcript_full.jsonl 内容，不修改会话数据库。官方 App 会保存自己的事件和对话历史。
+   同一回合请勿两端同时发送。若回执丢失，先在 GUI 核对，避免重复执行。
+   在 Discord 停止等待并不会撤销已经送达桌面的任务，必要时请在 GUI 点停止。
+   App 完全退出时，既有绑定仍可用上面的 ACP 模式。无绑定的普通 CLI 历史不会被搬迁。
+
+### Codex 和反重力共享项目上下文
+
+两端各保留原生会话。切换角色后桥接器按同一账户、项目目录、服务器及讨论串，
+从现有记录找最近 12 个已完成的本人直连回合。按 Discord 回执回读对方已发布的请求与最终答复，
+校验作者和分页来源，最多一页 100 条消息，每轮最多 45 个分片，合计 12 KiB，长内容标出节选。
+删除、编辑、缺页或无法确认的消息跳过。不会自动转发普通桌面聊天、私密思考、其他项目或原始工具日志。

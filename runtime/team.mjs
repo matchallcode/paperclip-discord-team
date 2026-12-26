@@ -1,4 +1,4 @@
-import {locate} from './project-context.mjs'
+import {locate,peerContext} from './project-context.mjs'
 import {policyFor,authorized,supervise,report} from './autonomy.mjs'
 import {updateCard} from './progress-card.mjs'
 import {prLookup,projectMention,contextualPR} from './pr-lookup.mjs'
@@ -388,7 +388,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return allowed&&valid()
    }
    await progress(l.session?'正在恢复原会话':'正在启动本机会话')
-   const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
+   const peer=direct?await peerContext({db,discord,config,names:active,id,thread:t,d}):undefined
+   if(stopped())return
+   if(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile)))return fail('本人授权或项目已变更')
+   const local=peer?{...l,sharedContext:peer.text}:l
+   const result=await execute({op:'workspace',thread:t,models:d.models,local,developer:l.role},
     {post:(_role,_key,text)=>progress(text),stopped,permission})
    await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
@@ -403,7 +407,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return fail('原生权限未通过，请检查本机状态后再续聊')
    }
    if(!result.ok||!result.session||!result.answer)return fail(result.error==='busy'?'该项目正在执行其他任务':'原生工具未完整返回 '+String(result.error||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,48))
-   g.status='completed';g.result={session:result.session,events:result.events,handoff:result.handoff};save(row)
+   g.status='completed';g.result={session:result.session,events:result.events,handoff:result.handoff}
+   if(peer)g.result.peerThrough=peer.through
+   save(row)
    await post(l.role,'native:'+l.role,safeBody(result.answer))
    if(!direct)await notify('本轮结束 · '+l.alias+' · '+active[l.role]+'。在本串发送「继续 新要求」沿用原会话。'+(result.handoff?' 在 Mac 的交接目录打开 '+t+'。':''))
    row.state='done';save(row);return
@@ -786,7 +792,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     const previous=priorLocal?.local
     if(previous){
      const session=priorLocal.development?.result?.session||previous.session
-     if(!session)return warn('本串尚无成功会话，请从主频道重新发起。')
+     if(!session&&!(previous.ownerTools&&nativeOwner(scope,previous.role,runtime.ownerFile)))return warn('本串尚无成功会话，请从主频道重新发起。')
      text=again?'继续上一轮尚未完成的工作，已完成则仅汇报。':text.replace(/^(?:继续|续聊|!continue)[\s：:]+/,'')
      roles=roles.length?roles:[previous.role]
      l=workspaceRequest(text,roles,{...previous,session},runtime.projectFile)
@@ -800,6 +806,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
    const home=route(l)
    if(!home)return noop
+   if(priorLocal?.local&&(!!priorLocal.local.ownerTools!==!!l.ownerTools||priorLocal.local.githubReview&&l.ownerTools))l.session=null
    if(!l.githubReview&&!l.session&&home.sessions?.[l.role])l.session=home.sessions[l.role]
    const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊'+(l.role==='antigravity'?'（如已在 Mac 确认导入，沿用该 CLI 副本）':''):' · 新会话')+'\n'+l.prompt+
     '\n允许项目内读写、联网、运行本机工具。原生边界权限按需确认，不自动提权或合并。'
