@@ -107,3 +107,23 @@ test('long cloud timelines edit one rolling Discord message with relative time',
  assert.match(cards[0],/40 · step 39\n41 · finished/)
  assert.doesNotMatch(cards[0],/<t:|step 0/)
 })
+
+test('restarting a remote follow edits its existing card with original start and labels',async()=>{
+ const {timeline}=await import('./live.mjs')
+ const messages=[],id='123456789012345678'
+ let saved
+ const discord={
+  async postMessage(r,t,{content}){messages.push(content);return {id}},
+  async editMessage(r,t,mid,{content}){assert.equal(mid,id);messages[0]=content}
+ }
+ const open=()=>timeline(discord,'muse','thread','Muse',()=>false,{saved,commit:s=>{saved=structuredClone(s)}})
+ await open()('已关联远端任务')
+ assert.equal(saved?.mid,id)
+ saved.start=1234567890
+ const resumed=open()
+ await resumed('远端运行中')
+ assert.match(messages[0],/<t:1234567890:R>/)
+ await resumed('已收到回复',true)
+ assert.equal(messages.length,1)
+ assert.match(messages[0],/1 · 已关联远端任务\n2 · 远端运行中\n3 · 已收到回复/)
+})

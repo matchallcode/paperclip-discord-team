@@ -304,8 +304,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(!enabled(r)||!text||text.length>6000||redactText(text).redacted||
      (['muse','dot','dot2','grok','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
    if(runtime.liveProgress??(invoke===run)){
-    if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
-    await feeds.get(r)('正在请求成员回复')
+    const saved=remoteRole(r)&&d.progressCards?.[r]
+    if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped,{
+     saved,commit:card=>{(d.progressCards??={})[r]=card;save(row)}
+    }))
+    if(!saved||!row.recovering)await feeds.get(r)('正在请求成员回复')
    }
    // Real Paperclip issues have isolated receipts. Let the upstream runner
    // schedule them; a long poll must not own a global lock on this agent.

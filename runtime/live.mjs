@@ -3,9 +3,16 @@ import {redactText} from './build/redaction.js'
 import {remoteRole} from './remote-follow.mjs'
 
 // No prompts, hidden reasoning, tool payloads or console output in the timeline.
-export function timeline(discord,role,thread,name,stopped){
+export function timeline(discord,role,thread,name,stopped,{saved,commit}={}){
  let mid,seq=0,last=0,timer,queue=Promise.resolve()
- const lines=[],rolling=remoteRole(role),start=Math.floor(Date.now()/1000)
+ const rolling=remoteRole(role)
+ if(rolling&&saved?.thread===thread&&saved.role===role&&/^\d{17,20}$/.test(saved.mid)&&
+    Number.isSafeInteger(saved.seq)&&Number.isSafeInteger(saved.start)&&Array.isArray(saved.lines)&&
+    saved.lines.length<=14&&saved.lines.every(s=>typeof s==='string'&&s.length<140&&!/[\r\n`@<>]/.test(s)&&!redactText(s).redacted)){
+  mid=saved.mid
+  seq=saved.seq
+ }
+ const lines=mid?[...saved.lines]:[],start=mid?saved.start:Math.floor(Date.now()/1000)
  return (label,final=false)=>{
   queue=queue.then(()=>push(label,final))
   return queue
@@ -34,6 +41,7 @@ export function timeline(discord,role,thread,name,stopped){
   try{
    if(mid)await discord.editMessage(role,thread,mid,{content})
    else if(!stopped())mid=(await discord.postMessage(role,thread,{content})).id
+   if(rolling&&mid&&!stopped())commit?.({role,thread,mid,seq,start,lines:[...lines]})
   }catch{} // Progress is best-effort and cannot authorize or retry work.
   if(full){mid=undefined;last=0;lines.length=0}
  }
