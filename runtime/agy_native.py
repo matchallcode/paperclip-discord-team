@@ -1,5 +1,7 @@
 """One sandboxed Antigravity ACP process per approved workspace turn."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import tempfile
+import stat
 import hashlib
 import json
 import os
@@ -195,7 +197,7 @@ class _ACP:
         actual = self.sid
         if target not in {x['modelId'] for x in info['models']['availableModels']}:
             raise AgyError('antigravity_model_mismatch')
-        mode='plan' if read_only else 'auto' if network else 'default'
+        mode='plan' if read_only else 'accept-edits' if network else 'default'
         if (read_only or network) and mode not in {x['id'] for x in info['modes']['availableModes']}:
             raise AgyError('agy_mode_unavailable', actual)
         self.rpc(3, 'session/set_mode', sessionId=actual, modeId=mode)
@@ -270,6 +272,44 @@ def history(cwd, session, *, binary=None):
 
 
 @contextmanager
+def _network_profile(cwd, desktop=False):
+    # ACP 1.6.4 ignores global --settings. The upstream CLI profile selector
+    # leaves app history in place and isolates this one turn's permissions.
+    base = Path.home()/'.gemini'/('antigravity' if desktop else 'antigravity-cli')
+    if base != base.resolve(strict=True) or base.stat().st_uid != os.getuid() or base.stat().st_mode & 0o022:
+        raise AgyError('agy_profile_scope')
+    source = (base/'cli' if desktop else base)/'settings.json'
+    if source.parent != source.parent.resolve():
+        raise AgyError('agy_profile_scope')
+    try:
+        fd = os.open(source, os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    except FileNotFoundError:
+        settings = {}
+    else:
+        with os.fdopen(fd) as f:
+            st = os.fstat(f.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+                    or st.st_mode & 0o022 or st.st_size > 1048576):
+                raise AgyError('agy_profile_scope')
+            settings = json.load(f)
+    if not isinstance(settings, dict):
+        raise AgyError('agy_profile_scope')
+    rules = settings.get('permissions', {})
+    if not isinstance(rules, dict) or not isinstance(rules.get('allow', []),list):
+        raise AgyError('agy_profile_scope')
+    # Keep the owner's ask/deny rules. Don't replicate saved credentials,
+    # proxy settings or automatic permission grants outside the sandbox.
+    if not cwd.is_absolute() or cwd.resolve(strict=True) != cwd or re.search(r'[()*?\\\[\]{}\x00-\x1f]',str(cwd)):
+        raise AgyError('agy_profile_scope')
+    policy = dict(rules, allow=['read_url(*)', 'write_file('+str(cwd)+')'])
+    tool = 'strict' if settings.get('toolPermission') == 'strict' else 'proceed-in-sandbox'
+    with tempfile.TemporaryDirectory(prefix='pdt-turn-', dir=base) as temp:
+        with os.fdopen(os.open(Path(temp)/'settings.json', os.O_CREAT|os.O_EXCL|os.O_WRONLY, 0o600), 'w') as f:
+            json.dump(dict(toolPermission=tool,permissions=policy), f)
+        yield Path(temp).name
+
+
+@contextmanager
 def _client(cwd, session, event, permission, binary=None, *, read_only=False, desktop=False, network=False):
     env = dict(HOME=str(Path.home()), USER=os.getenv('USER', ''), LANG='en_US.UTF-8',
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
@@ -285,9 +325,20 @@ def _client(cwd, session, event, permission, binary=None, *, read_only=False, de
                 ['/usr/bin/pgrep', '-x', 'Antigravity'], stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=5).returncode != 1:
             raise AgyError('close_antigravity_desktop')
-        cmd += ['--app-data-dir', 'antigravity', '--cli_dir_name', 'cli']
+        cmd += ['--app-data-dir', 'antigravity']
+        if not network:
+            cmd += ['--cli_dir_name', 'cli']
     if read_only:
         cmd.append('--include-default-customizations=false')
+    with (_network_profile(cwd,desktop) if network else nullcontext()) as profile:
+        if profile:
+            cmd += ['--cli_dir_name',profile]
+        with _process(cmd, cwd, env, session, event, permission) as client:
+            yield client
+
+
+@contextmanager
+def _process(cmd, cwd, env, session, event, permission):
     with subprocess.Popen(cmd, cwd=cwd, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
         timer = threading.Timer(2500 if event else 25, child.kill)

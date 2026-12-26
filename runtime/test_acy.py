@@ -35,7 +35,7 @@ def stub(sid, events, ask, *turn):
         *([update('agent_message_chunk', content=dict(type='text', text='private replay')),
            update('tool_call', status='completed', locations=[dict(path='code.py', secret='raw')],
                   rawOutput='private output', **RUN)] if sid else []),
-        dict(id=2, result=dict(sessionId=SID, modes={'availableModes':[{'id':'plan'},{'id':'auto'}]}, models={'availableModels': [dict(modelId=MODEL)]})),
+        dict(id=2, result=dict(sessionId=SID, modes={'availableModes':[{'id':'plan'},{'id':'accept-edits'}]}, models={'availableModels': [dict(modelId=MODEL)]})),
         dict(id=3, result={}), dict(id=4, result={}), *turn,
         dict(id=5, result=dict(stopReason='end_turn'))]
     data = b''.join(json.dumps(dict(row, jsonrpc='2.0')).encode() + b'\n' for row in rows)
@@ -117,7 +117,7 @@ class TestAgy(unittest.TestCase):
         client=stub(None, [], approve, permission(cmd),
                     update('agent_message_chunk',messageId='m',content=dict(type='text',text='ok')))
         self.assertEqual(client.turn(MODEL,'hello',network=True),(SID,'ok'))
-        self.assertEqual(sent(client)[2]['params']['modeId'],'auto')
+        self.assertEqual(sent(client)[2]['params']['modeId'],'accept-edits')
         self.assertEqual(len(calls),1)
         for forbidden in (True, 0, None, 'false'):
             bypass=dict(RUN,rawInput=dict(RUN['rawInput'],BypassSandbox=forbidden))
@@ -131,3 +131,27 @@ class TestAgy(unittest.TestCase):
                         dict(network=True),dict(network=1,permission=lambda _:True)):
             with self.assertRaisesRegex(AgyError,'agy_network_scope'):
                 run(CWD,'hi',{},None,None,**options)
+
+    def test_network_profile_is_disposable_and_does_not_change_global_policy(self):
+        import tempfile
+        from unittest.mock import patch
+        from agy_native import _network_profile
+        with tempfile.TemporaryDirectory() as d, patch('agy_native.Path.home',return_value=Path(d).resolve()):
+            base=Path.home()/'.gemini/antigravity-cli'
+            base.mkdir(parents=True)
+            settings=base/'settings.json'
+            current=dict(permissions=dict(deny=['read_url(block.example)'],ask=['command(custom)'],
+                                          allow=['command(other)']),toolPermission='strict',other='private')
+            settings.write_text(json.dumps(current))
+            with _network_profile(CWD) as name:
+                profile=base/name
+                data=json.loads((profile/'settings.json').read_text())
+                self.assertEqual(data,dict(permissions=dict(deny=['read_url(block.example)'],
+                    ask=['command(custom)'],allow=['read_url(*)','write_file('+str(CWD)+')']),toolPermission='strict'))
+                self.assertEqual((profile/'settings.json').stat().st_mode&0o777,0o600)
+            self.assertFalse(profile.exists())
+            self.assertEqual(json.loads(settings.read_text()),current)
+            settings.chmod(0o666)
+            with self.assertRaisesRegex(AgyError,'agy_profile_scope'):
+                with _network_profile(CWD):
+                    self.fail('unsafe config')
