@@ -140,3 +140,22 @@ class RemoteProgress(TestCase):
         self.assertEqual(answer['error'],'muse_pending_timeout')
         self.assertEqual(self.events.count({'progress':'slow_worker'}),1)
         self.assertEqual(self.events[-1],{'progress':'timeout'})
+
+    @patch('muse.safe',side_effect=lambda text,_:text)
+    def test_only_latest_success_can_supply_current_vote(self, gate):
+        b=self.board
+        b.finish()
+        new=dict(b.run,runId=str(uuid.uuid4()))
+        current=dict(b.comment,createdByRunId=new['runId'],body='[share] Revise')
+        api=b.api
+        b.api=lambda path:[new,b.run] if path.endswith('/runs') else api(path)
+        for provider in ('muse','dot','grok'):
+            with self.subTest(provider=provider):
+                b.comments=[current,b.comment]
+                for status in ('queued','running','scheduled_retry','failed'):
+                    new['status']=status
+                    self.assertIsNone(result(b,ISSUE,provider))
+                new['status']='succeeded'
+                self.assertEqual(result(b,ISSUE,provider),'Revise')
+                b.comments=[b.comment,dict(current,createdByRunId=None)]
+                self.assertIsNone(result(b,ISSUE,provider))

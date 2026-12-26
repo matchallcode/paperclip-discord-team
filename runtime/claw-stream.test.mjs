@@ -59,3 +59,18 @@ test('OpenClaw accepts review workspace validation only from its own event set',
  await s.finish()
  assert.deepEqual(seen,['已校验审查回执'])
 })
+test('all cloud adapters bind the ID synchronously and keep it on timeout or HTTP errors',async()=>{
+ for(const role of ['muse','dot','dot2','grok']){
+  const prefix=role==='dot2'?'dot':role
+  for(const code of ['http_403','http_429','http_502','pending_timeout','TimeoutError','URLError']){
+   const seen=[],stream=clawStream(null,role,id=>seen.push(id))
+   stream.write(JSON.stringify({pending:true,issueId})+'\n')
+   assert.deepEqual(seen,[issueId])
+   stream.write(JSON.stringify({error:prefix+'_'+code})+'\n')
+   const name={TimeoutError:'timeout',URLError:'unavailable'}[code]??code
+   assert.deepEqual(await stream.finish(),{error:prefix+'_'+name,issueId})
+  }
+  for(const error of ['bad_http_403',prefix+'_http_999',prefix+'_http_502 extra'])
+   assert.throws(()=>clawStream(null,role).write(JSON.stringify({error})+'\n'))
+ }
+})

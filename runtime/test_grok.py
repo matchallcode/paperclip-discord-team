@@ -93,7 +93,7 @@ class GrokTests(unittest.TestCase):
             self.paths['issues/'+item['id']] = item
             return item
         g.api = api
-        with patch.object(dot, 'wait_for_result') as wait:
+        with patch.object(dot, 'wait_for_result') as wait, patch.object(dot, 'emit'):
             g.run('review','one')
             g.run('review','one',recover_only=True)
             self.assertEqual(wait.call_args_list[0],wait.call_args_list[1])
@@ -145,3 +145,25 @@ class GrokTests(unittest.TestCase):
             with self.assertRaises(muse.Stop):
                 dot.main('grok', grok.Grok)
             gate.assert_not_called()
+
+    def test_resume_saved_id_checks_identity_then_consumes_queued_stop(self):
+        g = self.board
+        issue = uid()
+        def api(path, body=None):
+            if body is not None:
+                self.paths['issues/'+issue]=dict(body,id=issue,companyId=g.co)
+            return self.paths['issues/'+issue] if body else self.paths[path]
+        g.api=api
+        with patch.object(dot,'emit') as emit, patch.object(dot,'wait_for_result'):
+            g.run('review','one')
+            emit.assert_called_once_with(pending=True,issueId=issue)
+        with patch.object(dot,'emit') as emit, patch.object(dot.remote_stop,'requested',return_value=True), \
+             patch.object(dot.remote_stop,'cancel',return_value={'error':'remote_stopped'}) as cancel:
+            with self.assertRaises(muse.Stop):
+                g.run('review','one',issue_id=issue)
+            with self.assertRaises(muse.Stop):
+                g.run('changed','one',recover_only=True,issue_id=issue)
+            cancel.assert_not_called()
+            self.assertEqual(g.run('review','one',recover_only=True,issue_id=issue),{'error':'remote_stopped'})
+            emit.assert_called_once_with(pending=True,issueId=issue)
+            cancel.assert_called_once_with(g,issue)
