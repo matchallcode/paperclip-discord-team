@@ -1,6 +1,9 @@
 """Read-only team reviews of one immutable PR. No workspace writes or native handoff."""
 from pathlib import Path
+import json
 import re
+import sys
+import uuid
 from tempfile import TemporaryDirectory
 
 from execute import check, choice_args, emit
@@ -26,7 +29,10 @@ def inspect_pr(q, cwd):
         return _pin(repo, number, identity)
 
     expected = q['expected']
-    if not preview:
+    pi = q['op'] == 'review-local' and q.get('role') == q.get('developer') == 'qwen'
+    if pi:
+        role = 'qwen'
+    elif not preview:
         role, choice = q['role'], q.get('choice')
         check(q['op'] == 'review-local' and role in ('codex', 'antigravity'), 'review_scope')
         if choice is None or choice == {}:
@@ -46,7 +52,7 @@ def inspect_pr(q, cwd):
         emit(role=role, text=text)
     if not preview:
         progress(f"PR #{expected['number']} · 核验提交并提取完整差异和仓库上下文")
-    snap = snapshot(cwd, expected['number'], context=True)
+    snap = snapshot(cwd, expected['number'], context=True, **({'budget': 17500} if pi else {}))
     pin = _pin(snap.repo, snap.number, snap.identity)
     check(all(expected.get(k) == pin[k] for k in ('repo','number','head','base','count')), 'github_pr_changed')
     # Every file, including binary and withheld files, must be represented.
@@ -60,7 +66,6 @@ def inspect_pr(q, cwd):
     if preview:
         # The advisory pass is optional. Never sample a large PR or persist
         # its source in the discussion ledger. Keep review-pin IPC under 64K.
-        import json
         check(directory(q) == cwd, 'github_project_changed')
         if len(snap.header) + sum(map(len, snap.parts)) < 33000:
             body = snap.header + '\n' + ''.join(snap.parts)
@@ -70,11 +75,21 @@ def inspect_pr(q, cwd):
 
     if role == 'codex':
         from codex_native import run
-    else:
+    elif role == 'antigravity':
         from agy_native import run
 
     def ask(prompt):
         check(directory(q) == cwd, 'github_project_changed')
+        if pi:
+            # The same detached child that verifies this snapshot issues all
+            # requests in sequence. A late or mismatched answer fails closed.
+            sid = uuid.uuid4().hex
+            emit(role=role, review=dict(id=sid, prompt=prompt))
+            result = json.loads(sys.stdin.readline(128000))
+            body = result.get('answer')
+            check(result.get('id') == sid and isinstance(body, str) and body.strip()
+                  and len(body) <= 8000 and shareable(body, cwd) == body.strip(), 'github_unsafe_response')
+            return sid, body
         # Only the checked snapshot goes to the native model, never an
         # uncommitted checkout, a previous project conversation or a peer reply.
         with TemporaryDirectory(prefix='team-review-') as temp:
@@ -85,7 +100,8 @@ def inspect_pr(q, cwd):
                   shareable(body, cwd) == body.strip(), 'github_unsafe_response')
             return session, body
 
-    _, report = analyze(snap, ask, progress, workers=3 if role == 'codex' else 1)
+    _, report = analyze(snap, ask, progress, workers=3 if role == 'codex' else 1,
+                        **({'summary_budget': 17500} if pi else {}))
     check(directory(q) == cwd, 'github_project_changed')
     check(shareable(report, cwd) == report.strip(), 'github_unsafe_response')
     return dict(pin, answer=report, withheld=withheld)

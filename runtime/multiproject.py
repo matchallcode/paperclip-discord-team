@@ -51,6 +51,9 @@ def project(q,root):
         from project_profiles import inventory
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
+    if q['op'] in ('qwen-prepare','qwen-finish'):
+        from qwen_worktree import execute
+        return execute(q,root,cwd)
     if q['op'] in ('review-pin','review-local'):
         from team_pr import inspect_pr
         return inspect_pr(q,cwd)

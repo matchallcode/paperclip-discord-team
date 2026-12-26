@@ -1,3 +1,6 @@
+import {assist,assistantMode,automaticLocal} from './qwen-assistant.mjs'
+import {qwenInput} from './qwen-input.mjs'
+import {prepareWork,finishWork} from './qwen-worktree.mjs'
 import {jointReview,reviewRef} from './joint-review.mjs'
 import {followRemote,remoteRole,restoreCalls,recoverable} from './remote-follow.mjs'
 import {grokContext} from './grok-context.mjs'
@@ -373,40 +376,45 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    await refresh(d.development?(d.moduleReview?.suite?'独立复核':'开发与测试'):'讨论与表决')
   }
   if(d.qwen){
-   const {alias,pin}=d.target,role=d.qwen.sender,key='1:qwen'
+   const {alias=null,pin=null}=d.target||{},role=d.qwen.sender,key='1:qwen'
    const valid=()=>!stopped()&&owners.includes(d.initiator)&&nativeOwner(d,'codex',runtime.ownerFile)&&
-    bind(alias,runtime.projectFile)===pin&&d.guild===guildId&&d.parent===parent&&
+    (alias?bind(alias,runtime.projectFile)===pin:d.qwen.general===true)&&d.guild===guildId&&d.parent===parent&&
     ['qwen','paperclip'].includes(role)&&d.qwen.bot===config.bots[role]?.botUserId
    if(!valid())throw Error('qwen_scope')
    if(!d.answers[key]){
-    if(row.recovering){
+    if(row.recovering&&d.qwen.checkpoint?.phase!=='ready'&&!d.qwen.draft){
      row.state='attention';save(row)
      await send(role,t,'Qwen4 上轮执行状态不确定，未重放。请检查工作区后再发新任务。')
      return
     }
     const progress=timeline(discord,role,t,'Qwen4',stopped)
-    const result=await enqueue('agent:qwen',async()=>{
+    const result=await enqueue('agent:qwen:'+t,async()=>{
      if(!valid())return
-     await progress('正在读取项目上下文')
-     const prior=await peerContext({db,discord,config,names:active,id,thread:t,d,stopped,wired:true})
+     await progress(alias?'正在读取项目上下文':'一般助手正在回答')
+     const mode=alias?d.qwen.mode||'chat':'chat'
+     const historyRows=alias?[]:db.prepare("select payload from team_discussion where thread=? and state='done' and json_extract(payload,'$.qwen.general')=1 order by at desc limit 6").all(t)
+     const recent=historyRows.reverse().map(r=>JSON.parse(r.payload)).filter(h=>h.initiator===d.initiator&&h.guild===guildId&&h.parent===parent&&h.qwen.bot===d.qwen.bot&&h.sent['1:qwen']).map(h=>({role:'qwen',request:h.text,answer:h.answers['1:qwen']}))
+     const prior=alias?await peerContext({db,discord,config,names:active,id,thread:t,d,stopped,wired:true}):{text:JSON.stringify(recent)}
      const context=JSON.stringify(JSON.parse(prior?.text||'[]').slice(-6).map(turn=>({
       role:turn.role,request:turn.request?.slice(0,400),answer:turn.answer.slice(0,1450)
      })))
      if(!valid())return
      const run=runtime.runQwen??(await import('./qwen-pi.mjs')).runQwen
      if(!valid())return
-     return run({alias,pin,thread:t,prompt:d.text,context,stopped,progress})
-    })
+     const input={alias,pin,thread:t,prompt:d.text+(d.qwen.guidance?'\n用户恢复时补充：'+d.qwen.guidance:''),context,stopped,progress,mode}
+     if(alias)Object.assign(input,await qwenInput({...input,attachments:d.qwen.uploads,message:row.message,attachmentRoot:runtime.attachmentRoot,projectFile:runtime.projectFile}))
+     return assist({q:d.qwen,input,run,prepare:runtime.prepareWork??prepareWork,finish:runtime.finishWork??finishWork,valid,save:()=>save(row),message:row.message})
+    }).catch(e=>({error:e.message}))
     if(stopped())return
     if(!valid())throw Error('qwen_scope')
     if(typeof result?.answer!=='string'||!result.answer.trim()||redactText(result.answer).redacted){
-     const msg=({qwen_offline:'有线模型离线',qwen_timeout:'本轮超时',qwen_setup:'请检查 Pi 和有线模型配置'})[result?.error]||'未取得可安全发送的结果'
-     await progress(msg+'，未自动重试或转发云端',true)
-     if(!stopped()){d.fail[key]='unavailable';row.state='attention';save(row)}
+     const msg=({qwen_attachment_format:'附件格式或大小不支持',qwen_diff_large:'差异过大，未作不完整审查',uncertain:'中断时操作状态不明，请先核对工作区',qwen_workspace:'工作区不可用',qwen_offline:'有线模型离线',qwen_timeout:'本轮超时',qwen_setup:'请检查 Pi 和有线模型配置'})[result?.error]||'未取得可安全发送的结果'
+     await progress(msg+(d.qwen.checkpoint?.phase==='ready'?'，可点名发送「恢复」':'，未自动重试或转发云端'),true)
+     if(!stopped()){d.fail[key]=/^[a-z_]{1,42}$/.test(result?.error)?result.error:'unavailable';row.state='attention';save(row)}
      return
     }
     d.answers[key]=safeBody(result.answer.trim())
-    d.qwen.digest=id(d.answers[key]);save(row)
+    delete d.qwen.checkpoint;d.qwen.digest=id(d.answers[key]);save(row)
     await progress('已收到本地回复',true)
    }
    if(stopped())return
@@ -419,7 +427,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   // An explicit project consultation uses only committed structural hints or
   // a checked PR brief. Never forward raw native prompts, attachments or logs.
   if(d.projectConsult?.teamReview){
-   const valid=()=>validConsult()&&d.roles.every(r=>enabled(r)&&(r==='grok'||nativeOwner(d,r,runtime.ownerFile)))
+   const valid=()=>validConsult()&&d.roles.every(r=>enabled(r)&&(['grok','qwen'].includes(r)||nativeOwner(d,r,runtime.ownerFile)))
    const progress=(r,label,final=false)=>{
     if(stopped())return
     if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
@@ -427,7 +435,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    let ok=false
    try{
-    ok=await jointReview({...opts,advisor,ops,valid,enqueue,progress})
+    ok=await jointReview({...opts,advisor,ops,valid,enqueue,progress,runQwen:runtime.runQwen})
    }catch{
     if(!stopped())await notify('审查未完成 · 无法核实同一 PR 版本或项目授权。请重新指定 PR，已有报告不可作为当前版本的审批。')
    }finally{
@@ -827,33 +835,80 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(m.mentionEveryone||m.mentionRoles?.length)return noop
   // Dedicated mentions and the installation-independent text shortcut
   // have exactly one receiver each. Neither grants team or merge authority.
+  const automatic=!roles.length&&!m.mentions?.length&&old&&enabled('qwen')&&/^自动分配[ ：:]+./u.test(text)
+  if(automatic){
+   const task=text.replace(/^自动分配[ ：:]+/u,'')
+   if(skipWired(task))return noop
+   text=automaticLocal(task)?'Qwen4：'+task:'协调 '+task
+  }
   const shortcut=!roles.length&&!m.mentions?.length&&/^qwen4[ ：:]+/i.test(text)
-  if(roles.includes('qwen')||shortcut){
-   if(e.receivedByBot!==(shortcut?'paperclip':'qwen')||!old||roles.length>1||
-      m.editedTimestamp||m.edited_timestamp||!numeric(m.id)||!numeric(old.message)||BigInt(m.id)<=BigInt(old.message))return noop
+  if(roles.length===1&&roles[0]==='qwen'||shortcut){
+   if(e.receivedByBot!==(shortcut?'paperclip':'qwen')||root&&shortcut||!root&&!old||
+      m.editedTimestamp||m.edited_timestamp||!numeric(m.id)||old&&(!numeric(old.message)||BigInt(m.id)<=BigInt(old.message)))return noop
    if(db.prepare('select 1 from team_control where message=?').get(m.id))return noop
-   const previous=JSON.parse(old.payload),scope={guild:guildId,parent,initiator:m.author.id}
-   if(!nativeOwner(scope,'codex',runtime.ownerFile)||previous.initiator!==scope.initiator||
-      previous.guild!==guildId||previous.parent!==parent)return noop
+   const previous=old&&JSON.parse(old.payload),scope={guild:guildId,parent,initiator:m.author.id}
+   if(!nativeOwner(scope,'codex',runtime.ownerFile)||previous&&(previous.initiator!==scope.initiator||
+      previous.guild!==guildId||previous.parent!==parent))return noop
    const sender=enabled('qwen')?'qwen':'paperclip'
-   const prompt=(shortcut?text.replace(/^qwen4[ ：:]+/i,''):text).trim()
+   let prompt=(shortcut?text.replace(/^qwen4[ ：:]+/i,''):text).trim()||(m.attachments?.length?'只读概括附件内容':'')
    if(!prompt||/<[@#]/.test(prompt)||redactText(prompt).redacted)return noop
-   if(/^(?:!?stop|停止|叫停|停止本串)[！!。]?$/i.test(prompt))return stopProject(m,false)
-   const prior=previous.local||previous.target||previous.repo
-   if(!prior?.alias||!prior.pin)return noop
-   const target={alias:prior.alias,pin:prior.pin,multi:true}
-   const home=locate(db,scope,target)
-   if(home?.thread!==m.channelId)return noop
-   if(home.busy||m.attachments?.length||skipWired(prompt)){
-    const reason=home.busy?'当前项目仍有任务，请稍后再试。':m.attachments?.length?'请将附件交给 Codex 或反重力。':'本轮要求仅限本机，未调用有线模型。'
+   if(!root&&/^(?:!?stop|停止|叫停|停止本串)[！!。]?$/i.test(prompt))return stopProject(m,false)
+   const decline=async reason=>{
     if(db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'qwen:'+m.author.id,'decline',Date.now()).changes)
-     await send(sender,m.channelId,reason)
+     await send(root?'paperclip':sender,m.channelId,reason)
     return noop
    }
-   try{if(bind(target.alias,runtime.projectFile)!==target.pin)return noop}catch{return noop}
-   const data={...scope,target,qwen:{sender,bot:config.bots[sender].botUserId},roles:['qwen'],text:prompt,answers:{},sent:{},receipts:{},fail:{}}
-   const row={message:m.id,thread:m.channelId,at:Date.now(),state:'running',data}
-   if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
+   if(skipWired(prompt))return decline('本轮要求仅限本机，未调用有线模型。')
+   let target,thread=root?null:m.channelId
+   const explicit=root&&/^本机\s+(\S+)\s+([\s\S]+)$/u.exec(prompt)
+   if(explicit){
+    try{target={alias:explicit[1],pin:bind(explicit[1],runtime.projectFile),multi:true}}catch{return decline('找不到这个绑定项目。')}
+    prompt=explicit[2].trim()
+   }else if(!root&&!previous.qwen?.general){
+    const prior=previous.local||previous.target||previous.repo
+    if(!prior?.alias||!prior.pin)return noop
+    target={alias:prior.alias,pin:prior.pin,multi:true}
+   }
+   if(target){
+    const home=locate(db,scope,target)
+    if(!root&&home?.thread!==thread)return noop
+    if(home?.busy)return decline('当前项目仍有任务，请稍后再试。')
+    if(home?.thread)thread=home.thread
+    try{if(bind(target.alias,runtime.projectFile)!==target.pin)return noop}catch{return noop}
+   }else{
+    if(m.attachments?.length)return decline('请在项目串发送附件，或使用「@Qwen4 本机 项目名 需求」。')
+    if(root){
+     const home=db.prepare("select thread,state from team_discussion where json_extract(payload,'$.qwen.general')=1 and json_extract(payload,'$.initiator')=? and json_extract(payload,'$.guild')=? and json_extract(payload,'$.parent')=? order by at desc limit 1").get(scope.initiator,guildId,parent)
+     if(home?.state==='running')return decline('一般助手正在处理上一个请求。')
+     thread=home?.thread||null
+    }
+   }
+   if(!root&&/^恢复(?:[ ：:]|$)/.test(prompt)){
+    if(previous.qwen?.checkpoint?.phase!=='ready'||!['attention','stopped'].includes(old.state)||previous.qwen.bot!==config.bots[sender].botUserId||scheduled.has(old.message))
+     return decline('没有可安全恢复的断点，或上次操作尚未退出。')
+    if(db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'qwen:'+m.author.id,'resume',Date.now()).changes!==1)return noop
+    delete previous.fail['1:qwen']
+    delete previous.stopMessage
+    previous.qwen.guidance=prompt.replace(/^恢复[ ：:]*/,'').slice(0,1600)
+    previous.qwen.resumeMessage=m.id
+    if(db.prepare("update team_discussion set state='running', payload=? where message=? and state=? and payload=?").run(JSON.stringify(previous),old.message,old.state,old.payload).changes)
+     schedule({...old,state:'running',recovering:true,data:previous})
+    return noop
+   }
+   const ref=target&&reviewRef(prompt,[target.alias],target.alias)
+   if(ref&&(!enabled('qwen')||m.attachments?.length))return decline('请单独点名 Qwen4 审查 PR，附件另发。')
+   const qwen={sender,bot:config.bots[sender].botUserId,mode:target?assistantMode(prompt):'chat',general:!target}
+   if(m.attachments?.length){
+    try{qwen.uploads=await stageAttachments(m,{...target,ownerTools:true,role:'codex'},scope,{ownerFile:runtime.ownerFile,projectFile:runtime.projectFile,root:runtime.attachmentRoot,fetchImpl:runtime.attachmentFetch})}
+    catch{return decline('附件无法安全读取，请检查文件类型、大小及链接。')}
+    if(superseded(m.id,thread||m.id)||get(m.id)||locate(db,scope,target)?.busy)return noop
+   }
+   const data={...scope,target,...(ref?{projectConsult:{teamReview:true,lookup:ref}}:{qwen}),roles:['qwen'],text:prompt,answers:{},sent:{},receipts:{},fail:{}}
+   const row={message:m.id,thread,at:Date.now(),state:'running',data}
+   if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes){
+    schedule(row)
+    if(root&&thread)await send('paperclip',parent,'Qwen4 已续接 https://discord.com/channels/'+guildId+'/'+thread)
+   }
    return noop
   }
   if(await questions.reply(m,e.receivedByBot))return noop
@@ -1031,11 +1086,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
    joint=reviewRef(text,aliases,current?.alias)
-   if(joint&&(!nativeOwner(scope,'codex',runtime.ownerFile)||roles.some(r=>!['codex','antigravity','grok'].includes(r)))){
-    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'未派发私有代码。多人 PR 审查支持本机 Codex、反重力及获授权的 Grok。其他成员可单独参与文字讨论。')
+   if(joint&&(!nativeOwner(scope,'codex',runtime.ownerFile)||roles.some(r=>!['codex','antigravity','grok','qwen'].includes(r)))){
+    if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'未派发私有代码。多人 PR 审查支持本机 Codex、反重力、Qwen4 及获授权的 Grok。其他成员可单独参与文字讨论。')
     return noop
    }
   }
+  if(roles.includes('qwen')&&(!joint||skipWired(text)))return noop
   let duo=!joint&&!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
   if(coordinate&&!duo&&!joint)return noop
   const explicitTeam=/^本机团队\s+(\S+)\s+([\s\S]+)$/u.exec(text)

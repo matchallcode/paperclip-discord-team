@@ -118,3 +118,27 @@ class TeamReview(TestCase):
         self.snap.parts[-1] += 'x'*34000
         result = multiproject.project(dict(self.q, preflight=True), None)
         self.assertEqual(result, dict(self.pin, oversized=True))
+
+    def test_pi_uses_same_complete_context_and_checks_every_batch_nonce(self):
+        import json
+        prompts = []
+        def reply(limit):
+            event = team_pr.emit.call_args.kwargs['review']
+            prompts.append(event['prompt'])
+            tag = re.search(r'B[12]-[a-f0-9]{12}', event['prompt'])
+            return json.dumps(dict(id=event['id'], answer=(tag[0]+'\nchecked' if tag else 'combined')))
+        with patch('team_pr.sys.stdin') as channel:
+            channel.readline.side_effect = reply
+            out = self.read(role='qwen', developer='qwen')
+            self.assertEqual(len(prompts), 3)
+            self.assertIn('F1 ', prompts[0])
+            self.assertIn('F2 ', prompts[1])
+            self.assertIn('context', prompts[0])
+            self.assertIn('分批回执 2/2', out['answer'])
+            self.assertIn('combined', out['answer'])
+            team_pr.snapshot.assert_called_with(self.cwd, 7, context=True, budget=17500)
+            self.snap.validate.assert_called_once()
+            channel.readline.side_effect = None
+            channel.readline.return_value = json.dumps(dict(id='0'*32, answer='stale'))
+            with self.assertRaisesRegex(Stop, 'github_unsafe_response'):
+                self.read(role='qwen', developer='qwen')

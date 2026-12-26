@@ -138,12 +138,30 @@ reserves merges for the owner. Enforce that with repository branch protection if
 a hard boundary is needed. Delete the file to disable future direct turns and
 stop any active turn separately. Review output still passes Discord redaction.
 
-### 可选的 Qwen4 项目助手
+### Qwen4 通用助手（可选）
 
-在已绑定的项目串中，项目所有者可以发送 `@MatchAll Qwen4 查看 apps 下有哪些项目`，或用 `Qwen4：` 开头。用 `@MatchAll Qwen4 停止` 取消。它复用现有 Gateway、项目对话和回执，按需启动 [Pi Agent Core](https://pi.dev/)。直接点名只使用有线模型，失败不转云端。协调器的备用策略保持独立。
+在私有主频道点名 `@MatchAll Qwen4` 可进行日常问答。后续消息共用一个助手串，不挂载仓库。指定 `@MatchAll Qwen4 本机 项目名 需求` 会回到绑定项目。原项目串支持以下用法。
 
-在部署目录下创建独立的 `pi-harness/package.json`（初始内容为 `{"private":true}`），进入该目录执行
-`npm install --prefix "$PWD" --ignore-scripts --save-exact @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-ai@1.12.0`。
-复用私有 `coordinator.json` 的 local 配置和 Windows 钥匙串凭据。将独立 Bot ID 写入私有 `team-bots.json` 的 qwen 字段，Token 由既有钥匙串读取器以 DISCORD_BOT_TOKEN_QWEN 获取。授权查看频道、阅读历史和在子区内发言。用 `python3 bridge-team.py muse-check` 检查身份及频道后重启现有桥接进程。
+| 消息 | 执行方式 |
+| --- | --- |
+| @MatchAll Qwen4 解释这个项目 | 根据最近六段可共享记录和项目记忆回答，按需查 Git HEAD |
+| @MatchAll Qwen4 修复脚本并运行测试 | 从当前提交创建独立 worktree，挂载 Pi 的 read、edit、write 和 Bash |
+| @MatchAll Qwen4 检查未提交差异 | 读取已跟踪的暂存及未暂存差异，排除隐藏或常见敏感路径、子模块及未跟踪文件。超出 400 文件或 32000 字符时停止 |
+| @MatchAll Qwen4 审查 PR #123 | 逐批审查固定版本的全部文件和关联上下文。可同时点名 Codex、反重力或已授权的 Grok 进行独立审查 |
+| @MatchAll Qwen4 停止 | 停止本串任务。已执行的命令和外部操作不会撤销 |
+| @MatchAll Qwen4 恢复 补充要求 | 在最后一个确认执行结束的断点继续同一任务。命令结果未知时不重放 |
+| 自动分配 需求 | 简短普通请求给本地助手。开发、PR、跨模块等任务进入现有协调流程，由 Codex 或反重力按原有策略处理 |
 
-本入口支持文字和最近六段可共享项目记录。每次调用固定本地 Git HEAD，可列目录、搜索文本和按行读文件，不读取未提交修改、不运行模型指定命令、不承担合并或投票。隐藏路径、常见凭据文件和符号链接不参与读取。内容过滤无法保证识别所有私密数据，请只在信任 Windows 对端的项目中使用。每次最多 12 次工具调用，限时 180 秒。中断后未确认的结果不会自动重放。
+项目串可附日志、文本和最多两张 PNG、JPEG 或 WebP，每件最多 4 MiB，文本总预算 16000 字符，长文本保留首尾。附件与正式 PR 审查分开发送。直接点名使用 Windows 有线模型，无自动云端转发。共享推理按轮排队，当前推理结束后依次优先服务直接请求、交互和修复、评审、记忆、分类。同级先到先服务。
+
+开发任务最多 6 小时，其他单次 Pi 调用最多 30 分钟，每次最多 128 次工具调用。复用已有项目测试配置或自动发现的命令，在单独的候选副本验证。可修复的代码失败会触发一次返修。成功后保留本地 `qwen/<消息 ID>` 分支，自动清理无遗留文件的工作区。失败或有额外文件时保留工作区。桥接器不自动发布该分支，评审报告也不计为合并批准。
+
+**权限边界**　仅限已授权的项目所有者。Pi Bash 使用 Mac 登录用户权限，工作区用于隔离变更，无法限制命令访问其他路径或网络。只在信任本机环境和有线推理对端时启用。避免把凭据放在项目、请求、日志和图片中。通用聊天、只读查询、PR 审查均不挂载 Bash。
+
+**部署**　在部署目录的独立 `pi-harness` 内准备 `package.json`（初始内容为 `{"private":true}`），在该目录运行
+
+```sh
+npm install --prefix "$PWD" --ignore-scripts --save-exact @earendil-works/pi-agent-core@1.12.0 @earendil-works/pi-ai@1.12.0 @earendil-works/pi-coding-agent@1.12.0
+```
+
+复用私有 `coordinator.json` 的 local 配置及 Windows 钥匙串凭据。将 Bot 用户 ID 写入私有 `team-bots.json` 的 qwen 字段，Token 由已有钥匙串读取器以 DISCORD_BOT_TOKEN_QWEN 获取。授权查看频道、阅读历史和在子区内发言。用 `python3 bridge-team.py muse-check` 检查后重启现有桥接进程。开发验证时设置 `PDT_PI_HARNESS` 为 Pi 安装目录的绝对路径，可额外运行真实 SDK 与命令测试。

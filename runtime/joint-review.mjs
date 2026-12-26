@@ -39,11 +39,11 @@ async function preflight(advisor,alias,snap,title,check){
  return '快照 '+digest+' · 全部 '+batches.length+' 批已返回 · '+snap.withheld+' 个文件含脱敏或不可见内容。仅作线索，不计入审查回执。\n'+notes.join('\n')
 }
 
-export async function jointReview({d,advisor,notify,stopped,session,post,invoke,save,ops,valid,enqueue,progress}){
+export async function jointReview({d,advisor,notify,stopped,session,post,invoke,save,ops,valid,enqueue,progress,runQwen}){
  const c=d.projectConsult,{alias,pin}=d.target
  const lookup=reviewRef(d.text,[alias],alias)
  const check=()=>!stopped()&&valid()&&lookup&&lookup.alias===alias&&c.lookup.alias===alias&&
-  lookup.number===c.lookup.number&&d.roles.length>=2&&new Set(d.roles).size===d.roles.length
+  lookup.number===c.lookup.number&&(d.roles.length>=2||d.roles[0]==='qwen')&&new Set(d.roles).size===d.roles.length
  if(!check())throw Error('scope')
  const input={alias,pin,multi:true}
  const readPin=(number,stage='pr-pin')=>recoverRead({d,advisor,notify,save,stopped:()=>!check(),stage,
@@ -95,11 +95,24 @@ export async function jointReview({d,advisor,notify,stopped,session,post,invoke,
     answer=r.answer
     if(r.issueId)d.issues[key]=r.issueId
    }else{
-    if(!['codex','antigravity'].includes(role))throw Error('unapproved')
+    if(!['codex','antigravity','qwen'].includes(role))throw Error('unapproved')
     const result=await enqueue('agent:'+role,()=>{
      if(!check())throw Error('changed')
+     // Only the snapshot from the pinned Python reader reaches Pi. A local
+     // checkout or a previous conversation may target a different revision.
+     const reviewBatch=role!=='qwen'?undefined:async(prompt,signal)=>{
+      const cancelled=()=>{
+       try{return signal.aborted||!check()}catch{return true}
+      }
+      if(cancelled()||skipWired(d.text)||redactText(prompt).redacted)throw Error('scope')
+      const run=runQwen??(await import('./qwen-pi.mjs')).runQwen
+      const result=await run({alias,pin,prompt,context:'[]',mode:'review',priority:2,snapshotOnly:true,
+       stopped:cancelled,progress:label=>progress(role,label)})
+      if(cancelled()||!result?.answer?.trim()||redactText(result.answer).redacted)throw Error('incomplete')
+      return result.answer
+     }
      return ops({...input,op:'review-local',number,role,developer:role,expected,choice:d.models?.[role]??{}},
-      {stopped,post:(_,__,label)=>progress(role,label)})
+      {stopped,reviewBatch,post:(_,__,label)=>progress(role,label)})
     })
     if(!result?.ok||result.head!==head||result.base!==base||result.count!==count)throw Error('incomplete')
     withheld=result.withheld??0
@@ -114,7 +127,7 @@ export async function jointReview({d,advisor,notify,stopped,session,post,invoke,
  }
  // One local model slot. Keep its requests serial without delaying reviewers.
  async function advice(){
-  if(skipWired(d.text)||!advisor?.localEnabled?.())return
+  if(d.roles.includes('qwen')||skipWired(d.text)||!advisor?.localEnabled?.())return
   try{await preview()}finally{
    if(check()&&advisor.readChecks===true)await diagnosePR({d,advisor,save,stopped:()=>!check(),notify,snap})
   }

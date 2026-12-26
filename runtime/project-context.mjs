@@ -177,7 +177,7 @@ export async function peerContext({db,discord,config,names,id,thread,d,teamOnly=
    if(!joint&&!parallel&&!reviewed&&!planning)continue
    for(const [key,sent] of Object.entries(h.sent||{})){
     if(sent!==true)continue
-    const match=joint?/^review:(codex|antigravity|grok)$/.exec(key):parallel?/^parallel:(codex|antigravity)$/.exec(key):
+    const match=joint?/^review:(codex|antigravity|grok|qwen)$/.exec(key):parallel?/^parallel:(codex|antigravity)$/.exec(key):
      reviewed?/^decision:(claw|muse|dot|dot2|grok):(\d+)$/.exec(key):
      /^\d+:(codex|antigravity|claw|muse|dot|dot2|grok)$/.exec(key)
     if(!match)continue

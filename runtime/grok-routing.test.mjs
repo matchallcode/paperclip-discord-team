@@ -10,7 +10,7 @@ import {install} from './team.mjs'
 import {clawStream} from './live.mjs'
 import {bind} from './workspace.mjs'
 
-function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',reply,review}={}){
+function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',reply,review,runQwen}={}){
  const h=harness(),root=realpathSync(mkdtempSync(join(tmpdir(),'pdt-grok-')))
  t.after(()=>{h.db.close();rmSync(root,{recursive:true,force:true})})
  const {guildId:guild,parentChannelId:parent}=h.runtime.config.discord
@@ -18,6 +18,7 @@ function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',r
  writeFileSync(projectFile,JSON.stringify({demo:root,other:root}),{mode:0o600})
  writeFileSync(ownerFile,JSON.stringify({...scope,enabled:true}),{mode:0o600})
  h.bots.grok={botUserId:h.id(),role:'grok',enabled}
+ if(runQwen)h.bots.qwen={botUserId:h.id(),role:'qwen',enabled:true}
  const calls=[],ops=[],discord=h.runtime.discord,request=discord.request
  discord.request=async(role,method,...args)=>method==='GET'?h.sent.filter(m=>m.role===role).map(m=>({
   ...m,channel_id:m.channelId,type:0,edited_timestamp:null,guild_id:guild
@@ -28,11 +29,11 @@ function fixture(t,{enabled=true,revoked=false,outline='lib/math.py · add:12',r
    text.includes('综合问题和发言')?'P1 确认边界':reply?.(r,text)||'确认参数上界。'
   return {answer,confirmed:choice}
  }
- const inspect=async q=>{ops.push(q)
-  if(review)return review(q)
+ const inspect=async (q,options)=>{ops.push(q)
+  if(review)return review(q,options)
   if(q.op==='grok-permission')return {ok:true,scope:(revoked?'b':'a').repeat(64)}
   return q.op==='grok-pr'?{ok:true,scope:'a'.repeat(64),brief:'.'.repeat(3100)+'last-change'}:{ok:true,baseSha:'a'.repeat(40),outline}}
- const router=install({...h.runtime,ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},
+ const router=install({...h.runtime,ownerFile,projectFile,runQwen,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}}},
   invoke,assert.fail,inspect).coordinator.inboundRouter
  const send=async(text,channelId=parent,roles=['grok'],extra={})=>{
   const mentions=roles.map(r=>({id:h.bots[r].botUserId}))
@@ -235,4 +236,32 @@ test('private local review reports are never inherited by another cloud role',as
  assert.equal(next.state,'done')
  assert.equal(calls.at(-1).r,'dot')
  assert.doesNotMatch(calls.at(-1).text,/local-review-only|checked-grok-diff/)
+})
+
+
+test('explicit Qwen mentions review the same pinned PR solo or alongside a native agent',async t=>{
+ for(const roles of [['qwen'],['codex','qwen']]){
+  const inputs=[]
+  const {send,native,calls,ops,h}=fixture(t,{
+   review:async(q,options)=>{
+    if(q.op!=='review-local'||q.role!=='qwen')return evidence(q)
+    const answer=await options.reviewBatch('verified repository evidence',new AbortController().signal)
+    return {...pinned,answer}
+   },
+   runQwen:async input=>{inputs.push(input);return {answer:'independent evidence review'}}
+  })
+  const thread=native()
+  const row=await send('审查 PR #604',thread,roles)
+  assert.equal(row?.state,'done')
+  assert.equal(row.thread,thread)
+  assert.equal(row.d.projectConsult.snapshot.head,pinned.head)
+  assert.equal(row.d.sent['review:qwen'],true)
+  assert.equal(inputs.length,1)
+  assert.equal(inputs[0].snapshotOnly,true)
+  assert.equal(inputs[0].context,'[]')
+  assert.ok(!inputs[0].prompt.includes('PRIVATE_PROMPT'))
+  assert.equal(ops.filter(o=>o.op==='review-local').length,roles.length)
+  assert.equal(calls.length,0)
+  assert.ok(h.sent.some(m=>m.role==='qwen'&&m.content.includes('independent evidence review')))
+ }
 })

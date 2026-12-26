@@ -16,7 +16,7 @@ function fixture(t,{bot=true,run,advisor}={}){
  writeFileSync(ownerFile,JSON.stringify({...scope,enabled:true}),{mode:0o600})
  if(bot)h.bots.qwen={botUserId:h.id(),role:'qwen',enabled:true}
  const calls=[]
- const runtime=install({...h.runtime,advisor,ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}},
+ const runtime=install({...h.runtime,advisor,prepareWork:async()=>({cwd:root}),finishWork:async()=>({ok:true,summary:'fixture passed'}),ownerFile,projectFile,coordinator:{inboundRouter:{handleInboundMessage:async()=>{}}},
   runQwen:async input=>{calls.push(input);return run?run(input):{answer:'Qwen response'}}},assert.fail,assert.fail,assert.fail)
  const thread=h.id()
  const local={alias:'demo',pin:bind('demo',projectFile),role:'codex',ownerTools:true,prompt:'仅本机 PRIVATE'}
@@ -88,4 +88,46 @@ test('same project note survives beyond the recent dialogue, declined commands s
  writeFileSync(h.ownerFile,'{}')
  assert.equal(await h.send('Qwen4：未授权'),undefined)
  assert.equal(h.calls.length,2)
+})
+
+test('general assistant has no project and direct project development uses dedicated workspace',async t=>{
+ const h=fixture(t)
+ const row=await h.send('请把今天的计划分三点整理',['qwen'],{channelId:h.runtime.config.discord.parentChannelId})
+ assert.equal(row.state,'done')
+ assert.equal(h.calls[0].alias,null)
+ assert.equal(h.calls[0].mode,'chat')
+ assert.equal(h.calls[0].context,'[]')
+ const next=await h.send('请修复脚本并写测试',['qwen'])
+ assert.equal(next.state,'done')
+ assert.equal(h.calls[1].mode,'develop')
+ assert.ok(h.calls[1].cwd)
+ assert.equal(JSON.parse(next.payload).qwen.verified,true)
+})
+test('a brief automatic query stays local and attaches no write tools',async t=>{
+ const h=fixture(t)
+ assert.equal((await h.send('自动分配 帮我概括一下')).state,'done')
+ assert.equal(h.calls[0].mode,'chat')
+ assert.equal(h.calls[0].cwd,undefined)
+})
+
+test('owner resumes a stopped checkpoint in the same worktree with new guidance',async t=>{
+ const gate=Promise.withResolvers()
+ let first=true
+ const h=fixture(t,{run:async opts=>{
+  if(!first)return {answer:'recovered'}
+  first=false
+  await opts.onCheckpoint({phase:'ready',steps:2,history:'edit done'})
+  return gate.promise
+ }})
+ const task=await h.send('请修复脚本',['qwen'])
+ await h.send('停止',['qwen'])
+ gate.resolve({answer:'late'})
+ await h.tick()
+ assert.equal(h.row(task.message).state,'stopped')
+ await h.send('恢复 核对单测',['qwen'])
+ assert.equal(h.calls.length,2)
+ assert.equal(h.calls[1].checkpoint.steps,2)
+ assert.match(h.calls[1].prompt,/核对单测/)
+ assert.equal(h.calls[1].cwd,h.calls[0].cwd)
+ assert.equal(h.row(task.message).state,'done')
 })
