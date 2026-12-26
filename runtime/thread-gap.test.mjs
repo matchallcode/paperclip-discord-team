@@ -298,3 +298,19 @@ test('reply must name the same bot and reference an existing message in this thr
  assert.equal(h.row(reply.id).state,'done')
  assert.deepEqual(h.routed,[reply.id])
 })
+
+test('restart recovers only an explicit owner Grok PR review in its bound project',async t=>{
+ const h=project(t)
+ h.bots.grok={role:'grok',enabled:true,botUserId:h.id()}
+ h.runtime.coordinator.handleInboundMessage=async ({message})=>{
+  h.routed.push(message.id)
+  h.db.prepare('update team_discussion set message=? where thread=?').run(message.id,h.thread)
+ }
+ for(const text of ['云端实测 发一条消息','审查 other PR #7','排队 审查 demo PR #7']){
+  h.mention(text,{},'grok')
+  assert.equal(await h.scan(),0)
+ }
+ const id=h.mention('审查 demo PR #7',{},'grok')
+ assert.equal(await h.scan(),1)
+ assert.deepEqual(h.routed,[id.id])
+})

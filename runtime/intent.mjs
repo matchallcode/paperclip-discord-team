@@ -1,6 +1,6 @@
 // Only structured Discord mentions can bind a role. Text names are display
 // context, never authority. Preserve the order the owner actually typed.
-const members = new Set(['codex','antigravity','muse','claw','dot','dot2'])
+const members = new Set(['codex','antigravity','muse','claw','dot','dot2','grok'])
 const coders = new Set(['codex','antigravity'])
 
 export function parse(msg,bots) {

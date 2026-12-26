@@ -2,7 +2,8 @@ import {instruction,respects} from './intent.mjs'
 import {discuss} from './adaptive.mjs'
 
 const pair=['codex','antigravity']
-const known=[...pair,'muse','claw','dot','dot2']
+const legacy=[...pair,'muse','claw','dot','dot2']
+const known=[...legacy,'grok']
 function parseTeam(answer,required,allowed,project){
   let choice
   try{choice=JSON.parse(answer.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1'))}catch{return}
@@ -66,24 +67,26 @@ function reviewScope(d,allowed){
   const text=d.text.normalize('NFKC')
   const enabled=allowed.filter(r=>!pair.includes(r))
   const count=Object.values(d.repo.paths??{}).reduce((n,files)=>n+(Array.isArray(files)?files.length:0),0)
-  const all=d.autonomy?.enabled===true?
-    /(?:^|[\s，,。:：])(?:请|邀请|由|让)?(?:六人|6人|[六6]\s*(?:位|个)\s*(?:agent|成员)|全员|全体|所有\s*(?:agent|成员)|all six)(?:[\s，,。:：]|一起|共同|参与|讨论|协作|合作|开发|表决|验收|审查|评审|参加|加入|并行|$)/i.test(text):
-    /(?:六|6)\s*(?:人|位|个\s*(?:agent|成员))|全员|全体|所有\s*(?:agent|成员)|all six/i.test(text)
-  const size=all||count>=20||/生产发布|上线部署|权限变更|资金结算/.test(text)?4:
+  // Keep explicit six-person runs compatible. An explicit seven-person
+  // request must stop if Grok is unavailable, never shrink the quorum.
+  const group=text.match(/(?:^|[\s，,。:：])(?:请|邀请|由|让)?([六6七7]\s*(?:人|(?:位|个)\s*(?:agent|成员))|全员|全体|所有\s*(?:agent|成员)|all (?:six|seven))(?:[\s，,。:：]|一起|共同|参与|讨论|协作|合作|开发|表决|验收|审查|评审|参加|加入|并行|$)/i)?.[1]??''
+  const includeGrok=/七|7|seven/i.test(group)||(!/六|6|six/i.test(group)&&allowed.includes('grok'))
+  const full=group&&(includeGrok?known:legacy)
+  const size=count>=20||/生产发布|上线部署|权限变更|资金结算/.test(text)?4:
     count>=10||/数据库|数据迁移|身份认证|鉴权|支付|安全审查/.test(text)?3:
     count>=4||d.repo.native?.length||/重构|跨模块|跨平台|多语言|集成测试/.test(text)?2:1
   const pinned=d.roles.filter(r=>!pair.includes(r))
-  if(d.autonomy?.enabled===true){
-    const selected=all?known.filter(r=>!pair.includes(r)):pinned.length?pinned:['claw']
-    return {all,minimum:selected.length,enabled:selected,suggested:selected,fixed:true}
+  if(full||d.autonomy?.enabled===true){
+    const selected=full?full.filter(r=>!pair.includes(r)):pinned.length?pinned:['claw']
+    return {minimum:selected.length,enabled:selected,suggested:selected,fixed:true}
   }
-  const minimum=all?4:Math.max(pinned.length,Math.min(size,enabled.length))
-  const pool=[...new Set([...pinned,'claw','dot','dot2','muse'])].filter(r=>enabled.includes(r))
-  return {all,minimum,enabled,suggested:pool.slice(0,minimum)}
+  const minimum=Math.max(pinned.length,Math.min(size,enabled.length))
+  const pool=[...new Set([...pinned,'claw','dot','dot2','muse','grok'])].filter(r=>enabled.includes(r))
+  return {minimum,enabled,suggested:pool.slice(0,minimum)}
 }
 
 function multiRecruit(paths,review,assisted){
-  const tasks={claw:'兼容',dot:'异常',dot2:'测试',muse:'接口'}
+  const tasks={claw:'兼容',dot:'异常',dot2:'测试',muse:'接口',grok:'依赖与异步异常'}
   const assignments={codex:'实现',antigravity:'实现'}
   for(const role of review.suggested)assignments[role]=tasks[role]
   return '你是负责人，仅输出 JSON，禁止代码围栏。两位作者各自实现模块及测试并互审。'+
@@ -178,15 +181,17 @@ export async function repoPlan(opts){
   const {d,names}=opts
   const {repo,base,baseSha,source,test}=d.repo
   const lead=d.roles[0]
-  const allowed=known.filter(r=>names[r])
   const multi=d.repo.multi===true
   const six=!multi&&/六人验收/.test(d.text)
+  const allowed=(six?legacy:known).filter(r=>names[r])
   const exportName=six&&d.text.match(/命名导出\s+([a-zA-Z_]\w{0,79})\b/)?.[1]
   const review=multi?reviewScope(d,allowed):null
-  const required=[...new Set([...d.roles,...(six||review?.all?known:pair),...(review?.fixed?review.suggested:[])])]
+  const required=[...new Set([...d.roles,...(six?legacy:pair),...(review?.fixed?review.suggested:[])])]
   const target=multi?multiScope(d.repo):'GitHub '+repo+' · '+base+' · '+baseSha+'\n实现 '+source+'，测试 '+test
   const diff=multi&&d.repo.visibility==='public'&&d.repo.github===true&&d.repo.reviewEvidence==='public-diff-v1'
-  const evidence=diff&&(!review?.fixed||review.suggested.includes('claw'))?'仅向受邀的 OpenClaw 提供公开项目候选的脱敏代码差异片段，Dot、Dot2、Muse 各看独立结构化证据。':'远端只看结构化证据，不传源码。'
+  const evidence=diff&&(!review?.fixed||review.suggested.includes('claw'))?
+    '仅向受邀的 OpenClaw 提供公开项目候选的脱敏代码差异片段，Dot、Dot2、Muse 各看独立结构化证据。'+
+      (review.enabled.includes('grok')?'Grok 仅看独立结构化证据。':''):'远端只看结构化证据，不传源码。'
   const automatic=multi&&d.autonomy?.enabled===true
   const kickoff=automatic?'发起人已预授权本项目，本次参与者一致同意后自动开工':'发起人确认开发后'
   const policy=multi?'原始用户需求中的接口、测试、文件约束均纳入本提案。'+kickoff+'，独立评审各自提交验收标准，两位作者并行开发并交叉互审对方实现和测试，按清单运行完整测试，独立评审依据验收标准和测试证据分别表决，不自行调用工具。'+evidence+'全部通过后'+

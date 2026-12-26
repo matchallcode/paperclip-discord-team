@@ -13,7 +13,7 @@
 |---|---|
 | `ids.json` | 本地 Paperclip 的 `companyId`、`projectId`、`codex`，最后一项为 Agent ID |
 | `agy/agent` | 反重力 Agent ID，另保留可写的 `agy/sessions/`。如使用 Paperclip process 适配器，其脚本为 `agy/run.py`，CLI 安装在 `../agy/standalone/agy` |
-| `team-bots.json` | 可选外部 Bot 用户 ID 映射，键为 `claw`、`dot` 和可选的 `dot2` |
+| `team-bots.json` | 可选外部 Bot 用户 ID 映射，键为 `claw`、`dot` 和可选的 `dot2`、`grok` |
 | `trial.json` | Muse 配对元数据，含 `companyId`、`agentId`、`projectId`、`userId`、`publicBaseUrl` |
 | `../dotpc/dot.json` 与 `dot2.json` | 两个 Dot 分别配对，元数据为 `companyId`、`agentId`、`projectId`、`userId`、`resourceUrl`。与 `deployment.json` 的独立作用域及服务地址逐项核对 |
 | `projects.json` | 将本机项目别名绑定到真实目录 |
@@ -383,3 +383,14 @@ Paperclip launcher. It archives idle large logs after digest verification
 and never prunes existing archives. It does not cap a running log. Backfill
 only recovers recent eligible project requests and follow-ups, not an
 arbitrary backlog or interrupted side effects.
+
+## 接入 Grok Bot
+
+使用 [Paperclip v2026.1221.0 原生 Grok Bot](https://github.com/paperclipai/paperclip/blob/v2026.1221.0/doc/grok-bot-agent.md) 的 OAuth、MCP Runner 和仅由 webhook 触发的 Routine。此上游能力仍为实验性。同一 Grok 账号下的 Bot 共享插件授权，应在独立公司配对，只向该公司派发获准共享的资料。确认 Runtime 中双向验证通过再启用 Discord。
+
+1. 创建专用 Discord Bot，将其用户 ID 写进 `team-bots.json` 的 `grok`。在私有父频道允许查看、发消息、子区发言、读历史、嵌入链接和附件。沿用管理 Bot 的 Message Content Intent，Grok 不需要管理员权限。将独立凭据 `DISCORD_BOT_TOKEN_GROK` 和仅限该公司的 `GROK_TEAM_BOARD_TOKEN` 分开存入登录钥匙串。
+2. 在 `deployment.json` 的 `dotScopes.grok` 按序填公司、Agent、项目 UUID。与 Dot 共用认证实例和 `dotResource`。在 `grok.json` 配置 `companyId`、`agentId`、`projectId`、`userId`、`resourceUrl`、`bindingId`。保留私有文件权限 0600。用 `python3 -B bridge-team.py muse-check` 验证频道与身份，之后再重启现有桥接器。
+3. 在项目原串直接 @Grok 提问，或同时 @Codex 和 @Grok 讨论，明确写「无需委派」可阻止继续转交。普通咨询提供提交索引及已核验的近期讨论，不传本机原生会话、原始工具日志或附件。团队开发按需邀请 Grok 评审，原六人配置仍可使用。
+4. 仅在获准分享审查材料的 `team-projects.json` 项目条目中配置 `"grokReview": true`，用真实成员提及发送「@Grok 审查 demo PR #123」。读取绑定仓库的完整文本差异，核对前后提交、增删行数、文件数及敏感信息。上限 100 文件、1700 行改动、3400 字符的完整材料。超限、二进制、缺失或敏感材料整单拒绝，可由本机作者完整审查。不得声称云端执行了本机测试。
+5. 发送「停止」撤销当前运行。操作者会话委托给同机受信任的 `../dotpc/admin.mjs`（导出 `login()` 和 `call(path,method,body)`，后者返回含 `value` 的响应），只按绑定和 expectedRunId 停止。缺少操作者模块时报告远端未知。Paperclip 收回任务权限不保证 Grok 云端全部停止。若出现恢复锁，请先在 Grok 确认实际工作已停，再从 Paperclip Runtime 解除并重新验证连接。未知投递不可盲目重发。
+6. 用锁文件安装依赖，保留 `patches/@discordjs__ws@2.0.4.patch`。此补丁处理 TLS 握手期间销毁连接的迟到事件。升级 SDK 后用 `node --test tests/gateway-handshake.test.mjs` 复验，再判断能否移除。

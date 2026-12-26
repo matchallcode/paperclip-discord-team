@@ -4,6 +4,11 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  '@discordjs/ws@2.0.4':
+    hash: d6531e2f4f0708f828d701abfad5a6f987173311f1eb35ae3730cbd758e029e4
+    path: patches/@discordjs__ws@2.0.4.patch
+
 importers:
 
   .:
@@ -13,7 +18,7 @@ importers:
         version: 2.6.3
       '@discordjs/ws':
         specifier: 2.0.4
-        version: 2.0.4
+        version: 2.0.4(patch_hash=d6531e2f4f0708f828d701abfad5a6f987173311f1eb35ae3730cbd758e029e4)
       discord-api-types:
         specifier: 0.38.55
         version: 0.38.55
@@ -679,7 +684,7 @@ snapshots:
     dependencies:
       discord-api-types: 0.38.55
 
-  '@discordjs/ws@2.0.4':
+  '@discordjs/ws@2.0.4(patch_hash=d6531e2f4f0708f828d701abfad5a6f987173311f1eb35ae3730cbd758e029e4)':
     dependencies:
       '@discordjs/collection': 2.1.1
       '@discordjs/rest': 2.6.3

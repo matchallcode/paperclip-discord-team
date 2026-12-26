@@ -17,6 +17,11 @@
       "<agent uuid>",
       "<project uuid>"
     ],
+    "grok": [
+      "<grok company uuid>",
+      "<grok agent uuid>",
+      "<grok project uuid>"
+    ],
     "dot2": [
       "<company uuid>",
       "<agent uuid>",

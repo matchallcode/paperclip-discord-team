@@ -42,3 +42,16 @@ test('report uses evidence, omits native handles, private paths, links and secre
  d.development.result.url='https://invalid.example'
  assert.doesNotMatch(finalReport(d),/已检查错误路径|运行 13|invalid.example/)
 })
+
+test('report names only invited Grok and binds its reason to the reviewed candidate',()=>{
+ const d=fixture()
+ assert.doesNotMatch(finalReport(d),/Grok/)
+ d.plan.reviewers.push('grok')
+ d.plan.assignments.grok='检查异步异常'
+ d.moduleReview.criteria.grok='调用失败有回归测试'
+ d.moduleReview.findings.grok={digest:d.moduleReview.candidate.digest,reason:'失败路径已有断言'}
+ d.moduleReview.decisions.grok='PASS'
+ assert.match(finalReport(d),/Grok · 检查异步异常[\s\S]*Grok · 调用失败有回归测试[\s\S]*PASS · 失败路径已有断言/)
+ d.moduleReview.candidate.digest='e'.repeat(64)
+ assert.doesNotMatch(finalReport(d),/失败路径已有断言/)
+})

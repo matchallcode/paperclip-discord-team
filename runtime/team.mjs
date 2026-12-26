@@ -1,3 +1,4 @@
+import {grokContext} from './grok-context.mjs'
 import {steering} from './steer.mjs'
 import {parallelRequest,parallelRead} from './parallel.mjs'
 import {stageAttachments,attachmentPrompt} from './attachments.mjs'
@@ -31,16 +32,16 @@ import {existsSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {redactText,chunkDiscordMessage} from './build/redaction.js'
 import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
-const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
+const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2',grok:'Grok'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
 function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false,stopped,notify){
- const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
+ const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',grok:'grok',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
   const p=spawn('/opt/homebrew/bin/python3',['-B',path],{env:{PDT_REMOTE_CONTROL:'1',PATH:process.env.PATH,HOME:process.env.HOME,LANG:'en_US.UTF-8',SSH_AUTH_SOCK:process.env.SSH_AUTH_SOCK,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN},stdio:['pipe','pipe','ignore','pipe'],timeout:1250000})
   let out='',invalid=false
-  const stream=['claw','muse','dot','dot2'].includes(role)?clawStream(progress,role):null
+  const stream=['claw','muse','dot','dot2','grok'].includes(role)?clawStream(progress,role):null
   if(stream)watchRemote(p,stopped,notify)
   p.stdout.setEncoding('utf8').on('data',chunk=>{
    try{
@@ -242,7 +243,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   const auto=d.autonomy?.enabled===true
   const refresh=phase=>auto&&!stopped()?updateCard({d,discord,t,phase,save:()=>save(row)}):Promise.resolve()
-  const history=db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
+  const validConsult=()=>!d.projectConsult||(
+   !d.build&&!d.repo&&!d.gitTarget&&!d.local&&!d.development&&d.roles.includes('grok')&&
+   d.target?.multi&&nativeOwner(d,'codex',runtime.ownerFile)&&bind(d.target.alias,runtime.projectFile)===d.target.pin)
+  const history=d.projectConsult?'':db.prepare("select payload from team_discussion where thread=? and json_extract(payload,'$.initiator')=? and state in ('done','stopped') and at<=? and message<>? order by at desc,rowid desc limit 3").all(t,d.initiator,row.at,row.message).reverse().map(x=>{
    const h=JSON.parse(x.payload)
    return [h.text.slice(0,320),...Object.entries(h.answers).filter(([k])=>h.sent[k]).map(([k,a])=>(names[k.split(':')[1]]||'成员')+'：'+(h.adaptive?.posts?.[k]?.body||a).slice(0,260))].join('\n')
   }).join('\n').slice(-1500)
@@ -279,13 +283,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const ask=async(r,text,sid,publicReview)=>{
    if(stopped())return {error:'stopped'}
    if(!enabled(r)||!text||text.length>6000||redactText(text).redacted||
-     (['muse','dot','dot2','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
+     (['muse','dot','dot2','grok','claw'].includes(r)&&!validateAndSanitizeMuseBrief(text).allowed))return {error:'unsafe_input'}
    if(runtime.liveProgress??(invoke===run)){
     if(!feeds.has(r))feeds.set(r,timeline(discord,r,t,active[r],stopped))
     await feeds.get(r)('正在请求成员回复')
    }
    const res=await enqueue('agent:'+r,()=>{
     if(stopped())return {error:'stopped'}
+    if(!validConsult())return {error:'project_changed'}
     if(d.adaptive){
      const discuss=d.adaptive.status==='running'&&Date.now()-d.adaptive.startedAt<45*60*1000
      const review=(d.plan?.exportName||d.repo?.multi)&&d.adaptive.status==='consensus'&&
@@ -293,7 +298,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      if(!discuss&&!review)return {error:'stopped'}
     }
     return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true,
-      !!(d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r)),()=>get(row.message)?.state==='stopped',label=>send('paperclip',t,active[r]+' · '+label))
+      !!(!d.projectConsult?.lookup&&d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r)),()=>get(row.message)?.state==='stopped',label=>send('paperclip',t,active[r]+' · '+label))
    })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
@@ -338,6 +343,36 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    await refresh(d.development?(d.moduleReview?.suite?'独立复核':'开发与测试'):'讨论与表决')
   }
   const opts={d,explore:brief=>ops({alias:d.repo.alias,pin:d.repo.pin,multi:true,op:"inspect",brief},{stopped}),invoke:ask,post,save:()=>save(row),stopped,history,names:active,session,notify}
+  // An explicit project consultation uses only committed structural hints or
+  // a checked PR brief. Never forward raw native prompts, attachments or logs.
+  if(d.projectConsult&&!d.adaptive){
+   try{
+    if(!validConsult())throw Error('project_changed')
+    const {alias,pin}=d.target
+    const lookup=d.projectConsult.lookup
+    let brief
+    if(lookup){
+     if(d.roles.length!==1||lookup.alias!==alias||d.cloudRoles?.length)throw Error('pr_scope')
+     brief=await grokContext({target:d.target,lookup,text:d.text,stopped},ops)
+    }else{
+     const info=await ops({op:'parallel-read',multi:true,alias,pin,brief:d.text},{stopped})
+     if(!info?.ok||!info.outline||!/^[a-f0-9]{40}$/.test(info.baseSha))throw Error('project_index')
+     brief='项目 '+alias+' · 本地 Git HEAD '+info.baseSha+'。仅结构索引，未提供源码或测试结果。\n'+info.outline
+    }
+    if(stopped())return
+    if(typeof brief!=='string'||!brief.trim()||brief.length>3400||!validConsult()||
+      !validateAndSanitizeMuseBrief(brief).allowed)throw Error('invalid_context')
+    const shared=await peerContext({db,discord,config,names:active,id,thread:t,stopped,teamOnly:true,d})
+    if(stopped())return
+    const prior=JSON.parse(shared?.text||'[]').slice(-3).map(turn=>active[turn.role]+'：'+turn.answer)
+      .filter(line=>validateAndSanitizeMuseBrief(line).allowed).join('\n').slice(-900)
+    opts.history=brief+(prior?'\n同项目近期已送达的发言：\n'+prior:'')
+   }catch{
+    if(stopped())return
+    await notify(d.projectConsult.lookup?'本轮未派单。仅限获授权项目的小型 PR，若内容敏感、差异不完整或过大，请交由本机 Codex 或反重力完整审查。':'Grok 项目资料未通过核验，本轮未派单。请检查项目绑定或 Git 基线。')
+    row.state='attention';save(row);return
+   }
+  }
   async function requestApproval(){
     const nonce=randomUUID(),hash=hashPlan(row.message,t,d)
     if(auto){
@@ -754,11 +789,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    const missing=a.jobs.filter(j=>d.fail[j.key])
    const uncertain=a.jobs.filter(j=>!d.sent[j.key]&&!d.fail[j.key])
    if(uncertain.some(j=>!pending||!d.answers[j.key]||!a.posts[j.key]||!d.pendingParts?.[j.key+':0']))return noop
-   if(!(missing.length+uncertain.length)||missing.some(j=>!['codex','antigravity','dot','dot2','muse'].includes(j.role)||
+   if(!(missing.length+uncertain.length)||missing.some(j=>!['codex','antigravity','dot','dot2','grok','muse'].includes(j.role)||
       d.sent[j.key]||d.answers[j.key]||!a.participants.includes(j.role)||
       !j.text.includes(a.proposals.at(-1).text)))return noop
    // Reuse frozen prompts, deadline, roles and receipts. Remote adapters may only read.
-   a.recoverOnly=missing.filter(j=>['dot','dot2','muse'].includes(j.role)).map(j=>id(old.message+':'+j.key))
+   a.recoverOnly=missing.filter(j=>['dot','dot2','grok','muse'].includes(j.role)).map(j=>id(old.message+':'+j.key))
    for(const j of missing)delete d.fail[j.key]
    a.retryVoteId=m.id
    a.voteRetries=(a.voteRetries||0)+1
@@ -875,7 +910,27 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    return found
   }
-  let lookup
+  let lookup,consult
+  // A previous local turn does not force an explicit cloud mention through
+  // workspaceRequest. Resolve the same project and check its original owner.
+  if(roles.includes('grok')&&old&&!current&&db.prepare(`select 1 from team_discussion where thread=?
+    and (json_type(payload,'$.target.alias') is not null or json_type(payload,'$.local.alias') is not null) limit 1`).get(m.channelId))return noop
+  if(roles.includes('grok')&&(root||current)&&!/^本机团队\s/.test(text)&&
+     (!isBuild(text)||discussionOnly(text)||/^云端(?:实验|实测)[：:\s]/u.test(text))){
+   let aliases=[]
+   try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
+   const ref=roles.length===1&&(prLookup(text,aliases)??contextualPR(text,current?.alias))
+   const alias=ref?.alias||projectMention(text,aliases)||current?.alias
+   if(alias){
+    if(!nativeOwner(scope,'codex',runtime.ownerFile)||m.editedTimestamp||m.edited_timestamp||
+       fixedRoles||steer||replace||!numeric(m.id)||!root&&BigInt(m.id)<=BigInt(m.channelId))return noop
+    let pin
+    try{pin=bind(alias,runtime.projectFile)}catch{return noop}
+    if(current&&(alias!==current.alias||pin!==current.pin))return noop
+    consult={target:{multi:true,alias,pin},projectConsult:ref?{lookup:ref}:{}}
+    priorLocal=null
+   }
+  }
   if((root||current)&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
@@ -967,7 +1022,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    catch{if(e.receivedByBot==='paperclip')await send('paperclip',m.channelId,'请使用本机团队 项目别名 需求，核对绑定与文件清单。');return noop}
   }else target=steer&&h.repo?.multi?null:parseRepo(text)
   // A directly requested cloud experiment never enters the repository runner.
-  const remote=['muse','dot','dot2','claw']
+  const remote=['muse','dot','dot2','grok','claw']
   // Discord message threads share their starter's ID. A later speaker cannot
   // take ownership by becoming the latest row, or inherit tools via !continue.
   const starter=old&&!again&&!steer&&!fixedRoles&&roles.length===1&&remote.includes(roles[0])&&get(m.channelId)
@@ -975,10 +1030,10 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   const ownDiscussion=origin&&origin.initiator===m.author.id&&origin.guild===guildId&&origin.parent===parent&&
     numeric(m.id)&&BigInt(m.id)>BigInt(m.channelId)&&!db.prepare(`select 1 from team_discussion where thread=? and
       (json_extract(payload,'$.build') or json_type(payload,'$.local') is not null) limit 1`).get(m.channelId)
-  const direct=(root||ownDiscussion)&&!m.editedTimestamp&&!m.edited_timestamp
+  const direct=(root||ownDiscussion||consult&&!again&&roles.length===1)&&!m.editedTimestamp&&!m.edited_timestamp
   const experiment=direct&&roles.length===1&&remote.includes(roles[0])&&
     /^云端(?:实验|实测)[：:\s]+\S/u.test(text)&&!target?.repo
-  const build=multi||(!experiment&&isBuild(text))||!!(steer&&h.build)
+  const build=multi||(!consult&&!experiment&&isBuild(text))||!!(steer&&h.build)
   const gitTarget=build&&!!(target||steer&&h.gitTarget)
   if(steer&&h.build){
    // Keep the full approved scope. An explicit, complete new target is
@@ -993,11 +1048,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
   }
-  const home=multi?route(target):{}
+  const home=multi?route(target):consult?route(consult.target):{}
   if(!home)return noop
   const autonomy=!duo?.readOnly&&multi&&(root||current?.alias===target.alias)&&!m.editedTimestamp&&!m.edited_timestamp&&!replace&&policyFor(target,runtime.teamProjectFile)
-  const cloudRoles=direct&&!build?roles.filter(r=>remote.includes(r)):[]
-  const data={...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),
+  const cloudRoles=direct&&!build&&!consult?.projectConsult.lookup?roles.filter(r=>remote.includes(r)):[]
+  const data={...consult,...(home.context?{projectContext:home.context,sourceChannel:m.channelId}:{}),...(autonomy?{autonomy}:{}),
    ...(multi&&holdMerge(text)?{mergeHeld:true}:{}),...(duo?{routing:{task:duo.task,requireAdvice:!!coordinate}}:{}),...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{},...(duo?.readOnly?{parallelRead:true,build:false,gitTarget:false}:{})}
   const row={message:m.id,thread:home.thread||(root?null:m.channelId),at:Date.now(),state:'running',data}

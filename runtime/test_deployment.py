@@ -1,11 +1,12 @@
 """Offline adapter checks. No Discord connections, Keychain queries or SSH."""
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import claw
 import deployment
@@ -35,6 +36,53 @@ class DeploymentTests(unittest.TestCase):
             dest.chmod(0o600)
         self.config.write_text(json.dumps(self.settings))
         self.config.chmod(0o600)
+
+    def test_team_bots_include_independent_optional_grok(self):
+        path = self.config.with_name('team-bots.json')
+        self.assertEqual(deployment.team_bots({}), {})
+        pins = dict(claw='1'*18, dot='2'*18, dot2='3'*18, grok='4'*18)
+        for keys in (('claw','dot'), ('claw','dot','dot2'), ('grok',), tuple(pins)):
+            path.write_text(json.dumps({role:pins[role] for role in keys}))
+            path.chmod(0o600)
+            bots = deployment.team_bots({})
+            self.assertEqual(set(bots), set(keys))
+        grok = bots['grok']
+        self.assertEqual(grok['tokenEnv'], 'DISCORD_BOT_TOKEN_GROK')
+        self.assertEqual(grok['botUserId'], pins['grok'])
+        self.assertEqual(grok['applicationId'], pins['grok'])
+        self.assertFalse(grok['hasMessageContentIntent'])
+        self.assertNotIn('paperclipAgentId', grok)
+
+    def test_team_bots_reject_alias_or_malformed_pins(self):
+        path = self.config.with_name('team-bots.json')
+        for pins in ({'grok':'1'*18}, {'claw':'2'*18,'dot':'3'*18,'grok':'2'*18},
+                     {'grok':'１'*18}, {'grok':42}, {'fake':'4'*18}, {'dot2':'4'*18}):
+            path.write_text(json.dumps(pins))
+            path.chmod(0o600)
+            with self.assertRaises(ValueError):
+                deployment.team_bots({'paperclip':'1'*18})
+        path.chmod(0o666)
+        with self.assertRaises(PermissionError):
+            deployment.team_bots({})
+
+    def test_grok_preflight_requires_identity_channel_and_verified_binding(self):
+        adapter = Mock()
+        me = {'id':'4'*18,'bot':True}
+        channel = {'id':'parent','guild_id':'scope'}
+        bot = {'botUserId':me['id']}
+        with patch.dict(sys.modules, {'grok':adapter}):
+            for identity, room, key in ((me, channel, None), (dict(me,bot=False), channel, 'k'),
+                                         (dict(me,id='9'*18), channel, 'k'),
+                                         (me, dict(channel,guild_id='elsewhere'), 'k')):
+                with self.assertRaises(SystemExit):
+                    deployment.check_grok(bot, key, 'scope', 'parent', Mock(side_effect=[identity, room]))
+            adapter.Grok.assert_not_called()
+            dc = Mock(side_effect=[me,channel,me,channel])
+            deployment.check_grok(bot, 'k', 'scope', 'parent', dc)
+            adapter.Grok.return_value.verify.assert_called_once_with()
+            adapter.Grok.return_value.verify.side_effect = RuntimeError('private board failure')
+            with self.assertRaisesRegex(SystemExit, '^grok binding unavailable or unverified$'):
+                deployment.check_grok(bot, 'k', 'scope', 'parent', dc)
 
     def test_rejects_shared_pins(self):
         self.config.chmod(0o644)
