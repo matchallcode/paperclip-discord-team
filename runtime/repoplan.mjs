@@ -27,9 +27,11 @@ export async function repoPlan(opts){
   const exportName=six&&d.text.match(/命名导出\s+([a-zA-Z_]\w{0,79})\b/)?.[1]
   const required=[...new Set([...d.roles,...(six?known:pair)])]
   const target='GitHub '+repo+' · '+base+' · '+baseSha+'\n实现 '+source+'，测试 '+test
-  const policy='发起人确认开发后才可创建分支、分工编码、执行测试及双向审查。全部通过后推送分支并创建 PR。合并须发起人在 Discord 另行确认。'+(six?'六人验收要求四位评审分别提交用例，仅 OpenClaw 可隔离读取已发布的公开实现。':'')
+  const policy='发起人确认开发后才可创建分支、分工编码、执行测试及双向审查。文件测试与互审通过后推送分支并创建 PR。合并须发起人在 Discord 另行确认。'+(six?'PR 发布后进入六人验收，四位评审分别提交用例，仅 OpenClaw 可隔离读取已发布的公开实现。':'')
+  // The two authors' roles and publication order are enforced by repoexec.
+  // An immutable free-text job must not introduce a second approval sequence.
   const roster=team=>Object.entries(team.assignments).map(([r,task])=>
-    names[r]+'（'+(team.developer===r?'实现与审查测试':team.tester===r?'测试与审查实现':'需求与验收评审')+'） '+task
+    names[r]+'（'+(team.developer===r?'实现与审查测试':team.tester===r?'测试与审查实现':'需求与验收评审')+'） '+(six&&pair.includes(r)?(team.developer===r?source:test):task)
   ).join('\n')
   const build={
     lead,allowed,
@@ -41,6 +43,7 @@ export async function repoPlan(opts){
         '你是负责人，按需求自主邀请必要成员，优先精简团队。仅做规划，不贴源码。'+
         'developer 与 tester 请从 codex 和 antigravity 中各选一人，不得重复。其余成员仅参与需求和验收评审。'+
         '仅输出 JSON 对象，不要代码围栏。assignments 是成员标识到中文职责的映射，每人不超过40字，不用提及符号。'+
+        (six?'工作流由系统固定，职责只写实现、测试或各自验收维度，禁止在分工中指定发布、推送或合并时机。':'')+
         '可选 '+allowed.join(',')+'，必须含 '+required.join(',')+'。'+
         '格式 {"developer":"成员标识","tester":"另一成员标识","assignments":{"成员标识":"职责","另一成员标识":"职责"}}'
     },

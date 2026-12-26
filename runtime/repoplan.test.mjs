@@ -104,3 +104,11 @@ test('six-person acceptance requires an available team, public ESM files and a n
     assert.equal(d.plan,undefined)
   }
 })
+test('fixed author roles do not duplicate conflicting model-generated publication timing',async()=>{
+ const {opts,d,roster}=sixPerson()
+ roster.assignments.antigravity='验收通过后才能创建PR'
+ assert.equal(await repoPlan(opts),'consensus')
+ assert.doesNotMatch(d.plan.proposal,/验收通过后才能创建PR/)
+ assert.match(d.plan.proposal,/文件测试与互审通过后推送分支并创建 PR/)
+ assert.match(d.plan.proposal,/PR 发布后进入六人验收/)
+})
