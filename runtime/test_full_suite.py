@@ -176,3 +176,58 @@ fs.writeFileSync('input','test')
             with self.assertRaisesRegex(suite.SuiteFailure,code):
                 suite.verify(self.source,cmd,changed=['README.md',extra])
         self.assertFalse((self.source/'marker').exists())
+
+    @patch('full_suite._run')
+    @patch('full_suite._environment',return_value={})
+    def test_site_scope_prepares_offline_tools_and_requires_site_tests(self,env,run):
+        cmd=[['team-scope','ci_select']]
+        paths=['apps/demo-site/package-lock.json','apps/demo-site/fix.mjs']
+        run.return_value={'unittest':[2]}
+        with self.assertRaisesRegex(Stop,'missing_scope_tests'):
+            suite.verify(self.source,cmd,changed=paths)
+        self.assertIn('npm',env.call_args.kwargs['tools'])
+        self.assertTrue(env.call_args.kwargs['cache'])
+        run.return_value={'node':[1],'unittest':[2]}
+        self.assertTrue(suite.verify(self.source,cmd,changed=paths)['ok'])
+        self.assertIn(paths[0],run.call_args.args[1][-1])
+
+    @patch('team_scope.astro_site')
+    @patch('team_scope.tests')
+    @patch('team_scope.runpy.run_path')
+    def test_site_selector_accepts_exact_single_app_only(self,load,checks,site):
+        import team_scope
+        paths=['apps/demo-site/entry.mjs']
+        selected={'astro_apps':['demo-site']}
+        flags={'demo_site':True}
+        load.return_value=dict(ASTRO_APPS=('demo-site','editor'), CI_ONLY_FILES=(), METADATA_FILES=(),
+                               select_checks=lambda p:selected, select_extra_checks=lambda p:flags)
+        team_scope.monorepo(paths)
+        site.assert_called_once_with('demo-site')
+        checks.assert_called_once_with('scripts','test_ci_*.py')
+        for change,other in [({'astro_apps':['demo-site','editor']},{}),
+                             ({'astro_apps':['missing']},{}),
+                             ({'python_services':['service']},{}),
+                             ({},{'additional':True}),
+                             ({'astro_apps':['../elsewhere']},{})]:
+            with patch.dict(selected,change),patch.dict(flags,other),self.assertRaises(SystemExit):
+                team_scope.monorepo(paths)
+        with self.assertRaises(SystemExit):
+            team_scope.monorepo(paths+['apps/other/source.js'])
+        self.assertEqual(site.call_count,1)
+
+    @patch('team_scope.subprocess.run')
+    @patch('team_scope.Path.read_text')
+    @patch('team_scope.Path.is_file')
+    def test_site_runs_frozen_install_check_test_and_build(self,exists,read,run):
+        import team_scope
+        exists.return_value=False
+        with self.assertRaises(SystemExit):
+            team_scope.astro_site('demo-site')
+        exists.return_value=True
+        read.return_value='{"scripts":{"check":"a","test":"b","build":"c"},"dependencies":{"astro":"1"}}'
+        team_scope.astro_site('demo-site')
+        self.assertEqual([call.args[0] for call in run.call_args_list],
+                         [['npm','ci','--offline','--ignore-scripts','--no-audit','--no-fund'],
+                          ['npm','run','check'],['npm','test'],['npm','run','build']])
+        self.assertTrue(all(call.kwargs['check'] and call.kwargs['cwd']==Path('apps/demo-site')
+                            for call in run.call_args_list))
