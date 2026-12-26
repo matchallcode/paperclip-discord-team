@@ -177,7 +177,26 @@ def _safe_local(line):
         return False
 
 
-def snapshot(cwd,number=None,budget=_BUDGET):
+def contextual_parts(items,blocks,budget):
+    # Keep a file's context with every continuation of its patch.
+    by_id={}
+    for block in blocks[1:]:
+        label=re.match(r'F([1-9][0-9]*)\b',block)
+        check(label and len(block)<=12000,'github_context_invalid')
+        by_id.setdefault(int(label[1]),[]).append(block)
+    parts=[]
+    for i,item in enumerate(items,1):
+        context='\n'.join(by_id.get(i,[]))
+        check(len(context)<=12000,'github_context_size')
+        _,pieces=_pack([item],budget-len(context)-80)
+        for piece in pieces:
+            unit=piece.replace('--- F1 ',f'--- F{i} ',1)+'\n'+context+'\n'
+            if not parts or len(parts[-1])+len(unit)>budget:parts.append(unit)
+            else:parts[-1]+=unit
+    return parts
+
+
+def snapshot(cwd,number=None,budget=_BUDGET,*,context=False):
     try:
         repo=_origin(cwd)
         prefix='repos/'+repo
@@ -220,6 +239,12 @@ def snapshot(cwd,number=None,budget=_BUDGET):
                 f'{source} · 文件 {count} · 文本 {kinds["text"]} · 非文本 {kinds["binary"]} · '
                 f'仅元数据 {kinds["metadata"]} · 受保护 {kinds["protected"]} · 脱敏行 {sum(x["redacted"] for x in manifest)}\n'
                 f'新增 {sum(x["additions"] for x in manifest)} · 删除 {sum(x["deletions"] for x in manifest)}')
+        if context:
+            from review_context import collect
+            blocks=collect(cwd,repo,number,base,head,items)
+            check(blocks and len(blocks[0])<=1800,'github_context_manifest')
+            header+='\n'+blocks[0]
+            parts=contextual_parts(items,blocks,budget)
         result=Snapshot(cwd,repo,number,identity,header,parts,manifest)
         result.validate()
         return result

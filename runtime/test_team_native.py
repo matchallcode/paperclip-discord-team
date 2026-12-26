@@ -94,3 +94,55 @@ class TeamNative(TestCase):
         with self.assertRaisesRegex(Stop,'author_tool_denied'):
             client.turn('gemini-4-neon-xhigh','prompt',read_only=True)
         self.assertEqual(json.loads(proc.stdin.getvalue().splitlines()[2])['params']['modeId'],'plan')
+
+    def test_lost_first_reply_reuses_id_and_handoff_for_both_authors(self):
+        for role, client, choice, sid in [('codex',native.codex_native,CX,FIRST),
+                                          ('antigravity',native.agy_native,AG,SECOND)]:
+            def first(cwd,prompt,choice,session,event,**opts):
+                self.assertIsNone(session)
+                opts['on_created'](sid)
+                self.assertEqual(native.sessions(self.folder)[role],sid)
+                self.assertTrue((self.root/'handoffs'/self.folder.name/(role+'-resume.command')).exists())
+                raise RuntimeError('lost')
+            with patch.object(client,'run',side_effect=first):
+                with self.assertRaisesRegex(Stop,role+'_native_failed'):
+                    native.ask(role,'private',choice,self.folder)
+            text='{} '*12000
+            with patch.object(client,'run',return_value=(sid,text)) as retry:
+                self.assertEqual(native.ask(role,'private',choice,self.folder),text)
+                self.assertEqual(retry.call_args.args[3],sid)
+                self.assertNotIn('on_created',retry.call_args.kwargs)
+
+    def test_invalid_reply_does_not_orphan_author_or_expose_answer(self):
+        with patch.object(native.codex_native,'run',return_value=(FIRST,'x'*(1024*1024+1))):
+            with self.assertRaisesRegex(Stop,'codex_invalid_response'):
+                native.ask('codex','q',CX,self.folder)
+        self.assertEqual(native.sessions(self.folder),{'codex':FIRST})
+        self.assertLess((self.folder/'native'/'codex'/'session.json').stat().st_size,4096)
+
+    def test_server_pins_validated_id_before_first_prompt(self):
+        info=dict(thread={'id':FIRST},cwd=str(self.root),approvalPolicy='never',
+                  approvalsReviewer='user',model=CX['model'],sandbox=dict(type='readOnly',networkAccess=False))
+        proc=fake([dict(id=1,result={}),dict(id=2,result=info)])
+        def pin(sid):
+            self.assertEqual(sid,FIRST)
+            self.assertNotIn(b'turn/start',proc.stdin.getvalue())
+            raise Stop('interrupted')
+        with self.assertRaisesRegex(Stop,'interrupted'):
+            native.codex_native._server(proc,self.root,'prompt',CX['model'],CX['effort'],
+                                        None,native._deny,None,read_only=True,on_created=pin)
+        self.assertNotIn(b'turn/start',proc.stdin.getvalue())
+
+    def test_acp_pins_after_model_set_before_prompt(self):
+        proc=fake([dict(id=1,result=dict(protocolVersion=1)),
+                   dict(id=2,result=dict(sessionId=SECOND,modes=dict(availableModes=[dict(id='plan')]),
+                                        models=dict(availableModels=[dict(modelId='gemini-4-neon-xhigh')]))),
+                   dict(id=3,result={}),dict(id=4,result={})])
+        client=native.agy_native._ACP(proc,self.root,None,native._deny,None)
+        def pin(sid):
+            self.assertEqual(sid,SECOND)
+            self.assertIn(b'session/set_model',proc.stdin.getvalue())
+            raise Stop('interrupted')
+        with self.assertRaisesRegex(Stop,'interrupted'):
+            client.turn('gemini-4-neon-xhigh','prompt',read_only=True,on_created=pin)
+        self.assertNotIn(b'session/prompt',proc.stdin.getvalue())

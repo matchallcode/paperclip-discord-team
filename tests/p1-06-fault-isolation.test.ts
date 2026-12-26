@@ -738,7 +738,7 @@ describe("P1-06: Gateway Async Callback Isolation & Single-Bot Startup/Runtime F
       expect(discord.getBotStatus("antigravity").state).toBe("online");
       expect(createdSessions.sort()).toEqual(["antigravity", "paperclip"]);
 
-      // Paperclip Bot posted alert to Discord parent channel!
+      // Credential failures notify immediately, transient failures wait for recovery.
       const parentAlerts = restState.messagesByChannel.get(TEST_IDS.parentChannelId) ?? [];
       expect(
         parentAlerts.some(
@@ -747,7 +747,7 @@ describe("P1-06: Gateway Async Callback Isolation & Single-Bot Startup/Runtime F
             m.content.includes("Bot `codex` 已断线") &&
             m.content.includes("禁止其他 Bot 冒名代发")
         )
-      ).toBe(true);
+      ).toBe(failureCase.expectedState === "attention");
 
       // Antigravity + Paperclip keep serving normally while Codex stays queued without impersonation!
       const task = await coordinator.handleInteraction({
@@ -996,7 +996,7 @@ describe("P1-06: Gateway Async Callback Isolation & Single-Bot Startup/Runtime F
         )
       ).toBe(true);
       expect(
-        threadMsgs.some(
+        (restState.messagesByChannel.get(TEST_IDS.parentChannelId) ?? []).some(
           (m) =>
             m.authorId === TEST_IDS.bots.paperclip.userId &&
             m.content.includes("Bot `codex` 已断线")

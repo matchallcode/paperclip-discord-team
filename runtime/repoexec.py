@@ -195,6 +195,7 @@ def publish(state,required,workflow):
     except (Stop,subprocess.TimeoutExpired,OSError,ValueError,TypeError,KeyError):
         pass
     return dict(ok=True,branch=request['branch'],number=pr['number'],url=pr['url'],head=pr['head'],
+                **({'commits':pr['commits']} if 'commits' in pr else {}),
                 tests=state['tests'],reviews=state['reviews'],digest=state['digest'],hashes=request['hashes'],
                 ciSummary='以上为文件级隔离测试。'+label+' · '+status+'。合并前将再次核验。')
 

@@ -51,6 +51,43 @@ def _context(body, proposal):
     return {'excerpts': [body[start:start+4000] for start in sorted(offsets)]}
 
 
+def _focused(inputs):
+    """Shorten the generated index for an existing-file writer, after cache lookup."""
+    context = inputs.get('context')
+    if not (isinstance(context, str) and context.startswith('Read-only Git index.') and len(context)>5000):
+        return inputs
+    paths = [name for owned in inputs['assignments'].values() for name in owned]
+    lines = context.splitlines(keepends=True)
+    selected = set(range(min(18, len(lines))))
+    for i, line in enumerate(lines):
+        if any(path in line for path in paths):
+            selected.add(i)
+            for j in range(i+1, min(i+5, len(lines))):
+                if not lines[j].startswith(' '):
+                    break
+                selected.add(j)
+    index = ''.join(lines[i] for i in sorted(selected))
+    batch = dict(inputs['batch'])
+    query = inputs['proposal']+' '+inputs.get('repair','')
+    for path in paths:
+        query = query.replace(path, '')
+    terms = set(re.findall('[a-z]{4,}', query.lower()))
+    for name, body in batch.items():
+        if not (isinstance(body, str) and len(body)>5000 and
+                re.search(r'(^|[./_-])(test|tests|spec)[./_-]', name.lower())):
+            continue
+        # Keep imports, framework helpers, and the most relevant existing test.
+        parts = body.splitlines(keepends=True)
+        def score(line):
+            return len(terms.intersection(re.findall('[a-z]{4,}', line.lower())))
+        best = max(range(len(parts)), key=lambda i:score(parts[i]))
+        if not score(parts[best]):
+            continue
+        start = sum(map(len,parts[:best]))
+        batch[name] = {'excerpts':[body[:1550], body[max(0,start-950):start+950]]}
+    return dict(inputs, context=index, batch=batch)
+
+
 def _unique(pairs):
     check(len(dict(pairs)) == len(pairs), 'duplicate_edit')
     return dict(pairs)
@@ -80,7 +117,7 @@ def _patch(original, value):
     return public_text(result, 200000)
 
 
-def _decode(answer, current, partial=False):
+def _decode(answer, current, partial=False, *, anchored=()):
     raw = re.sub(r'^\s*```(?:json)?\s*\n(.*?)\n```\s*$', r'\1', answer, flags=re.S|re.I)
     try:
         edits = json.loads(raw, object_pairs_hook=_unique)
@@ -88,6 +125,7 @@ def _decode(answer, current, partial=False):
         raise Stop('invalid_author_json') from None
     check(type(edits) is dict and edits.keys() <= current.keys() and
           (partial or edits.keys() == current.keys()), 'wrong_assignment')
+    check(all(isinstance(edits[n],list) for n in anchored if n in edits),'full_rewrite_of_excerpt')
     return {name: _patch(current[name], value) for name,value in edits.items()}
 
 
@@ -172,12 +210,23 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
 
     def request(role, instruction, validate, **data):
         inputs = dict(brief, **data)
-        payload = json.dumps(inputs, ensure_ascii=False)
         key = _key([role,turn,instruction,inputs])
         path = phase/(role+'-'+key+'.json')
         answer = _load(path)
         if answer is not None:
             return validate(answer)
+        if 'batch' in data and all(v is not None for v in data['batch'].values()):
+            instruction += (' Prefer compact old/new edits over repeating unchanged code. '
+                            'Use short unique anchors. Do not run tools or write a plan. '
+                            'If interrupted, finish only this outstanding batch using the current input. ')
+            if role == 'antigravity':
+                inputs = _focused(inputs)
+                if inputs['batch'] != data['batch']:
+                    instruction += ' For excerpts output ONLY exact old/new edit arrays. '
+                    check_edits = [n for n,v in inputs['batch'].items() if isinstance(v,dict)]
+                    decode_batch = validate
+                    validate = lambda answer: decode_batch(answer, anchored=check_edits)
+        payload = json.dumps(inputs, ensure_ascii=False)
         choice = (models or {}).get(role)
         for attempt in range(2):
             prompt = POLICY + instruction + '\n' + payload
@@ -190,9 +239,15 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
                 result = validate(answer)
                 break
             except Stop as exc:
-                if attempt or 'batch' not in data:
+                if attempt:
                     raise
-                instruction += ' Previous output was rejected: '+str(exc)+'. Fix this and retry. '
+                if 'batch' in data:
+                    instruction += (' Previous output was rejected: '+str(exc)+
+                                    '. Retry with minimal exact old/new replacements for existing files. ')
+                elif str(exc) == 'invalid_review':
+                    instruction += ' Incorrect review format. Return PASS or FIX plus the reason on one line. '
+                else:
+                    raise
         _save(path,answer)
         return result
 
@@ -232,8 +287,8 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
                 if sum(len(t or '') for t in batch.values()) > 5000:
                     break
             view = {n: _context(v, proposal+' '+(repair or '')) for n, v in batch.items()}
-            def decode(answer):
-                values=_decode(answer,batch,partial=repair is not None)
+            def decode(answer, *, anchored=()):
+                values=_decode(answer,batch,partial=repair is not None,anchored=anchored)
                 if repair is None:
                     check(all(v != original[n] for n, v in values.items()), 'unchanged_target')
                 return values

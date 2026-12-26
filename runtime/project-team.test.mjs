@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
+function fixture(t,{automatic=false,github=true,native=false,repair=false,miss,verdict,reject,supplement,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -24,6 +24,11 @@ function fixture(t,{github=true,native=false,repair=false,miss,verdict,reject,su
  }
  register('original')
  const h=harness({projectFile})
+ if(automatic){
+  h.runtime.teamProjectFile=join(dir,'profiles')
+  writeFileSync(h.runtime.teamProjectFile,JSON.stringify({demo:{repo:'owner/demo',commands:[['pnpm','verify']],autonomy:'until-merge'}}),{mode:0o600})
+  h.runtime.checkCI=async()=>({status:'passed',summary:'verified'})
+ }
  const {db,id,bots,owner,tick,row,cards}=h
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true})})
  bots.dot2={role:'dot2',botUserId:id(),enabled:true}
@@ -398,4 +403,21 @@ for(const revoked of [true,false])test('supplement requires separate owner reque
   assert.match(f.data(m).moduleReview.supplement.vetoes.claw,/^FIX/)
   assert.equal(f.sequence().at(-1),'deliver')
  }
+})
+
+test('project policy uses one thread across owner requests and stops at new merge cards',async t=>{
+ const h=fixture(t,{automatic:true})
+ const first=await h.send(task+' 六人协作')
+ assert.equal(h.data(first).merge?.status,'pending',JSON.stringify(h.sent.map(x=>x.content).slice(-3)))
+ assert.equal(h.cards(first).length,1)
+ assert.ok(h.sent.some(x=>x.content.includes('交付报告')))
+ const busy=await h.send(task)
+ assert.ok(!h.row(busy))
+ await h.click(first,0,1)
+ const next=await h.send(task+' 六人协作')
+ assert.equal(h.row(next).thread,first)
+ assert.match(h.data(next).projectContext,/PR #9/)
+ assert.equal(h.data(next).merge?.status,'pending')
+ assert.notEqual(h.data(next).merge.nonce,h.data(first).merge.nonce)
+ assert.ok(!h.sequence().includes('integrate'))
 })

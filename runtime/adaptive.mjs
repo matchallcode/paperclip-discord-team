@@ -54,6 +54,7 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
     tasks:[],posts:{},ballots:[],calls:{},proposals:[],skipped:[],invalidRetries:0
   }
   const multi=build&&d.repo?.multi===true
+  const automatic=multi&&d.autonomy?.enabled===true
   const labels=rs=>rs.map(r=>tags[r]).join('、')
   const now=()=>Date.now()
   const expired=()=>now()-a.startedAt>=MAX_MS
@@ -199,6 +200,24 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
     if(expired())return pause('timeout','已达到 45 分钟时间预算。')
     if(results.some(x=>x.status==='rejected'))throw Error('adaptive_delivery')
     const failed=jobs.filter(j=>d.fail[j.key]||!d.sent[j.key])
+    // Reuse the frozen prompt and session for a missing answer. A retry may
+    // only look up an existing Paperclip issue, never create a second one.
+    if(automatic&&failed.length&&failed.every(j=>
+      !d.sent[j.key]&&!d.answers[j.key]&&!d.pendingParts?.[j.key+':0']&&
+      /(?:^|_)(?:timeout|unavailable|no_answer|no_shared_answer|pending|http_5\d\d|http_429)$/i.test(d.fail[j.key])&&
+      (a.retries?.[j.key]?.length??0)<2
+    )){
+      a.retries??={}
+      a.recoverOnly??=[]
+      for(const j of failed){
+        (a.retries[j.key]??=[]).push({at:now(),error:d.fail[j.key]})
+        const sid=session(j.key)
+        if(['muse','dot','dot2'].includes(j.role)&&!a.recoverOnly.includes(sid))a.recoverOnly.push(sid)
+        delete d.fail[j.key]
+      }
+      save()
+      continue
+    }
     if(failed.length)return pause('missing_answer',labels(failed.map(j=>j.role))+' 未返回可核验的回答。')
     if(build&&jobs.some(j=>/【阻塞】/.test(d.answers[j.key])))return pause('blocked','成员报告了阻塞。')
     if(build&&a.phase==='open'&&!a.team){
@@ -230,7 +249,7 @@ export async function discuss({d,invoke,post,save,stopped,history='',names,sessi
       if(a.participants.every(r=>current.get(r)==='yes')&&a.tasks.every(t=>t.status==='answered')){
         if(build){
           build.complete(a)
-          return finish('consensus','unanimous','✅ 提案 P'+a.version+' 全员同意（'+a.participants.length+' 票）。等待发起人确认，尚未开发。')
+          return finish('consensus','unanimous','✅ 提案 P'+a.version+' 全员同意（'+a.participants.length+' 票）。'+(automatic?'正在核对预授权和项目范围。':'等待发起人确认，尚未开发。'))
         }
         return finish('consensus','unanimous','✅ 提案 P'+a.version+' 获得 '+a.participants.length+'/'+a.participants.length+' 票同意。所有已派发的文字任务均已答复，讨论结束。')
       }

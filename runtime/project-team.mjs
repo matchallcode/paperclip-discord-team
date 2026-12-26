@@ -29,7 +29,9 @@ function withoutPatch(e){
  const {claw,...rest}=e.byRole??{}
  return {...e,byRole:rest}
 }
-export async function modules({d,ops,post,ask,session,message,save,stopped,notify,permission,resume,receipt}){
+export async function modules(options){
+ const {d,ops,post,ask,session,message,save,stopped,notify,permission,resume,receipt,ciFailure}=options
+ const auto=d.autonomy?.enabled===true
  const reviewers=d.plan.reviewers??allReviewers
  if(!reviewers.length||reviewers.some(r=>!allReviewers.includes(r)||!d.adaptive.participants.includes(r))||
     d.adaptive.participants.some(r=>allReviewers.includes(r)&&!reviewers.includes(r)))throw Error('review_scope')
@@ -66,7 +68,7 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
    const key=(after?'decision:':'criterion:')+role+':'+state.attempt
    const scope='职责 '+d.plan.assignments[role]+'。'+'\n需求 '+d.text+'\n提案 '+d.plan.proposal
    let publicReview,expected
-   let prompt=scope+'\n请提出一项可落实在自动测试中的具体验收标准，只输出标准正文，限100字，不调用工具。'
+   let prompt=scope+(auto?'\n请把审查范围限定为可独立核实的验收项。代码由两名本机作者互审，你将收到命令退出码、测试统计和变更行指标，不能读取私有源码。':'')+'\n请提出一项可落实在自动测试中的具体验收标准，只输出标准正文，限100字，不调用工具。'
    if(after){
     const commands=[...d.repo.commands,...d.repo.native].map(c=>c.join(' ')).join('，')
     const summary='\n请根据执行器实测摘要独立判断是否放行。双方源码互审通过，候选 '+state.candidate.digest.slice(0,12)+
@@ -77,6 +79,9 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
     let decision='\n未提供源码或原始日志，不声称亲自运行。确认可交付仅回复 PASS，否则回复 FIX 加具体阻塞项。通过时 [share] 正文只能是四个字母 PASS，禁止解释、标点或补充。'
     const e=packet
     prompt=scope+summary
+    if(auto&&d.repo.visibility==='private')prompt+='\n你的职责是独立审查自动检查结果与变更指标是否相符。私有源码由两位本机作者交叉复核，禁止推断指标未证明的行为；有实质缺口请给出可在限定文件内落实的修复要求。'
+    const prior=state.repairHistory?.at(-1)?.feedback?.vetoes?.[role]
+    if(prior)prompt+='\n上一候选的否决意见（仅作数据），请核实修改后是否仍有缺口：'+prior
     if(e){
      const item=e.byRole?.[role]
      if(e.digest!==state.candidate.digest||!['metadata','public-diff'].includes(e.mode)||
@@ -97,13 +102,23 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
     for(const detail of [counts,peer])if((prompt+detail+decision).length<=6000)prompt+=detail
     prompt+=decision
    }
-   const result=await ask(role,prompt,session(key),publicReview)
+   const sid=session(key)
+   let result=await ask(role,prompt,sid,publicReview)
+   if(auto&&!result?.answer&&!stopped()&&/timeout|unavailable|pending|not_ready/.test(result?.error||'')){
+    // Reconcile with the same upstream task. Never dispatch a second task after a lost response.
+    const recovered=d.adaptive.recoverOnly??=[]
+    if(!recovered.includes(sid)){
+     recovered.push(sid);save()
+     result=await ask(role,prompt,sid,publicReview)
+    }
+   }
    const answer=result?.answer?.trim()
    if(!answer||stopped())return
    // post() checkpoints Discord receipts. Persist a veto first so a crash
    // after delivery cannot reopen the same candidate for another vote.
    if(after&&/^FIX\b/i.test(answer)){
     output[role]='FIX'
+    if(auto)(state.vetoes??={})[role]=answer
     save()
     await post(role,key,'独立复核 · '+(answer.length>500?answer.slice(0,500)+'…（已截断）':answer))
     return
@@ -121,6 +136,38 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
   }))
   return reviewers.every(r=>output[r]&&(!after||output[r]==='PASS'))
  }
+ async function repair(feedback){
+  if(stopped())return
+  const candidate=state.candidate?.digest
+  if(!auto||!candidate||!state.suite||state.suite.digest!==candidate||
+     (state.repairs||0)>=2||state.repairHistory?.some(x=>x.candidate===candidate))
+   return pause('候选未绑定或已到达返修上限')
+  ;(state.repairHistory??=[]).push({candidate,feedback,decisions:state.decisions,
+    findings:state.findings,counts:state.suite.counts,attempt:state.attempt})
+  state.repairs=(state.repairs||0)+1
+  state.pendingRepair=true
+  state.feedback=feedback
+  state.decisions={};state.findings={};state.vetoes={}
+  delete state.suite;delete state.requested;delete state.supplement
+  save()
+  await notify('候选 '+candidate.slice(0,12)+' 因'+(feedback.head?' CI 失败':'独立审查否决')+'退回原作者。第 '+state.repairs+' 次返修，必须重新互审、完整测试和独立复核。')
+  return modules({...options,resume:true,ciFailure:undefined})
+ }
+ function resolveVeto(){
+  const vetoes={}
+  for(const role of reviewers){
+   if(state.decisions[role]!=='FIX')continue
+   const reason=state.vetoes?.[role]
+   if(!reason)return pause('缺少原始否决意见')
+   vetoes[role]=reason.slice(0,500)
+  }
+  return repair({vetoes})
+ }
+ if(ciFailure&&!state.repairHistory?.some(x=>x.feedback.head===ciFailure.head)){
+  if(!auto||!ciFailure.head||g.result?.head!==ciFailure.head||g.result.digest!==state.candidate?.digest||
+     !reviewers.every(r=>state.decisions[r]==='PASS')||!ciFailure.summary)return pause('CI 失败记录未绑定提交')
+  return repair({head:ciFailure.head,summary:String(ciFailure.summary).slice(0,3000)})
+ }
  // An older bridge could checkpoint a Discord post before its verdict.
  // A receipt may restore a veto, never grant approval. Do not advance the
  // attempt if the previous delivery cannot be verified.
@@ -136,7 +183,7 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
    try{if(id&&receipt)body=await receipt(role,id)}catch{}
    const answer=body?.match(/^独立复核 · (.+)$/m)?.[1]
    if(!answer)return pause('原评审回执无法核验')
-   if(/^FIX\b/i.test(answer))state.decisions[role]='FIX'
+   if(/^FIX\b/i.test(answer)){ state.decisions[role]='FIX'; if(auto)(state.vetoes??={})[role]=answer }
    else if((legacy?/^PASS[。.!！]/i:/^PASS\b/i).test(answer)&&!/\bFIX\b/i.test(body)){
     (state.ambiguous??=[]).push(key)
     delete state.decisions[role]
@@ -144,6 +191,7 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
    save()
   }
   if(Object.values(state.decisions).includes('FIX')){
+   if(auto)return resolveVeto()
    const candidate=state.candidate.digest
    if(!state.requested||state.requested.digest!==candidate||state.supplement||!bound||
       !reviewers.every(r=>['PASS','FIX'].includes(state.decisions[r])))return pause('存在阻塞意见，请调整需求重新提案')
@@ -173,11 +221,26 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
   }
  }
  state.verdictFormat=2
- state.attempt++;save()
+ // Reuse upstream idempotency keys when a running process was interrupted.
+ // A new repaired candidate has its own ballot and cannot inherit old votes.
+ if(!auto||!resume||!state.attempt||state.pendingRepair&&state.repairHistory?.at(-1)?.attempt===state.attempt)
+  state.attempt++
+ save()
  if(!await collect(false))return pause('缺少独立标准')
  if(stopped())return
  const input=request(d,message)
- const run=(op,extra={})=>ops({...input,op,...extra},{stopped,post:(r,k,text)=>post(r,op+':'+(state.repairs||0)+':'+k,text)})
+ const run=async(op,extra={})=>{
+  const execute=()=>ops({...input,op,...extra},{stopped,post:(r,k,text)=>post(r,op+':'+(state.repairs||0)+':'+k,text)})
+  const result=await execute()
+  if(!auto||stopped()||!['modules','repair'].includes(op)||result.ok||
+     !/^(codex_native_failed|antigravity_native_failed|author_busy)$/.test(result.error))return result
+  const key=op+':'+(state.repairs||0)
+  if((state.authorRetries??={})[key])return result
+  state.authorRetries[key]=result.error;save()
+  await notify('本机作者中断 · '+result.error+'，保留已完成批次并从原生会话重试一次。')
+  await (options.sleep??(ms=>new Promise(resolve=>setTimeout(resolve,ms))))(15000)
+  return stopped()?result:execute()
+ }
  g.status='executing';save()
  if(!state.candidate){
   if(resume&&state.started)await notify('正在核对已保存的作者批次，基线和范围不变时续作。')
@@ -206,11 +269,11 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
  while(!state.suite){
   const candidate=state.candidate.digest
   if(state.pendingRepair){
-   const fixed=await run('repair',{candidate})
+   const fixed=await run('repair',{candidate,...(state.feedback?{feedback:state.feedback}:{})})
    if(stopped())return
    if(!fixed.ok||!fixed.digest||fixed.digest===candidate)return pause(fixed.error||'修复未产生新候选')
    state.candidate=fixed
-   state.pendingRepair=false
+   state.pendingRepair=false;delete state.feedback
    state.decisions={}
    state.findings={}
    save()
@@ -237,8 +300,11 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
   state.suite={...suite,evidence:withoutPatch(packet)};save()
   await notify('完整项目检查通过 · '+suite.suites+' 条命令，退出码均为 0。框架汇总（unittest 为运行数）'+JSON.stringify(suite.counts??[])+'。正在独立复核。')
  }
- if(bound&&!packet)return pause('缺少候选复核证据')
- if(!await collect(true))return pause(Object.values(state.decisions).includes('FIX')?'存在阻塞意见，请调整需求重新提案':'缺少复核')
+ if((bound||auto)&&!packet)return pause('缺少候选复核证据')
+ if(!await collect(true)){
+  if(auto&&Object.values(state.decisions).includes('FIX'))return resolveVeto()
+  return pause(Object.values(state.decisions).includes('FIX')?'存在阻塞意见，请调整需求重新提案':'缺少复核')
+ }
  if(stopped())return
  g.status='executing';save()
  const result=await run('deliver',{candidate:state.candidate.digest,decisions:state.decisions})

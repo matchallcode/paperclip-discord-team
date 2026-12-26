@@ -63,7 +63,7 @@ function tests(r){
  const rows=['检查命令通过 '+(Number.isSafeInteger(suite.suites)?suite.suites:'已确认')+' · 分项可能重叠']
  if(Array.isArray(suite.counts))for(const [i,c] of suite.counts.entries()){
   const parts=[]
-  for(const [key,name] of [['vitest','Vitest 通过'],['node','Node 通过'],['node_fail','失败'],['node_skipped','跳过'],['unittest','unittest 运行']]){
+  for(const [key,name] of [['vitest','Vitest 通过'],['node','Node 通过'],['node_fail','失败'],['node_skipped','跳过'],['unittest','unittest 运行'],['changed_tests_passed','改动测试模块通过']]){
    const counts=c?.[key]
    if(Array.isArray(counts)&&counts.length&&counts.every(n=>Number.isSafeInteger(n)&&n>=0))
     parts.push(name+' '+counts.join('+'))
@@ -107,10 +107,11 @@ export function dashboard({db,text,owner,thread,parent}){
  if(!action)return null
  if(![owner,thread,parent].every(snowflake))return null
  const root=thread===parent
- const sql=`SELECT message, thread, state, payload FROM team_discussion
-   WHERE json_valid(payload) AND json_extract(payload,'$.initiator')=?
+ const sql=`SELECT message, thread, state, payload, at, rowid AS seq,
+   row_number() over(partition by thread order by at desc,rowid desc) as pos
+   FROM team_discussion WHERE json_valid(payload) AND json_extract(payload,'$.initiator')=?
    AND json_extract(payload,'$.parent')=? AND thread IS NOT NULL`
- const rows=root?db.prepare(sql+' ORDER BY at DESC,rowid DESC LIMIT 8').all(owner,parent)
+ const rows=root?db.prepare('SELECT * FROM ('+sql+') WHERE pos=1 ORDER BY at DESC,seq DESC LIMIT 8').all(owner,parent)
   :db.prepare(sql+' AND thread=? ORDER BY at DESC,rowid DESC LIMIT 1').all(owner,parent,thread)
  const lines=['**任务面板 · 系统摘要**']
  if(!rows.length)lines.push('暂无你的任务记录')
@@ -140,3 +141,4 @@ export function dashboard({db,text,owner,thread,parent}){
  }
  return output
 }
+export {progress,tests,handoff,diff}

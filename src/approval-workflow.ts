@@ -1,3 +1,4 @@
+import { DiscordApiError } from "./discord-client.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { findBotByAgentId, isBotEnabled, isSafeAlias } from "./config.js";
 import { PaperclipApiError } from "./paperclip-client.js";
@@ -4149,29 +4150,70 @@ export class ApprovalWorkflow implements ApprovalWorkflowContract {
       nowIso: this.ctx.nowIso()
     });
 
-    if (role !== "paperclip" && this.ctx.discord.getBotStatus("paperclip").state === "online") {
-      const stateSuffix = nextState === "attention" ? "（状态：attention，需人工核查凭据或配置）" : "";
-      const alertText = `[系统摘要] 告警：Bot \`${role}\` 已断线（${redactText(reason).text}）${stateSuffix}。其待发评论已保留在独立队列中，恢复后将由原身份补发，禁止其他 Bot 冒名代发。`;
-      const activeThreads = this.ctx.store
-        .listThreadBindings()
-        .filter(
-          (b) =>
-            b.status === "active" ||
-            b.status === "awaiting_approval" ||
-            b.status === "paused"
-        );
-      if (activeThreads.length > 0) {
-        for (const b of activeThreads) {
-          await this.ctx.sendSafePaperclipAlert(b.threadId, alertText);
+    if (role === "paperclip") return;
+    const attention = nextState === "attention";
+    if (this.outages.get(role)?.attention !== attention) {
+      this.outages.set(role, { since: this.ctx.nowMs(), attention, notified: false });
+    }
+    if (attention) await this.flushDisconnectAlerts();
+  }
+
+  // The existing gateway poll owns delivery. No extra timers or per-thread fan-out.
+  private readonly outages = new Map<BotRole, { since: number; attention: boolean; notified: boolean }>();
+  private readonly sending = new Set<string>();
+  private readonly retryAt = new Map<string, number>();
+
+  async flushDisconnectAlerts(): Promise<void> {
+    const { discord, store, config } = this.ctx;
+    if (discord.getBotStatus("paperclip").state !== "online") return;
+    const now = this.ctx.nowMs();
+    const groups = new Map<string, BotRole[]>();
+    for (const [role, outage] of this.outages) {
+      if (outage.notified || discord.getBotStatus(role).state === "online") continue;
+      if (!outage.attention && now - outage.since < 60_000) continue;
+      const key = outage.attention ? "attention:" + role : "gateway";
+      groups.set(key, [...(groups.get(key) ?? []), role]);
+    }
+    for (const [key, roles] of groups) {
+      if (this.sending.has(key) || now < (this.retryAt.get(key) ?? 0) ||
+          now - store.lastDisconnectNotice(key) < 30 * 60_000) continue;
+      const active = roles.filter(role => {
+        const outage = this.outages.get(role);
+        return outage && !outage.notified && discord.getBotStatus(role).state !== "online" &&
+          (outage.attention ? key === "attention:" + role : key === "gateway" && now - outage.since >= 60_000);
+      });
+      if (!active.length) continue;
+      const pending = active.map(role => this.outages.get(role)!);
+      const status = key === "gateway" ? "持续至少 60 秒，正在自动重连" : "状态：attention，需人工核查凭据或配置";
+      const content = "[系统摘要] 告警：" + active.map(r => "Bot `" + r + "` 已断线").join("、") +
+        "（" + status + "）。待发评论已保留，恢复后由原身份补发，禁止其他 Bot 冒名代发。";
+      this.sending.add(key);
+      try {
+        let outcome = "sent";
+        try {
+          await discord.postMessage("paperclip", config.discord.parentChannelId, { content });
+        } catch (error) {
+          if (!(error instanceof DiscordApiError && error.kind === "ambiguous")) {
+            this.retryAt.set(key, this.ctx.nowMs() + 60_000);
+            continue;
+          }
+          // A lost receipt can still mean Discord delivered the alert.
+          outcome = "delivery_unknown";
         }
-      } else {
-        await this.ctx.sendSafePaperclipAlert(this.ctx.config.discord.parentChannelId, alertText);
+        for (const outage of pending) outage.notified = true;
+        this.retryAt.delete(key);
+        store.appendAuditLog({ action: "disconnect_notice", actorType: "system", actorId: key,
+          outcome, detail: { roles: active }, nowIso: this.ctx.nowIso() });
+      } finally {
+        this.sending.delete(key);
       }
     }
   }
 
   async handleBotReconnect(role: BotRole): Promise<BotReconnectSummary> {
+    this.outages.delete(role);
     this.ctx.discord.setBotConnectionState(role, "online");
+    if (role === "paperclip") await this.flushDisconnectAlerts();
     this.ctx.store.appendAuditLog({
       action: "bot_reconnected",
       actorType: "bot",

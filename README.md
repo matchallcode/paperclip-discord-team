@@ -114,3 +114,26 @@ flowchart TD
 - **配置与环境变量模板**：[.env.example](.env.example) · [configs/paperclip-team.example.json](configs/paperclip-team.example.json) · [configs/paperclip-agents.example.json](configs/paperclip-agents.example.json) · [com.example.paperclip-discord-team.plist.example](configs/launchd/com.example.paperclip-discord-team.plist.example)
 - **角色提示词模板**：[antigravity-dev.md](prompts/antigravity-dev.md) · [codex-review.md](prompts/codex-review.md) · [discuss-participant.md](prompts/discuss-participant.md) · [muse-research.md](prompts/muse-research.md)
 - **上游离线基线校验**：[`scripts/verify-upstream-baseline.sh`](scripts/verify-upstream-baseline.sh)（隔离临时克隆复现 Paperclip `v2026.1221.0` 官方 Discord 测试）
+
+### Direct Mac sessions for a trusted Discord owner
+
+For a personally controlled Mac, create a private `owner-tools.json` beside the deployed
+`projects.json` (same macOS user, mode 0600). Use exact Discord snowflakes.
+
+```json
+{"enabled":true,"guild":"GUILD_ID","parent":"PRIVATE_CHANNEL_ID","initiator":"OWNER_ID"}
+```
+
+The account must also be an allowed human. A single mention such as
+`@Codex 审查 demo PR #42` or `@Antigravity 本机 demo 运行测试` goes directly to
+the selected native client in the bound checkout. Follow up in the project thread.
+The owner path skips packaged reviews, voting and command cards. Each client keeps
+its own session. Explicit 本机团队 jobs retain the team workflow.
+
+This is full user-level access. Codex uses danger-full-access with approvalPolicy
+never. Antigravity uses ACP with --dangerously-skip-permissions. The checkout sets
+the initial directory only. Commands can reach other files, signed-in tools and
+the network. Protect the Discord account like a remote terminal. The native prompt
+reserves merges for the owner. Enforce that with repository branch protection if
+a hard boundary is needed. Delete the file to disable future direct turns and
+stop any active turn separately. Review output still passes Discord redaction.

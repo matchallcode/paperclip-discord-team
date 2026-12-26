@@ -40,3 +40,12 @@ export function approvedScope(d){
  return d.local && d.roles.length===1 && d.roles[0]===d.local.role &&
     d.local.prompt===d.text && d.models?.[d.local.role] && !d.repo && !d.gitTarget && !d.merge
 }
+
+// A local Mac owner opts in out-of-band. Message text never grants tools.
+export function nativeOwner(scope,role,file=new URL('./owner-tools.json',import.meta.url)){
+ try{
+  const p=projects(file)
+  return ['codex','antigravity'].includes(role)&&p.enabled===true&&
+    ['guild','parent','initiator'].every(k=>/^\d{17,20}$/.test(scope[k])&&scope[k]===p[k])
+ }catch{return false}
+}

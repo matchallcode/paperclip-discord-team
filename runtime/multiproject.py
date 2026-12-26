@@ -96,7 +96,7 @@ def project(q,root):
     check(len(set(f.lower() for f in names))==len(names),'overlapping_files')
     reviewers=set(q.get('reviewers',REVIEWERS))
     check(reviewers and reviewers<=REVIEWERS and set(q['criteria'])==reviewers,'criteria')
-    key=fingerprint({k:v for k,v in q.items() if k not in ('op','candidate','decisions','nativeApproved','delivery')})
+    key=fingerprint({k:v for k,v in q.items() if k not in ('op','candidate','decisions','nativeApproved','delivery','feedback')})
     folder=root/'.authors'/session
     for directory_path in (folder.parent,folder):
         directory_path.mkdir(exist_ok=True,mode=0o700)
@@ -120,6 +120,32 @@ def project(q,root):
     state=json.loads(record.read_text())
     check(state['key']==key,'snapshot_changed')
     op=q['op']
+    if op=='repair' and q.get('feedback') is not None and state.get('previous')!=q.get('candidate'):
+        from gitops import public_text
+        data=q['feedback']
+        check(type(data)==dict and q.get('candidate')==state.get('tree') and state['round']<2,'repair_denied')
+        if set(data)=={'vetoes'}:
+            votes=data['vetoes']
+            check(type(votes)==dict and votes and set(votes)<=reviewers and
+                  all(type(v)==str and re.match(r'^FIX\b',v,re.I) and len(v)<=500 for v in votes.values()),'bad_veto')
+        else:
+            published=state.get('published',{})
+            check(set(data)=={'head','summary'} and data['head'] and data['head']==published.get('head')
+                  and published.get('digest')==q['candidate'] and type(data['summary'])==str
+                  and 0<len(data['summary'])<=3000,'stale_ci')
+        diagnostic=public_text(json.dumps(data,ensure_ascii=False,sort_keys=True),12000)
+        if state.get('building'):
+            check(state.get('diagnostic')==diagnostic,'feedback_changed')
+        else:
+            signature=fingerprint(diagnostic)
+            check(state.get('suites') and signature not in state['failures'],'repair_denied')
+            check(fingerprint(tracked(tree))==state['tree'],'snapshot_changed')
+            state['failures'].append(signature)
+            state['diagnostic']=diagnostic
+            state['building']=True
+            state.pop('suites')
+            state.pop('counts',None)
+            save(record,state)
     if op=='repair' and state.get('previous')!=q.get('candidate'):
         check(q.get('candidate')==state.get('tree') and state.get('diagnostic') and
               not state.get('suites') and state['round']<2,'repair_denied')
@@ -156,6 +182,7 @@ def project(q,root):
             state['round']+=1
             state['previous']=state['tree']
             state.pop('diagnostic')
+            state.pop('failedSuite',None)
         state.update(building=False,tree=fingerprint(after),hashes=info['hashes'],
                      reviews=info['reviews'],sessions=sessions(folder))
         save(record,state)
@@ -199,6 +226,10 @@ def project(q,root):
                         counts=state.get('counts',[]),evidence=evidence)
         if state.get('suites'):
             return receipt()
+        if state.get('failedSuite') and state.get('diagnostic'):
+            # Crash between writing the private failure and reporting the next
+            # action. Do not rerun a failed command or exhaust its retry budget.
+            return dict(ok=False,error=state['failedSuite'],digest=digest,repairable=True)
         try:
             result=verify(tree,conf['commands'],native=conf['native'],changed=names)
         except SuiteFailure as exc:
@@ -206,6 +237,7 @@ def project(q,root):
             signature=fingerprint(exc.diagnostic)
             retry=exc.repairable and state.get('round',0)<2 and signature not in state.get('failures',[])
             if retry:
+                state['failedSuite']=str(exc)
                 state['diagnostic']=exc.diagnostic
                 state['failures'].append(signature)
                 save(record,state)
@@ -226,6 +258,10 @@ def project(q,root):
         request=dict(meta,branch=snapshot['identity']['branch'],files=[dict(role=r,paths=paths[r]) for r in AUTHORS],
             hashes=state['hashes'],title='feat: integrate parallel project modules and regression tests',
             body='Parallel module development and cross-review by Codex and Antigravity. '+str(len(reviewers))+' independent acceptance reviews passed. Full project checks passed: '+str(state['suites'])+'.\n\nFiles:\n'+'\n'.join('- '+n for n in names))
+        if state.get('published'):
+            if state['published']['digest']==digest:
+                return state['published']
+            request['previousDelivery']=state['published']
         result=publish(dict(request=request,tests=state['suites'],reviews=state['reviews'],digest=digest),required,workflow)
         if result['ok']:
             result['ciSummary']='合并前再次核对 GitHub CI。'
@@ -235,7 +271,9 @@ def project(q,root):
     check(q['op']=='integrate' and conf['github'],'operation')
     from repoexec import git
     result=state['published']
-    check(result==q['delivery'],'publication_changed')
+    check(result==q['delivery'] and result['digest']==digest,'publication_changed')
+    if 'commits' in result:
+        meta['commits']=result['commits']
     merged=git('merge',dict(meta,**{k:result[k] for k in ('branch','head','number','hashes','url')}))
     if merged.get('ok') and merged.get('merged'):
         merged['follow']=local_snapshot.follow(cwd,q['base'],q['baseSha'],merged['mergeSha'],q['repo'])

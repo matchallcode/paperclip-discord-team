@@ -120,7 +120,8 @@ export class TeamCoordinator {
 
   // ---------- Outbound Sync, Subtask Rollup & Outbox Draining (A01, A02, A05, A11, P1-02, P1-03) ----------
 
-  syncAllThreads(options: { forceRescan?: boolean } = {}): Promise<void> {
+  async syncAllThreads(options: { forceRescan?: boolean } = {}): Promise<void> {
+    await this.approvalWorkflow.flushDisconnectAlerts();
     return this.outboundSync.syncAllThreads(options);
   }
 

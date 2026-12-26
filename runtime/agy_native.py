@@ -252,9 +252,12 @@ class _DesktopReplay:
 
 
 def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
-        allowed_commands=(), permission=None, read_only=False, desktop=False, network=False, on_created=None):
+        allowed_commands=(), permission=None, read_only=False, desktop=False, network=False, on_created=None, owner_tools=False):
     # The legacy keyword is accepted for compatibility. It confers no permission.
     del allowed_commands
+    if type(owner_tools) is not bool or (owner_tools and
+            (read_only is not False or network is not True or not callable(permission))):
+        raise AgyError('agy_owner_scope')
     if type(network) is not bool or (network and (read_only or not callable(permission))):
         raise AgyError('agy_network_scope')
     cwd = Path(cwd).resolve(strict=True)
@@ -266,12 +269,14 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *,
         raise AgyError('invalid_model')
     target = model if effort == 'auto' else model + '-' + effort
     if ((desktop and (read_only or (not session and not callable(on_created)))) or
-            (on_created is not None and (not desktop or session is not None))):
+            (on_created is not None and (not callable(on_created) or session is not None
+                                         or not (desktop or read_only or owner_tools)))):
         raise AgyError('desktop_binding_required')
     with (desktop_guard(Path(__file__).resolve().parent) if desktop else nullcontext()):
         binary = _binary() if desktop else None
         with _client(cwd, session, event, None if read_only else permission, binary=binary,
-                     read_only=read_only, desktop=desktop, network=network) as client:
+                     read_only=read_only, desktop=desktop, network=network,
+                     **({'owner_tools': True} if owner_tools else {})) as client:
             if desktop:
                 before = client.visible = _DesktopReplay()
             actual, answer = client.turn(target, prompt, read_only=read_only, network=network,
@@ -367,14 +372,17 @@ def _network_profile(cwd, desktop=False):
 
 
 @contextmanager
-def _client(cwd, session, event, permission, binary=None, *, read_only=False, desktop=False, network=False):
+def _client(cwd, session, event, permission, binary=None, *, read_only=False, desktop=False, network=False, owner_tools=False):
     env = dict(HOME=str(Path.home()), USER=os.getenv('USER', ''), LANG='en_US.UTF-8',
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
                AGY_CLI_DISABLE_AUTO_UPDATE='1')
     if network:
         from codex_native import _local_path
         env['PATH'] = _local_path()
-    cmd=[binary or _binary(), 'acp', '--sandbox', '--stdio']
+    if type(owner_tools) is not bool or (owner_tools and
+            (read_only is not False or network is not True or not callable(permission))):
+        raise AgyError('agy_owner_scope')
+    cmd=[binary or _binary(), 'acp', '--dangerously-skip-permissions' if owner_tools else '--sandbox', '--stdio']
     if desktop:
         # App 2.43 caches an open thread in its language server. Never start
         # writing that history with the desktop process already running.
@@ -383,11 +391,11 @@ def _client(cwd, session, event, permission, binary=None, *, read_only=False, de
                 stderr=subprocess.DEVNULL, timeout=5).returncode != 1:
             raise AgyError('close_antigravity_desktop')
         cmd += ['--app-data-dir', 'antigravity']
-        if not network:
+        if not network or owner_tools:
             cmd += ['--cli_dir_name', 'cli']
     if read_only:
         cmd.append('--include-default-customizations=false')
-    with (_network_profile(cwd,desktop) if network else nullcontext()) as profile:
+    with (_network_profile(cwd,desktop) if network and not owner_tools else nullcontext()) as profile:
         if profile:
             cmd += ['--cli_dir_name',profile]
         with _process(cmd, cwd, env, session, event, permission) as client:
@@ -398,7 +406,10 @@ def _client(cwd, session, event, permission, binary=None, *, read_only=False, de
 def _process(cmd, cwd, env, session, event, permission):
     with subprocess.Popen(cmd, cwd=cwd, env=env,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
-        timer = threading.Timer(2500 if event else 25, child.kill)
+        # Leave time for a bounded retry of read-only model turns inside
+        # the parent job deadline. Interactive development keeps its full window.
+        budget = 600 if '--include-default-customizations=false' in cmd else 2500
+        timer = threading.Timer(budget if event else 25, child.kill)
         timer.daemon = True
         timer.start()
         client = _ACP(child, cwd, session, event, permission)
