@@ -19,6 +19,7 @@ scripts/stage-team.sh ../team-release
 ```
 
 - 直接点名可指定「@反重力 负责实现，@Codex 负责测试」。普通同串追问保留原审批。「调整 增加空输入测试」继承目标，新计划需重新确认。「无需委派」禁止自动派单。
+- [六人验收、Hub 续聊与重启恢复](runtime/DEPLOYMENT.md#单次点名与六人验收) 支持单独提及一位负责人。公开 ESM 纯函数可追加四位评审各自设计的可执行用例。
 - 远程仓库示例为「@Codex 请开发：owner/demo src/example.mjs tests/example.test.mjs …」。当前自动发布限定一对实现和测试文件。独立文件验证需至少两个测试能检出失效实现，项目 CI 由 GitHub Actions 另行检查。副作用型函数和依赖完整工程的变更应单独审查。
 - 参照 `runtime/github-policy.example.json` 配置私有 `github-policy.json`。用 `workflowPaths` 将仓库全名映射到 `.github/workflows/verify.yml` 可强制同提交检查。发布中断后在原串发送「重试发布」，只恢复已审查的原始提交。合并通知失败只重发通知。
 - 使用 `PDT_CODEX_BIN`、`PDT_AGY_BIN` 指定 CLI 绝对路径。模型面板按模型列出可用档位，NEON 的「极高」和「超高」都指 xhigh。

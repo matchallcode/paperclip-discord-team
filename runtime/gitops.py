@@ -123,6 +123,7 @@ class Job:
         meta=api(self.route)
         require(meta['full_name']==self.repo and meta['owner']['id']==self.ownerId and
                 not meta['archived'] and not meta['disabled'] and meta['permissions']['push'],'wrong_repository')
+        self.public=meta.get('visibility')=='public' and meta.get('private') is False
         base=meta['default_branch']
         require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_./-]*',base) and '..' not in base,'unsafe_default_branch')
         self.identity=dict(repoId=meta['id'],base=base,baseSha=self.ref(base))
@@ -284,14 +285,17 @@ class Job:
                 p['state']=='open' and not p['merged'],'pr_changed_or_closed')
         return p
 
-    def check(self):
+    def candidate(self):
         self.number=self.q['number']
         self.head=self.q['head']
         require(type(self.number)==int and self.number>0 and SHA.fullmatch(self.head),'bad_pr_identity')
         self.prroute=self.route+'/pulls/'+str(self.number)
         self.prurl=self.url+'/pull/'+str(self.number)
         require(self.q.get('url',self.prurl)==self.prurl,'unexpected_pr_url')
-        p=self.pull()
+        return self.pull()
+
+    def check(self):
+        p=self.candidate()
         for _ in range(4):
             if p['mergeable'] is not None and p['mergeable_state']!='unknown':
                 break

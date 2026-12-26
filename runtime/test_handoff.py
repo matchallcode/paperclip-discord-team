@@ -30,7 +30,7 @@ class Handoff(unittest.TestCase):
             for role in ('antigravity', 'codex'):
                 self.create(role)
                 self.create(role)
-        self.assertEqual(len(list(self.dir.iterdir())), 5)
+        self.assertEqual(len(list(self.dir.iterdir())), 7)
         for file in self.dir.iterdir():
             text=file.read_text()
             self.assertNotIn('_private',text)
@@ -62,7 +62,7 @@ class Handoff(unittest.TestCase):
             self.create('antigravity')
         args = [str(self.dir/'antigravity-hub.command')]
         out = subprocess.run(args, capture_output=True, text=True, check=True)
-        self.assertEqual(out.stdout.splitlines()[-1], '--hub')
+        self.assertEqual(out.stdout.splitlines()[-1], '--hub --add-dir ' + str(self.project))
         self.project.rename(self.root / 'moved')
         self.project.mkdir()
         self.assertNotEqual(subprocess.run(args, capture_output=True).returncode, 0)
@@ -95,3 +95,72 @@ class Handoff(unittest.TestCase):
             result = _context('/demo', self.project, SESSION, THREAD, [0, 1, 1])
         self.assertNotIn('private_marker', result)
         self.assertIn('未能获取', result)
+
+    def test_replay_scoped_to_exact_workspace(self):
+        from agy_native import AgyError, replay_project
+        with patch('agy_native._client') as client:
+            rpc = client.return_value.__enter__.return_value.rpc
+            init = dict(protocolVersion=1, agentCapabilities={'loadSession': True})
+            rpc.side_effect = [init, dict(sessions=[dict(sessionId=SESSION, cwd=str(self.root))])]
+            with self.assertRaisesRegex(AgyError, 'session_not_in_project'):
+                replay_project(self.project, SESSION, '/fake')
+            self.assertEqual(rpc.call_count, 2)
+            rpc.side_effect = [init, dict(sessions=[], nextCursor='b'),
+                               dict(sessions=[dict(sessionId=SESSION, cwd=str(self.project))]), {}]
+            replay_project(self.project, SESSION, '/fake')
+            rpc.assert_called_with(4, 'session/load', sessionId=SESSION, cwd=str(self.project), mcpServers=[])
+
+    def test_local_transcript_excludes_tools_private_and_sensitive_data(self):
+        from sync_legacy import _transcript, _save
+        def replay(cwd, session, binary, visible):
+            visible('user_message_chunk', 'u', 'approved project. User request:\nhello')
+            visible('agent_thought_chunk', 'private', 'private_marker')
+            visible('tool_call', 'output', 'private_marker')
+            visible('agent_message_chunk', 'a', str(self.project) + '/safe.py')
+            visible('user_message_chunk', 'x', 'api_')
+            visible('user_message_chunk', 'x', 'key=private_marker')
+        with patch('agy_native.replay_project', side_effect=replay):
+            text = _transcript(self.project, SESSION, '/fake')
+        self.assertIn('hello', text)
+        self.assertIn('./safe.py', text)
+        self.assertNotIn('private_marker', text)
+        self.assertNotIn('approved project', text)
+        _save(self.root, 'file.txt', text)
+        self.assertEqual(stat.S_IMODE((self.root / 'file.txt').stat().st_mode), 0o600)
+
+    def test_bind_needs_consent_and_idle_scoped_thread(self):
+        from handoff import resolve_session
+        from sync_legacy import _bind, _identity
+        import json, sqlite3
+        self.create('antigravity')
+        args = (self.root, self.project, THREAD, SESSION)
+        new = SESSION[:-1] + '9'
+        self.assertEqual(resolve_session(*args), SESSION)
+        db = sqlite3.connect(self.root / 'discord.sqlite')
+        self.addCleanup(db.close)
+        db.execute('CREATE TABLE team_discussion(thread, state, payload, at)')
+        payload = dict(local=dict(role='antigravity', pin=_identity(*args[1:])['pin'], session=SESSION))
+        db.execute('INSERT INTO team_discussion VALUES (?, ?, ?, 1)', (THREAD, 'pending', json.dumps(payload)))
+        db.commit()
+        with patch('agy_native.replay_project') as replay:
+            self.assertFalse(_bind(*args, new, '/fake', lambda: False))
+            self.assertEqual(resolve_session(*args), SESSION)
+            with self.assertRaisesRegex(ValueError, 'active_turn'):
+                _bind(*args, new, '/fake', lambda: True)
+            db.execute("UPDATE team_discussion SET state='done'")
+            db.commit()
+            self.assertTrue(_bind(*args, new, '/fake', lambda: True))
+            replay.assert_called_with(self.project, new, '/fake')
+        self.assertEqual(resolve_session(*args), new)
+        self.assertEqual(resolve_session(*args[:3], new), new)
+        with self.assertRaises(ValueError):
+            resolve_session(self.root, self.root, THREAD, SESSION)
+        path = self.dir / 'antigravity-binding.json'
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            resolve_session(*args)
+        path.unlink()
+        path.symlink_to(self.root / 'discord.sqlite')
+        with self.assertRaises(OSError):
+            resolve_session(*args)

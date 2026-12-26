@@ -84,6 +84,9 @@ def main(q):
             from codex_native import run
         elif role=='antigravity':
             from agy_native import run
+            if sid:
+                from handoff import resolve_session
+                sid=resolve_session(ROOT,cwd,q['thread'],sid)
             prompt=('Use native file tools for directory listings, reading and editing. '+prompt)
         else:raise Stop('role')
         prompt=('Run only commands needed for the approved request, in the project directory. '

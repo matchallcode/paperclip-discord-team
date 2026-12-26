@@ -27,3 +27,35 @@ test('SDK steps and aggregated counts are bounded and validated',async()=>{
  assert.equal(seen.length,3)
  assert.match(seen[2],/20/)
 })
+const issueId='00000000-0000-4000-8000-000000000001'
+test('remote progress is scoped and pending comments cannot become answers',async()=>{
+ for(const role of ['muse','dot','dot2']){
+  const seen=[],stream=clawStream(s=>seen.push(s),role)
+  const send=row=>stream.write(JSON.stringify(row)+'\n')
+  if(role==='muse')send({pending:true,issueId})
+  for(const progress of ['binding_verified','issue_bound','run_running','tool_report','share_pending'])send({progress})
+  await new Promise(setImmediate)
+  assert.equal(seen.length,5)
+  assert.match(seen.at(-1),/等待正式完成/)
+  for(const row of [{progress:'review_verified'},{progress:'tool_input',payload:'hidden'},
+    {progress:'tool_count',count:81},{progress:'tool_count',count:'2'},{progress:'tool_count',count:1,text:'hidden'},
+    {progress:'usage',input:1,output:1,turns:1,bridgeCalls:1},{progress:'tool_count',count:2},{answer:'ok',issueId}])send(row)
+  assert.deepEqual(await stream.finish(),{answer:'ok',issueId})
+  assert.equal(seen.length,6)
+  assert.match(seen.at(-1),/2 次/)
+ }
+})
+test('pending identity cannot be swapped and incomplete runs fail closed',async()=>{
+ const s=clawStream(null,'muse')
+ s.write(JSON.stringify({pending:true,issueId})+'\n')
+ assert.throws(()=>s.write(JSON.stringify({answer:'wrong',issueId:issueId.slice(0,-1)+'2'})+'\n'))
+ const timeout=clawStream(null,'dot2')
+ timeout.write('{"progress":"share_pending"}\n')
+ assert.deepEqual(await timeout.finish(),{error:'unavailable'})
+})
+test('OpenClaw accepts review workspace validation only from its own event set',async()=>{
+ const seen=[],s=clawStream(x=>seen.push(x))
+ s.write('{"progress":"review_verified"}\n{"progress":"tool_report"}\n{"progress":"tool_count","count":1}\n{"answer":"ok"}')
+ await s.finish()
+ assert.deepEqual(seen,['已校验审查回执'])
+})

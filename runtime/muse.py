@@ -100,44 +100,168 @@ class Board:
         require(i["description"]==desc,"muse_session_conflict")
         return str(uuid.UUID(i["id"]))
 
-    def result(self,issue):
-        p="issues/"+issue
-        i=self.api(p)
-        self.validate(i)
-        require(i["id"]==issue)
-        if i["status"] in ("cancelled","blocked"): raise Stop("muse_"+i["status"])
-        if i["status"]!="done": return None
-        runs=self.api(p+"/runs")
-        successful={r["runId"] for r in runs if r["status"]=="succeeded" and r["agentId"]==self.agent}
-        if not successful:return None
-        comments=self.api(p+"/comments")
-        allowed=[c for c in comments if c["companyId"]==self.co and c["issueId"]==issue and c["authorAgentId"]==self.agent
-            and c.get("authorType")=="agent" and not c.get("deletedAt") and not c.get("internal") and not c.get("noSync")
-            and (not c.get("createdByRunId") or c["createdByRunId"] in successful) and c.get("body","").startswith("[share]")]
-        if not allowed:return None
-        # Only collapse exact mirrors when there is one successful run-linked source.
-        if len(allowed)>1 and len({c["body"] for c in allowed})==1:
-            allowed=[c for c in allowed if c.get("createdByRunId") in successful]
-        require(len(allowed)==1,"muse_ambiguous_reply")
-        return safe(allowed[0]["body"][7:],False).replace("@","＠")
+    def result(self, issue, progress=None):
+        return result(self, issue, 'muse', progress)
+
+
+# The official Paperclip run feed contains provider prompts and tool inputs.
+# Only selected event tags and aggregate counts may leave this process.
+_EVENTS = {
+    'session.started': 'session_started',
+    'external_provider.dispatch_requested': 'provider_dispatch',
+    'external_provider.operation_settled': 'provider_settled',
+    'turn.started': 'turn_started',
+    'turn.completed': 'turn_completed',
+    'run.result.proposed': 'result_proposed',
+    'run.result.accepted': 'result_accepted',
+    'run.terminal': 'run_terminal',
+}
+_TOOLS = {'report_progress': 'tool_report', 'paperclip_finish': 'tool_finish'}
+
+
+class RunProgress:
+    def __init__(self, send=emit):
+        self.send = send
+        self.seen = set()
+        self.cursors = {}
+        self.tools = 0
+        self.remaining = 80
+
+    def once(self, code):
+        if code not in self.seen:
+            self.seen.add(code)
+            self.send(progress=code)
+
+    def observe(self, board, run):
+        if self.remaining <= 0:
+            return
+        run_id = str(uuid.UUID(run['runId']))
+        after = self.cursors.get(run_id, 0)
+        if after is None:
+            return
+        try:
+            rows = board.api('heartbeat-runs/' + run_id + '/events?limit=100&afterSeq=' + str(after))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 404, 405):
+                self.cursors[run_id] = None
+            return
+        except (urllib.error.URLError, TimeoutError, ValueError):
+            return
+        if not isinstance(rows, list):
+            return
+        for e in rows:
+            if not isinstance(e, dict) or self.remaining <= 0:
+                break
+            seq = e.get('seq')
+            if (type(seq) is not int or seq <= after or e.get('agentId') != board.agent
+                    or e.get('companyId') != board.co or e.get('runId') != run_id):
+                continue
+            self.cursors[run_id] = after = seq
+            event = e.get('eventType')
+            if not isinstance(event, str):
+                continue
+            code = _EVENTS.get(event)
+            if event == 'semantic_tool.input':
+                tool = e
+                for key in ('payload', 'prpEvent', 'payload', 'semantic_tool'):
+                    tool = tool.get(key) if isinstance(tool, dict) else None
+                op = tool.get('operationId') if isinstance(tool, dict) else None
+                code = _TOOLS.get(op, 'tool_input') if isinstance(op, str) else 'tool_input'
+                self.tools += 1
+            if code:
+                self.send(progress=code)
+                self.remaining -= 1
+
+
+def result(board, issue, provider, progress=None):
+    path = 'issues/' + issue
+    record = board.api(path)
+    board.validate(record)
+    require(record['id'] == issue, provider + '_identity')
+    status = record['status']
+    if status in ('cancelled', 'canceled', 'blocked'):
+        if progress:
+            progress.once('blocked')
+        raise Stop(provider + '_' + status if provider == 'muse' else 'dot_stopped')
+    if status != 'done' and not progress:
+        return None
+    runs = [run for run in board.api(path + '/runs') if run.get('agentId') == board.agent
+            and run.get('contextIssueId') in (None, issue) and run.get('companyId', board.co) == board.co]
+    if progress:
+        for run in runs:
+            if run['status'] == 'queued':
+                progress.once('run_queued')
+            if run['status'] == 'running':
+                progress.once('run_running')
+            if run.get('contextIssueId') == issue:
+                progress.observe(board, run)
+    successful = {run['runId'] for run in runs if run['status'] == 'succeeded'}
+    if status == 'done' and not successful:
+        return None
+    if not runs or (status != 'done' and 'share_pending' in progress.seen):
+        return None
+    visible = [c for c in board.api(path + '/comments')
+               if c.get('companyId') == board.co and c.get('issueId') == issue
+               and c.get('authorAgentId') == board.agent and c.get('authorType') == 'agent'
+               and not c.get('deletedAt') and not c.get('internal') and not c.get('noSync')
+               and isinstance(c.get('body'), str) and c['body'].startswith('[share]')]
+    if status != 'done':
+        active = {r['runId'] for r in runs if r['status'] in ('running', 'succeeded')}
+        if any(c.get('createdByRunId') in active for c in visible):
+            progress.once('share_pending')
+        return None
+    if progress:
+        progress.once('run_succeeded')
+    allowed = [c for c in visible if c.get('createdByRunId') in successful
+               or (provider == 'muse' and not c.get('createdByRunId'))]
+    if not allowed:
+        return None
+    # Muse can mirror a native run comment. Only collapse identical mirrors.
+    if provider == 'muse' and len(allowed) > 1 and len({c['body'] for c in allowed}) == 1:
+        allowed = [c for c in allowed if c.get('createdByRunId') in successful]
+    require(len(allowed) == 1, 'muse_ambiguous_reply' if provider == 'muse' else 'dot_no_unique_shared_comment')
+    answer = safe(allowed[0]['body'][7:].strip(), False).replace('@', '＠')
+    if progress:
+        if progress.tools:
+            progress.send(progress='tool_count', count=progress.tools)
+        progress.once('share_verified')
+    return answer
+
+
+def wait_for_result(board, issue, provider, progress):
+    deadline = time.monotonic() + 1200
+    if progress:
+        progress.once('issue_bound')
+    while time.monotonic() < deadline:
+        delay = 2
+        try:
+            answer = result(board, issue, provider, progress)
+            if answer:
+                return dict(answer=answer, issueId=issue)
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 and exc.code != 429:
+                raise
+            delay = 6
+        except (urllib.error.URLError, TimeoutError):
+            delay = 6
+        if delay > 2 and progress:
+            progress.once('retry')
+        time.sleep(delay)
+    if progress:
+        progress.once('timeout')
+    return dict(error=provider + '_pending_timeout', issueId=issue)
+
 
 def main():
     msg=json.load(sys.stdin)
     text=safe(msg["text"])
     board=Board()
     board.check()
+    progress=RunProgress()
+    progress.once('binding_verified')
     issue=board.create(text,msg["session"])
     emit(pending=True,issueId=issue)
-    end=time.monotonic()+1200
-    while time.monotonic()<end:
-        try: result=board.result(issue)
-        except urllib.error.HTTPError as exc:
-            if exc.code<500 and exc.code!=429: raise
-            result=None
-        except (urllib.error.URLError,TimeoutError): result=None
-        if result: emit(answer=result,issueId=issue);return
-        time.sleep(5)
-    emit(error="muse_pending_timeout",issueId=issue)
+    emit(**wait_for_result(board,issue,'muse',progress))
 
 if __name__=="__main__":
     try: main()

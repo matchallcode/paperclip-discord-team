@@ -18,6 +18,61 @@ def gh(api):
 def digest(p,s,t):
     a,b=(Path(p,s).read_bytes(),Path(p,t).read_bytes())
     return hashlib.sha256(a+b'\0'+b).hexdigest(),{x:hashlib.sha256(v).hexdigest() for x,v in [(s,a),(t,b)]}
+def public_source(q,record,meta):
+    """Bind the bytes returned to an open, already published two-file PR."""
+    from duo import locations,safe,digest_of
+    from gitops import Job
+    s,t=q['source'],q['test']
+    check(q.get('visibility')=='public' and s.endswith('.mjs') and t.endswith('.mjs'),'public_esm_only')
+    tree=ROOT/q['session']
+    checkpoint=record.with_name('publish.json')
+    check(not any(x.is_symlink() for x in (ROOT,tree,record.parent.parent,record.parent,record,checkpoint))
+          and record.is_file() and checkpoint.is_file(),'missing_publication')
+    review=json.loads(record.read_text())
+    publication=json.loads(checkpoint.read_text())
+    request=review['request']
+    check(all(request[k]==v for k,v in meta.items()) and request['branch']==q['branch']
+          and [f['paths'] for f in request['files']]==[[s],[t]]
+          and publication['stage']=='published' and publication['number']==q['number']
+          and publication['commits'][-1]['sha']==q['head']
+          and publication['request']['files']==request['files'],'publication_changed')
+    src,suite=(f.read_bytes() for f in locations(tree,s,t))
+    hashes={k:hashlib.sha256(v).hexdigest() for k,v in [(s,src),(t,suite)]}
+    check(hashes==request['hashes']==publication['request']['hashes']==q['hashes']
+          and digest_of(src,suite)==review['digest']==q['digest'],'changed_files')
+    check(0<len(src)<=9000 and safe(src.decode('utf8')),'unsafe_evidence')
+    job=Job(dict(q,action='evidence'))
+    check(job.public and job.identity==publication['request']['identity'],'public_candidate_required')
+    job.candidate()
+    return src
+
+def acceptance(q,src):
+    from duo import checked_run
+    import math
+    def scalar(value):
+        if type(value) is str:
+            return len(value)<=1024
+        if type(value) in (float,int):
+            return abs(value)<=2**53-1 and math.isfinite(value)
+        return value is None or type(value) is bool
+    roles=('muse','claw','dot','dot2')
+    cases,name=q['cases'],q['exportName']
+    check(isinstance(name,str) and re.fullmatch(r'[a-zA-Z_$][a-zA-Z0-9_$]{0,79}',name),'invalid_export')
+    check(isinstance(cases,dict) and set(cases)==set(roles),'missing_cases')
+    # Only fixed imports and JSON literals. Never accept agent-supplied test code.
+    lines=["import { test } from 'node:test'", "import { strictEqual } from 'node:assert/strict'",
+           "import * as subject from "+json.dumps('./'+q['source'])]
+    for role in roles:
+        case=cases[role]
+        check(isinstance(case,dict) and set(case)=={'args','expected'} and isinstance(case['args'],list)
+              and len(case['args'])<=16 and all(scalar(v) for v in case['args'])
+              and scalar(case['expected']),'invalid_case')
+        lines.append("test('%s', async () => strictEqual(await subject[%s](...%s), %s))" %
+                     (role,json.dumps(name),json.dumps(case['args']),json.dumps(case['expected'])))
+    result=checked_run(q['source'],'.acceptance.test.mjs',src,'\n'.join(lines).encode())
+    check(result['ok'] and result['tests']==len(roles),'acceptance_failed')
+    return dict(ok=True,tests=result['tests'])
+
 def main(q):
     repo=q['repo']
     owner,owner_id,required,workflow=policy(repo)
@@ -34,6 +89,9 @@ def main(q):
     s,t=q['source'],q['test']
     meta={k:q[k] for k in ['repo','session','base','baseSha','repoId']}
     record=ROOT/'.gitops'/sid/'reviewed.json'
+    if q['op'] in ('evidence','cases'):
+        src=public_source(q,record,meta)
+        return dict(ok=True,sourceText=src.decode('utf8')) if q['op']=='evidence' else acceptance(q,src)
     if q['op'] in ('build','resume'):
         # Only resume an already reviewed, frozen task. No model is called on this path.
         frozen={k:q.get(k) for k in ('repo','session','base','baseSha','repoId','source','test',

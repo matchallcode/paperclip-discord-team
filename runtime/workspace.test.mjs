@@ -95,3 +95,17 @@ test('live timeline retains earlier pages and does not broadcast mentions',async
  assert.doesNotMatch(text,/@everyone/)
  assert.equal(text.match(/step /g).length,29)
 })
+
+test('trailing progress reaches Discord while a remote worker stays silent',async()=>{
+ const {timeline}=await import('./live.mjs')
+ const edits=[]
+ const push=timeline({
+  async postMessage(){return {id:'one'}},
+  async editMessage(role,t,id,{content}){edits.push(content)}
+ },'muse','test','Muse',()=>false)
+ await push('started')
+ await push('waiting')
+ await new Promise(resolve=>setTimeout(resolve,1500))
+ assert.equal(edits.length,1)
+ assert.match(edits[0],/waiting/)
+})

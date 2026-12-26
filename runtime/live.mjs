@@ -3,13 +3,29 @@ import {redactText} from './build/redaction.js'
 
 // No prompts, hidden reasoning, tool payloads or console output in the timeline.
 export function timeline(discord,role,thread,name,stopped){
- let mid,seq=0,last=0
+ let mid,seq=0,last=0,timer,queue=Promise.resolve()
  const lines=[]
- return async (label,final=false)=>{
+ return (label,final=false)=>{
+  queue=queue.then(()=>push(label,final))
+  return queue
+ }
+ async function push(label,final){
   if(!label||label.length>110||redactText(label).redacted||/[\r\n`@<>]/.test(label))return
   lines.push(++seq+' · '+label)
   const full=lines.length>=14
-  if(!final&&(stopped()||(!full&&Date.now()-last<1300)))return
+  clearTimeout(timer)
+  if(stopped()&&!final)return
+  const delay=1300-(Date.now()-last)
+  if(!final&&!full&&delay>0){
+   const expected=seq
+   timer=setTimeout(()=>{
+    queue=queue.then(()=>expected===seq&&!stopped()?flush(false,false):undefined)
+   },delay).unref()
+   return
+  }
+  await flush(final,full)
+ }
+ async function flush(final,full){
   last=Date.now()
   const content='**'+name+' · '+(final||full?'执行记录':'实时进度')+'**\n'+lines.join('\n')
   try{
@@ -67,7 +83,7 @@ export function commandCards(discord){
 
 // Only map fixed SDK event codes. Never use model text or raw metadata as progress.
 const clawLabels=Object.freeze({
- queued:'任务已入队',dequeued:'已从队列取出',runner_entered:'进入执行器',workspace:'准备工作区',
+ review_verified:'已校验审查回执',queued:'任务已入队',dequeued:'已从队列取出',runner_entered:'进入执行器',workspace:'准备工作区',
  runtime_plugins:'准备运行时插件',before_agent_reply:'准备成员回复',model_resolution:'解析模型配置',
  auth:'检查模型认证',context_engine:'初始化上下文引擎',attempt_dispatch:'分派本次请求',
  context_assembled:'已组装上下文',turn_accepted:'已接收本轮请求',process_spawned:'已启动执行进程',
@@ -77,27 +93,52 @@ const clawLabels=Object.freeze({
  tool_start:'工具调用开始',tool_end:'工具调用结束',retry:'再次请求模型端点',
  compaction:'正在压缩上下文',completed:'模型端点响应传输结束',failed:'模型端点传输失败'
 })
-export function clawStream(progress){
+const remoteLabels=Object.freeze({
+ binding_verified:'已校验远端绑定',issue_bound:'已关联远端任务',run_queued:'远端运行已排队',
+ run_running:'远端运行中',session_started:'远端会话已启动',provider_dispatch:'已请求远端分派',
+ provider_settled:'远端操作已结束',turn_started:'远端回合开始',turn_completed:'远端回合结束',
+ tool_report:'调用 report_progress',tool_finish:'调用 paperclip_finish',tool_input:'已收到工具调用事件',
+ result_proposed:'已提交候选结果',result_accepted:'上游已接受结果',run_terminal:'远端运行已结束',
+ share_pending:'已收到共享评论，等待正式完成',run_succeeded:'已核验远端运行成功',share_verified:'已校验共享回复',
+ retry:'远端查询暂时失败，稍后重试',blocked:'任务已阻塞或取消',timeout:'等待远端完成超时'
+})
+const issueId=id=>typeof id==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id)
+export function clawStream(progress,role='claw'){
+ const remote=['muse','dot','dot2'].includes(role)
+ if(!remote&&role!=='claw')throw Error('invalid_role')
+ const labels=remote?remoteLabels:clawLabels
+ let pending
  let buffer='',total=0,result,queue=Promise.resolve(),steps=0
  function line(text){
   if(!text.trim())return
   const data=JSON.parse(text)
   if(result||!data||Array.isArray(data)||typeof data!=='object')throw Error('invalid_stream')
+  if(role==='muse'&&data.pending===true){
+   if(pending||Object.keys(data).length!==2||!issueId(data.issueId))throw Error('invalid_pending')
+   pending=data.issueId
+   return
+  }
   if(Object.hasOwn(data,'progress')){
    let label
-   if(data.progress==='usage'){
+   if(remote&&data.progress==='tool_count'){
+    if(Object.keys(data).length!==2||!Number.isSafeInteger(data.count)||data.count<1||data.count>80)return
+    label='已观测工具调用 '+data.count+' 次'
+   }else if(!remote&&data.progress==='usage'){
     if(Object.keys(data).length!==5||![data.input,data.output,data.turns,data.bridgeCalls].every(n=>Number.isSafeInteger(n)&&n>=0&&n<1e9))return
     label='模型回复 '+data.turns+' 轮 · 输入 '+data.input+' / 输出 '+data.output+' token · 桥接调用 '+data.bridgeCalls
    }else{
-    if(typeof data.progress!=='string'||!Object.hasOwn(clawLabels,data.progress)||Object.keys(data).length!==1)return
-    label=clawLabels[data.progress]
+    if(typeof data.progress!=='string'||!Object.hasOwn(labels,data.progress)||Object.keys(data).length!==1)return
+    label=labels[data.progress]
    }
    if(++steps<=120)queue=queue.then(()=>progress?.(label)).catch(()=>{})
    return
   }
+  if(remote&&(Object.hasOwn(data,'issueId')||pending&&Object.hasOwn(data,'answer'))&&
+     (!issueId(data.issueId)||pending&&pending!==data.issueId))throw Error('invalid_issue')
   if(typeof data.answer==='string')result={answer:data.answer}
   else if(typeof data.error==='string'&&/^[a-z_]{1,64}$/.test(data.error))result={error:data.error}
   else throw Error('invalid_result')
+  if(remote&&data.issueId)result.issueId=data.issueId
  }
  return {
   write(chunk){
