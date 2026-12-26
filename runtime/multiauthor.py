@@ -207,9 +207,21 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
     check(all(_key(body)==state['inputs'][n] or (ready and body==ready['files'][n])
               for n,body in original.items()),'changed_input')
     reviews = {}
+    # Team jobs already persist the complete Git snapshot manifest outside
+    # the editable tree. Only local reviewers may access this index.
+    from reviewer_index import ReviewIndex, GUIDE, consult
+    index=None
+    if folder is not None and (folder/'base.json').exists():
+        manifest_path=folder/'base.json'
+        check(not manifest_path.is_symlink() and manifest_path.is_file(),'unsafe_checkpoint')
+        index=ReviewIndex(tree,json.loads(manifest_path.read_text()),current)
 
     def request(role, instruction, validate, **data):
         inputs = dict(brief, **data)
+        inspect=index is not None and 'peerDiff' in data
+        if inspect:
+            instruction+=GUIDE
+            inputs['reviewSnapshot']=_key([index.base,current])
         key = _key([role,turn,instruction,inputs])
         path = phase/(role+'-'+key+'.json')
         answer = _load(path)
@@ -235,6 +247,10 @@ def _develop(tree, assignments, proposal, models, criteria, staging, folder, con
             else:
                 import team_native
                 answer = team_native.ask(role,prompt,choice,folder)
+                if inspect:
+                    answer=consult(index,answer,
+                        lambda text: team_native.ask(role,POLICY+text,choice,folder),
+                        lambda: emit(role=role,phase='review',text='正在只读核对本地候选仓库上下文'))
             try:
                 result = validate(answer)
                 break

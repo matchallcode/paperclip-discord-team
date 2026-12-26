@@ -35,7 +35,7 @@ export function prLookup(text,aliases){
 
 // Resolve whole alias tokens only. A longer, overlapping project name wins.
 export function projectMention(text,aliases){
- if(typeof text!=='string'||text.length>1200||/^(?:本机|本地项目|团队|讨论|继续|调整)|https?:\/\//u.test(text))return
+ if(typeof text!=='string'||text.length>16384||/^(?:本机|本地项目|团队|讨论|继续|调整)|https?:\/\//u.test(text))return
  const normalized=text.normalize('NFKC').toLowerCase().replace(/[-_ ]+/g,'-')
  const hits=[]
  for(const alias of aliases){

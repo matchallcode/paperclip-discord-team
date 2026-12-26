@@ -168,7 +168,12 @@ def _supervise(sid,marker,pin,cmd,report):
     previous = {s:signal.signal(s,stop) for s in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT)}
     try:
         started = time.time_ns()//1000000
-        child = subprocess.Popen(['/bin/zsh','-c',cmd],start_new_session=True)
+        from dev_env import environment
+        # Keep the App's existing environment and extra absolute tool paths.
+        env = environment(cwd)
+        env['PATH'] = os.pathsep.join(dict.fromkeys(
+            p for p in (env['PATH']+os.pathsep+os.getenv('PATH','')).split(os.pathsep) if p.startswith('/')))
+        child = subprocess.Popen(['/bin/zsh','-c',cmd],start_new_session=True,env={**os.environ,**env})
         active = dt._receipt(sid,marker).with_suffix(f'.{child.pid}.active')
         try:
             _private_dir(active.parent)

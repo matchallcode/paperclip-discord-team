@@ -51,7 +51,7 @@ function setup(t){
   guildId:guild,channelId:thread,userId:initiator,receivedByBot:'paperclip',messageId:sent.at(-1).id,
   interactionId:id(),interactionToken:'fake',customId:'team:project:'+action+':'+round,...extra
  })
- return {db,open,add,click,first,initiator,thread,other,id,sent,edits,acks,stops,syncs,snapshot,save,discord}
+ return {runtime,db,open,add,click,first,initiator,thread,other,id,sent,edits,acks,stops,syncs,snapshot,save,discord}
 }
 
 test('project card is opt-in and persisted, deduplicating concurrent refreshes and heartbeat changes',async t=>{
@@ -140,4 +140,51 @@ test('project state distinguishes stale heartbeat, stale project, unpaired and f
  assert.match(describeSync(snap,'demo',false,1000),/过期/)
  assert.match(describeSync(snap,'other',false,1000),/未配对/)
  assert.match(describeSync(snap,'demo',true,1000),/异常/)
+})
+
+test('per-agent receipts and model settings are scoped to the exact owner and project, without probing',async t=>{
+ const h=setup(t)
+ const a=projectCards({ ...h.runtime },{codex:'Codex',muse:'Muse',dot:'Dot',claw:'OpenClaw'},()=>{})
+ const source=JSON.parse(h.db.prepare('select payload from team_discussion').get().payload)
+ const data={...source,models:{codex:{model:'gpt-6.3-astra',effort:'medium'},muse:{model:'evil-token',effort:'medium'}},
+  development:{status:'completed'},sent:{'native:codex':true,'2:muse':true},fail:{'3:dot':'private_failure'}}
+ h.db.prepare('update team_discussion set at=?,state=?,payload=?').run(1700000000000,'done',JSON.stringify(data))
+ const insert=h.db.prepare("insert into team_discussion values(?,?,'done',?,?)")
+ for(const override of [{initiator:h.other},{parent:h.other},{guild:h.other},{local:{...data.local,pin:'different'}}]){
+  insert.run(h.id(),h.thread,JSON.stringify({...data,...override,sent:{'4:claw':true}}),1699999999000)
+ }
+ h.discord.getBotStatus=role=>({enabled:true,state:role==='dot'?'attention':'online',verified:true})
+ await a.show(h.thread,h.initiator,true)
+ const text=h.sent[0].content
+ assert.match(text,/🟢Codex · 已回复 <t:1700000000:R> · gpt-6.3-astra\/medium/)
+ assert.match(text,/🟢Muse · 已回复/)
+ assert.match(text,/🟠Dot · 调用失败/)
+ assert.match(text,/OpenClaw · 暂无记录/)
+ assert.match(text,/实时模型额度未知/)
+ assert.doesNotMatch(text,/private_|evil-token/)
+ await a.refresh()
+ assert.equal(h.edits.length,0)
+})
+
+test('authorized parallel successor keeps the same card only on the original pinned project',async t=>{
+ const h=setup(t),a=h.open()
+ const d=JSON.parse(h.db.prepare('select payload from team_discussion').get().payload)
+ h.db.prepare("update team_discussion set state='done'").run()
+ await a.show(h.thread,h.initiator,true)
+ const id=h.id(),target={multi:true,pin:d.local.pin,alias:d.local.alias}
+ const team={...d,local:undefined,target,roles:['codex','antigravity'],parallelRead:true,gitTarget:true}
+ h.db.prepare("insert into team_discussion values(?,?,'running',?,2)").run(id,h.thread,JSON.stringify(team))
+ await a.refresh()
+ assert.equal(h.edits.at(-1).messageId,h.sent[0].id)
+ assert.match(h.edits.at(-1).content,/Codex · 并行分析中/)
+ h.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify({...team,sent:{'parallel:codex':true}}),id)
+ await a.refresh()
+ assert.match(h.edits.at(-1).content,/Codex · 已回复/)
+ await h.click(a,'stop')
+ assert.equal(h.stops.length,0)
+ await h.click(a,'stop',id)
+ assert.equal(h.stops.length,1)
+ h.db.prepare("delete from team_discussion where message=?").run(h.first)
+ await h.click(a,'stop',id)
+ assert.equal(h.stops.length,1)
 })

@@ -122,3 +122,12 @@ class Exploration(TestCase):
         self.assertIn('src/video_qos.rs',r['outline'].splitlines()[0])
         self.assertIn('src/tests/budget.rs [test]',r['outline'])
         self.assertIn('src/tests/budget.rs -> src/video_qos.rs',r['context'])
+
+    def test_explicit_file_ranked_above_common_path_matches(self):
+        for n in range(0,120):
+            self.write(f'service/file{n}.py','def service_handler(): pass')
+        self.write('service/test_feature_detail.py','def test_sample(): pass')
+        self.git('add','.')
+        self.git('commit','-m','test ranking')
+        result=explore(self.repo,self.git('rev-parse','HEAD'),'请只读检查 service/test_feature_detail.py 相关测试')
+        self.assertTrue(result['outline'].startswith('service/test_feature_detail.py [test]'))

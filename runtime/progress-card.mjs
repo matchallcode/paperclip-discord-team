@@ -71,6 +71,6 @@ export function finalReport(d,message){
   if(Array.isArray(cmd))rows.push((i+1)+' · '+line(cmd.join(' ')))
  }
  rows.push('### GitHub CI',line(d.ci?.summary)||'未核验','### 会话接手',...handoff({message},d),
-  d.merge?.status==='merged'?'已合并 · '+sha(d.merge.result?.mergeSha):'本报告不授权合并，最终合并须由发起人确认。')
+  d.merge?.status==='merged'?'已合并 · '+sha(d.merge.result?.mergeSha):d.autonomy?.agentMerge?'项目允许评审决定合并。仅在独立评审、测试和同一提交的 CI 全通过后复核，结果以合并回执为准。':'本报告不授权合并，最终合并须由发起人确认。')
  return redactText(rows.filter(Boolean).join('\n')).text
 }

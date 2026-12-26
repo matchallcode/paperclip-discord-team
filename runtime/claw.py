@@ -7,6 +7,7 @@ import shlex, re
 import select
 import secrets
 import time
+import remote_stop
 from deployment import deployment
 
 # Fixed server command. User text stays on stdin. Tool access is off by
@@ -223,6 +224,28 @@ PROGRESS = frozenset(b"""
 """.split())
 
 
+class StopRequested(Exception):pass
+
+
+def service(command,unit):
+    # Scope cancellation to the one-shot job, never the shared OpenClaw gateway.
+    if not re.fullmatch(r'pdt-claw-[a-f0-9]{32}\.service',unit):
+        raise ValueError('invalid_unit')
+    if command.startswith(CMD+' '):
+        command=CLOUD_CMD+command[len(CMD):]
+    if not command.startswith(CLOUD_CMD+' '):raise ValueError('invalid_command')
+    return command.replace('--pipe ', '--pipe --unit='+unit+' -p TimeoutStopSec=5 ',1)
+
+
+def stop_service(host,unit):
+    if not re.fullmatch(r'pdt-claw-[a-f0-9]{32}\.service',unit):
+        raise ValueError('invalid_unit')
+    cmd='sudo -n /usr/bin/systemctl stop '+unit+' && /usr/bin/systemctl is-active '+unit
+    cp=subprocess.run(SSH+[host,cmd],stdin=subprocess.DEVNULL,capture_output=True,timeout=18)
+    # A missing unit without a successful stop cannot prove termination.
+    return 'worker' if cp.returncode in (3,4) and cp.stdout.strip() in (b'inactive',b'unknown') else 'unknown'
+
+
 def drain(stream, notify, deadline):
     # Only fixed native event codes may precede the CLI's JSON envelope.
     pending = bytearray()
@@ -230,8 +253,12 @@ def drain(stream, notify, deadline):
     emitted = 0
     while True:
         left = deadline - time.monotonic()
-        if left <= 0 or not select.select([stream],[],[],left)[0]:
+        if left <= 0:
             raise subprocess.TimeoutExpired('openclaw',165)
+        inputs=[stream,3] if remote_stop.enabled() else [stream]
+        ready=select.select(inputs,[],[],left)[0]
+        if 3 in ready and remote_stop.requested():raise StopRequested()
+        if stream not in ready:continue
         block = os.read(stream.fileno(),65536)
         if not block:
             return bytes(pending)
@@ -289,12 +316,22 @@ def run(value, notify=None):
         while p.stdout.startswith(b'PDT_CLAW:'):
             p.stdout = p.stdout.partition(b'\n')[2]
         return extract(p)
+    if remote_stop.enabled():
+        if remote_stop.requested():return {"error":"remote_stopped"}
+        unit="pdt-claw-"+secrets.token_hex(16)+".service"
+        args[-1]=service(args[-1],unit)
     deadline = time.monotonic()+165
     with subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
         try:
             proc.stdin.write(payload)
             proc.stdin.close()
-            output = drain(proc.stdout,notify,deadline)
+            try:
+                output = drain(proc.stdout,notify,deadline)
+            except StopRequested:
+                try:code=stop_service(host,unit)
+                except Exception:code='unknown'
+                remote_stop.receipt(code)
+                return {"error":"remote_stopped"}
             result=extract(subprocess.CompletedProcess([],proc.wait(timeout=max(0,deadline-time.monotonic())),output),notify)
             if proof and "answer" in result:
                 first,_,answer=result["answer"].partition("\n")

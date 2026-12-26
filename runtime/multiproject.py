@@ -44,6 +44,12 @@ def project(q,root):
         from project_profiles import inventory
         return dict(ok=True, inventory=inventory())
     cwd=directory(q)
+    if q['op']=='parallel-read':
+        # Read the owner's committed local state, even when the configured
+        # delivery branch is ahead. Never stage local changes or contact GitHub.
+        from exploration import explore
+        base=local_snapshot.inspect(cwd)['baseSha']
+        return dict(ok=True,baseSha=base,**explore(cwd,base,q['brief']))
     copy_id=None
     if not (cwd/'.git').exists() or (cwd/'Cargo.toml').is_file():
         from detached_project import eligible,snapshot

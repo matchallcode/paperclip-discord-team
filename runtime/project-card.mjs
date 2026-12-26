@@ -1,3 +1,4 @@
+import {catalog} from './modelprefs.mjs'
 import {nativeOwner,bind,projects} from './workspace.mjs'
 import {dashboard} from './dashboard.mjs'
 import {createHash} from 'node:crypto'
@@ -14,6 +15,67 @@ export function describeSync(snapshot,t,fault,now=Date.now()/1000){
  '回填待处理 '+pending+' · 待核对 '+count(w.uncertain)+' · 已跳过 '+count(w.skipped)+' · 已写入 '+count(w.accepted),
  '失效附件 '+count(p?.invalidAttachments)+' · 本轮错误 '+count(p?.errors)].join('\n')
 }
+// Only render fixed labels, catalog entries and timestamps. Connection state
+// does not establish whether an upstream model can currently accept a job.
+function health(db,discord,names,t,scope,project){
+ const latest=new Map()
+ // Project ledgers can include large source reviews. Project only receipts,
+ // never model messages, attachments or tool arguments.
+ const rows=db.prepare(`SELECT state, at,
+    json_extract(payload,'$.local.role') AS role,
+    json_extract(payload,'$.development.status') AS status,
+    json_extract(payload,'$.parallelRead') AS parallel,
+    json_extract(payload,'$.models') AS models,
+    json_extract(payload,'$.sent') AS sent,
+    json_extract(payload,'$.fail') AS fail
+   FROM team_discussion WHERE thread=? AND json_valid(payload)
+    AND json_extract(payload,'$.guild')=? AND json_extract(payload,'$.parent')=?
+    AND json_extract(payload,'$.initiator')=?
+    AND coalesce(json_extract(payload,'$.local.alias'),json_extract(payload,'$.repo.alias'),json_extract(payload,'$.target.alias'))=?
+    AND coalesce(json_extract(payload,'$.local.pin'),json_extract(payload,'$.repo.pin'),json_extract(payload,'$.target.pin'))=?
+   ORDER BY at DESC,rowid DESC LIMIT 50`).all(t,scope.guild,scope.parent,scope.initiator,project.alias,project.pin)
+ for(const row of rows){
+  const models=JSON.parse(row.models||'{}'),sent=JSON.parse(row.sent||'{}'),fail=JSON.parse(row.fail||'{}')
+  const outcomes=new Map()
+  for(const [key,value] of Object.entries(sent)){
+   if(value!==true)continue
+   const match=/^(?:[0-9]+|parallel|criterion|decision):([a-z0-9]+)(?::[0-9]+)?$/.exec(key)
+   if(match)outcomes.set(match[1],'已回复')
+  }
+  for(const key of Object.keys(fail)){
+   const match=/^[0-9]+:([a-z0-9]+)$/.exec(key)
+   if(match)outcomes.set(match[1],'调用失败')
+  }
+  if(row.parallel){
+   for(const role of ['codex','antigravity']){
+    if(outcomes.has(role))continue
+    if(row.state==='running')outcomes.set(role,'并行分析中')
+    else if(row.state==='attention')outcomes.set(role,'未确认交付')
+    else if(row.state==='stopped')outcomes.set(role,'已停止跟进')
+   }
+  }
+  if(row.role){
+   if(row.status==='completed'&&sent['native:'+row.role]===true)outcomes.set(row.role,'已回复')
+   else if(row.state==='attention')outcomes.set(row.role,'任务待核对')
+   else if(row.state==='stopped')outcomes.set(row.role,'已停止跟进')
+   else if(row.state==='running'&&row.status==='executing')outcomes.set(row.role,'执行中')
+  }
+  for(const [role,status] of outcomes){
+   if(!Object.hasOwn(names,role)||latest.has(role))continue
+   const choice=models[role],options=catalog[role]
+   const model=options&&typeof choice?.model==='string'&&Object.hasOwn(options,choice.model)&&options[choice.model].includes(choice.effort)
+     ?' · '+choice.model+'/'+choice.effort:''
+   const time=count(Math.floor(row.at/1000))
+   latest.set(role,status+(time?' <t:'+time+':R>':'')+model)
+  }
+ }
+ return Object.entries(names).map(([role,name])=>{
+  const s=discord.getBotStatus(role)
+  const icon=s.state==='online'&&s.verified?'🟢':s.enabled?'🟠':'⚪'
+  return icon+name+' · '+(latest.get(role)||'暂无记录')
+ }).join('\n')
+}
+
 export function projectCards(runtime,names,stop){
  const {config,discord,store:{db}}=runtime
  const {guildId:g,parentChannelId:parent,allowedHumanDiscordUserIds:owners}=config.discord
@@ -24,9 +86,22 @@ export function projectCards(runtime,names,stop){
   const row=db.prepare('select * from team_discussion where thread=? order by at desc,rowid desc limit 1').get(t)
   if(!row||!owners.includes(u))return
   const d=JSON.parse(row.payload)
-  if(d.guild!==g||d.parent!==parent||d.initiator!==u||!d.local?.ownerTools||
-   !nativeOwner(d,d.local.role,runtime.ownerFile)||bind(d.local.alias,runtime.projectFile)!==d.local.pin)return
-  return row
+  if(d.guild!==g||d.parent!==parent||d.initiator!==u)return
+  const project=d.local||d.repo||d.target
+  if(!project||bind(project.alias,runtime.projectFile)!==project.pin)return
+  if(d.local){
+   if(d.local.ownerTools!==true||!nativeOwner(d,d.local.role,runtime.ownerFile))return
+  }else{
+   if(project.multi!==true||d.target&&(d.target.alias!==project.alias||d.target.pin!==project.pin))return
+   const grant=db.prepare(`SELECT json_extract(payload,'$.local.role') AS role
+    FROM team_discussion WHERE thread=? AND json_valid(payload)
+     AND json_extract(payload,'$.guild')=? AND json_extract(payload,'$.parent')=?
+     AND json_extract(payload,'$.initiator')=? AND json_type(payload,'$.local.ownerTools')='true'
+     AND json_extract(payload,'$.local.alias')=? AND json_extract(payload,'$.local.pin')=?
+    ORDER BY at DESC,rowid DESC LIMIT 1`).get(t,g,parent,u,project.alias,project.pin)
+   if(!grant||!nativeOwner(d,grant.role,runtime.ownerFile))return
+  }
+  return {...row,project,scope:d}
  }
  function sync(t){
   let snapshot
@@ -40,16 +115,13 @@ export function projectCards(runtime,names,stop){
    const row=current(t,u), prior=find(t)
    if(!row||prior&&prior.owner!==u||!prior&&!manual)return
    const summary=dashboard({db,text:'任务面板',owner:u,thread:t,parent}).split('\n').slice(1,3).join('\n').replace('开发与互审中','本机执行中')
-   const bots=Object.entries(names).map(([role,name])=>{
-    const s=discord.getBotStatus(role)
-    return (s.state==='online'&&s.verified?'🟢':s.enabled?'🟠':'⚪')+name
-   }).join('  ')
+   const bots=health(db,discord,names,t,row.scope,row.project)
    const active=['running','pending'].includes(row.state)
    const buttons=[['刷新状态','view'],['查看回填','queue'],['重新同步','sync'],...(active?[['停止本轮','stop']]:[])]
    const components=[{type:1,components:buttons.map(([label,a])=>({type:2,label,style:a==='stop'?4:2,custom_id:'team:project:'+a+':'+row.message}))}]
-   const text=['**项目状态** · '+summary,sync(t),'**Discord 连接** · 不代表模型额度',bots].join('\n')
+   const text=['**项目状态** · '+summary,sync(t),'**Discord 连接** · 本项目近 50 轮任务状态、发起时间及模型设置',bots,'实时模型额度未知，绿色仅表示 Discord 已连接。'].join('\n')
    // Keep the timestamp of the last visible change instead of editing every heartbeat.
-   const digest=createHash('sha256').update(JSON.stringify([text.replace(/<t:\d+:R>/g,'近期'),components])).digest('hex')
+   const digest=createHash('sha256').update(JSON.stringify([text.replace(/上次成功 <t:\d+:R>/g,'上次成功'),components])).digest('hex')
    if(!manual&&prior?.digest===digest)return
    const payload={content:text,components}
    let card=prior?.card

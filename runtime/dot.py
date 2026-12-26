@@ -1,6 +1,7 @@
 """Isolated native Paperclip OpenAI Dot. Never fall back to another agent."""
 import hashlib,json,os,stat,subprocess,sys,time,urllib.request,urllib.error,uuid
 from pathlib import Path
+import remote_stop
 from muse import cloud_request, existing, NoRedirect, Stop, emit, require, safe, RunProgress, wait_for_result
 
 from deployment import ROOT, read, deployment
@@ -52,6 +53,7 @@ class Dot:
         if owner_cloud:desc=cloud_request(text)
         payload=dict(projectId=self.project,assigneeAgentId=self.agent,responsibleUserId=self.user,
             title='[Discord '+self.role.capitalize()+' '+key[:16]+'] '+('云端任务' if owner_cloud else '只读讨论'),description=desc,status='todo',idempotencyKey='discord-'+self.role+':'+key)
+        if remote_stop.requested():return dict(error="remote_stopped")
         x=existing(self,payload['title'],desc) if recover_only else self.api(self.root+'issues',payload)
         i=x.get('issue',x)
         self.validate(i)

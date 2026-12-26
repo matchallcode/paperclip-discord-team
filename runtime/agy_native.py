@@ -138,6 +138,8 @@ class _ACP:
             if not line.endswith(b'\n'):
                 break
             obj = json.loads(line)
+            if hasattr(self.child,'_pdt_activity'):
+                self.child._pdt_activity.touch(obj)
             if obj.get('jsonrpc') != '2.0':
                 break
             if 'method' not in obj:
@@ -381,8 +383,8 @@ def _client(cwd, session, event, permission, binary=None, *, read_only=False, de
                PATH='/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin',
                AGY_CLI_DISABLE_AUTO_UPDATE='1')
     if network:
-        from codex_native import _local_path
-        env['PATH'] = _local_path()
+        from dev_env import environment
+        env.update(environment(cwd,owner=owner_tools))
     if type(owner_tools) is not bool or (owner_tools and
             (read_only is not False or network is not True or not callable(permission))):
         raise AgyError('agy_owner_scope')
@@ -413,7 +415,9 @@ def _process(cmd, cwd, env, session, event, permission):
         # Leave time for a bounded retry of read-only model turns inside
         # the parent job deadline. Interactive development keeps its full window.
         budget = 600 if '--include-default-customizations=false' in cmd else 2500
-        timer = threading.Timer(budget if event else 25, child.kill)
+        from native_activity import NativeTimer
+        timer = (NativeTimer(child) if event and '--dangerously-skip-permissions' in cmd
+                 else threading.Timer(budget if event else 25, child.kill))
         timer.daemon = True
         timer.start()
         client = _ACP(child, cwd, session, event, permission)
@@ -422,7 +426,10 @@ def _process(cmd, cwd, env, session, event, permission):
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise AgyError('invalid_stream', client.sid) from exc
         finally:
-            timer.cancel()
+            try:
+                timer.cancel()
+            except TimeoutError:
+                raise AgyError('native_activity_timeout', client.sid) from None
             if child.poll() is None:
                 child.stdin.close()
                 try:

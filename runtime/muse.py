@@ -12,6 +12,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import remote_stop
 from deployment import ROOT as LIVE, read
 API = "http://127.0.0.1:43122/api/"
 NODE = "/opt/homebrew/opt/node@24/bin/node"
@@ -266,6 +267,7 @@ def wait_for_result(board, issue, provider, progress):
     if progress:
         progress.once('issue_bound')
     while time.monotonic() < deadline:
+        if remote_stop.requested():return remote_stop.cancel(board,issue)
         delay = 2
         try:
             answer = result(board, issue, provider, progress)
@@ -281,7 +283,7 @@ def wait_for_result(board, issue, provider, progress):
             progress.once('slow_worker')
         if delay > 2 and progress:
             progress.once('retry')
-        time.sleep(delay)
+        if remote_stop.requested(delay):return remote_stop.cancel(board,issue)
     if progress:
         progress.once('timeout')
     return dict(error=provider + '_pending_timeout', issueId=issue)
@@ -294,6 +296,7 @@ def main():
     board.check()
     progress=RunProgress()
     progress.once('binding_verified')
+    if remote_stop.requested():return emit(error="remote_stopped")
     issue=board.create(text,msg["session"],msg.get("recoverOnly") is True,owner_cloud=msg.get("ownerCloud") is True)
     emit(pending=True,issueId=issue)
     emit(**wait_for_result(board,issue,'muse',progress))

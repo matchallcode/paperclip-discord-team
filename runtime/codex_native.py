@@ -12,18 +12,8 @@ _DEFAULT = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/
 _TEST = re.compile(r'\b(?:pytest|unittest|vitest|jest|ctest|xcodebuild\s+test|(?:cargo|go|flutter|npm|pnpm|yarn)\s+(?:run\s+)?test)\b|--test\b')
 
 def _local_path():
-    # launchd supplies a minimal path. Never source shell profiles or pass
-    # through the user's credential-bearing environment to expand it.
-    roots = ('/opt/homebrew/opt/node@24/bin', '/opt/homebrew/bin', '/opt/homebrew/sbin',
-             '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin',
-             '/opt/homebrew/opt/go@1.26/bin', '/opt/homebrew/opt/python@3.13/libexec/bin',
-             '/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home/bin',
-             '/opt/homebrew/share/google-cloud-sdk/bin')
-    user = ('.local/bin', 'bin', '.cargo/bin', 'go/bin', '.elan/bin', '.orbstack/bin',
-            'Developer/flutter/bin', '.pub-cache/bin', 'Library/Android/sdk/platform-tools',
-            'Library/Android/sdk/cmdline-tools/latest/bin')
-    paths = [*roots, *(str(Path.home()/name) for name in user)]
-    return os.pathsep.join(path for path in paths if os.pathsep not in path and Path(path).is_dir())
+    from dev_env import environment
+    return environment()['PATH']
 
 
 def _uuid(value):
@@ -65,7 +55,8 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
     args+=['-']
     env={k:os.environ[k] for k in ('HOME','LANG','PATH','USER','TMPDIR','CODEX_HOME') if k in os.environ}
     if network:
-        env['PATH']=_local_path()
+        from dev_env import environment
+        env.update(environment(root,owner=owner_tools))
     sid,answer,done=None,None,False
     if read_only:
         permission=lambda _:False
@@ -79,7 +70,8 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
     bootstrap=Path.home() if owner_tools and root.is_relative_to(Path.home()/'Documents') else root
     with subprocess.Popen(args,cwd=bootstrap,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as proc:
-        timer=threading.Timer(1800,proc.kill)
+        from native_activity import NativeTimer
+        timer=NativeTimer(proc) if owner_tools else threading.Timer(1800,proc.kill)
         timer.daemon=True
         timer.start()
         try:
@@ -240,8 +232,10 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
                                    input=[{'type':'text','text':prompt}]))['turn']['id']
     answer = None
     edits, reviewed, cancelled = {}, set(), False
-    for line in proc.stdout:
-        obj = json.loads(line)
+    from codex_interactive import messages, respond
+    steer = getattr(event,'steer_message',None) if owner_tools else None
+    for obj in messages(proc,sid,tid,send,event,steer):
+        if hasattr(proc,'_pdt_activity'):proc._pdt_activity.touch(obj)
         method, p = obj.get('method'), obj.get('params',{})
         if 'id' in obj:
             if method in ('item/commandExecution/requestApproval','item/fileChange/requestApproval'):
@@ -252,6 +246,12 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
                 accepted = not cancelled and ok and _review(root,method,p,edits.pop(item_id,None),permission)
                 cancelled = not accepted
                 send(id=obj['id'],result={'decision':'accept' if accepted else 'cancel'})
+            elif method in ('item/tool/requestUserInput','mcpServer/elicitation/request'):
+                ask=getattr(event,'question',None) if owner_tools and not cancelled else None
+                result=respond(method,p,sid,tid,ask)
+                send(id=obj['id'],result=result)
+                if ask and (result.get('answers')=={} or result.get('action')=='cancel'):
+                    event('question_cancelled')
             else:
                 send(id=obj['id'],error={'code':-32601,'message':'Unsupported request'})
             continue

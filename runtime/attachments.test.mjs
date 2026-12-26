@@ -1,0 +1,124 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {mkdtemp,readFile,writeFile,rm,stat,symlink,mkdir,realpath} from 'node:fs/promises'
+import {join} from 'node:path'
+import {tmpdir} from 'node:os'
+import {normalizeWireDiscordMessage} from './build/discord-client.js'
+import {bind} from './workspace.mjs'
+import {stageAttachments,attachmentPrompt} from './attachments.mjs'
+
+const guild='120000000000000000',parent='120000000000000001',initiator='120000000000000002'
+const scope={guild,parent,initiator}
+const id='120000000000000003',channel='120000000000000004'
+const data=Buffer.from('sample logs\n')
+const item=(filename='private.log',bytes=data,key='120000000000000005')=>({
+ id:key,filename,size:bytes.length,url:'https://cdn.discordapp.com/attachments/'+channel+'/'+key+'/'+filename+'?hm=private',
+ proxy_url:'https://example.invalid/proxy',description:'never embed this instruction'
+})
+const incoming=(attachments=[item()],other={})=>normalizeWireDiscordMessage({
+ channel_id:channel,id,author:{id:initiator},guild_id:guild,attachments,content:'',...other
+})
+async function fixture(t){
+ const root=await realpath(await mkdtemp(join(tmpdir(),'pdt uploads ')))
+ t.after(()=>rm(root,{force:true,recursive:true}))
+ const project=join(root,'app'),projectFile=join(root,'projects.json'),ownerFile=join(root,'owner-tools.json')
+ await mkdir(project)
+ await writeFile(projectFile,JSON.stringify({app:project}),{mode:0o600})
+ await writeFile(ownerFile,JSON.stringify({...scope,enabled:true}),{mode:0o600})
+ const local={alias:'app',role:'codex',pin:bind('app',projectFile),ownerTools:true}
+ const opts={root,ownerFile,projectFile,fetchImpl:async()=>new Response(data)}
+ return {root,local,opts}
+}
+test('gateway preserves only the attachment fields needed by the private owner path',()=>{
+ const m=incoming()
+ assert.equal(m.content,'')
+ assert.deepEqual(Object.keys(m.attachments[0]),['id','filename','size','url'])
+ assert.equal(incoming([], {edited_timestamp:'edited'}).editedTimestamp,'edited')
+ assert.equal(incoming([]).attachments,undefined)
+})
+test('private staging, redaction, idempotent delivery and execution integrity',async t=>{
+ const {local,opts}=await fixture(t)
+ const log=Buffer.from('Authorization: Bearer ' + 'x'.repeat(25))
+ const png=Buffer.from('89504e470d0a1a0a','hex')
+ const m=incoming([item('sample.log',log),item('test.png',png,'120000000000000006')])
+ opts.fetchImpl=async (url,init)=>{
+  assert.equal(init.credentials,'omit')
+  assert.equal(init.redirect,'error')
+  assert.equal(init.headers,undefined)
+  return new Response(url.pathname.endsWith('.log')?log:png)
+ }
+ const uploads=await stageAttachments(m,local,scope,opts)
+ assert.deepEqual(uploads,await stageAttachments(m,local,scope,opts))
+ assert.equal(uploads[0].redacted,true)
+ assert.doesNotMatch(JSON.stringify(uploads),/sample|hm=|x{12}/)
+ const text=await attachmentPrompt(id,{...local,uploads},opts)
+ assert.match(text,/untrusted/)
+ const [a,b]=text.trim().split('\n').slice(1).map(x=>JSON.parse(x))
+ assert.doesNotMatch(await readFile(a.path,'utf8'),/x{12}/)
+ assert.deepEqual(await readFile(b.path),png)
+ assert.equal((await stat(b.path)).mode&0o777,0o600)
+ await assert.rejects(attachmentPrompt(channel,{...local,uploads},opts))
+ await writeFile(b.path,Buffer.alloc(png.length))
+ await assert.rejects(attachmentPrompt(id,{...local,uploads},opts))
+})
+test('never fetch for other owners, channels, edited messages, invalid origin, project changes or limits',async t=>{
+ const {local,opts}=await fixture(t)
+ let calls=0
+ opts.fetchImpl=()=>{calls++;return new Response(data)}
+ const a=item()
+ for(const msg of [incoming([a],{author:{id:channel}}),incoming([a],{channel_id:parent}),
+  incoming([a],{edited_timestamp:'1'}),incoming([a],{webhook_id:parent}),incoming([a],{guild_id:parent}),
+  incoming([{...a,url:a.url.replace('.com/','.com.evil.invalid/')}]),incoming([{...a,id:parent}]),
+  incoming([item('file.exe')]),incoming([{...a,size:21*1024*1024}]),incoming([null])])
+  await assert.rejects(stageAttachments(msg,local,scope,opts),/attachment_unavailable/)
+ for(const changed of [{pin:'0'.repeat(64)},{ownerTools:false},{role:'muse'}])
+  await assert.rejects(stageAttachments(incoming(),{...local,...changed},scope,opts))
+ assert.equal(calls,0)
+})
+test('refuses oversize or mislabeled bodies, redirects, unsafe private directories',async t=>{
+ const {root,local,opts}=await fixture(t)
+ for(const fetchImpl of [()=>new Response(data,{status:302}),()=>new Response(Buffer.alloc(data.length+1)),
+  ()=>new Response(Buffer.alloc(data.length)),()=>new Response('short')])
+  await assert.rejects(stageAttachments(incoming(),local,scope,{...opts,fetchImpl}))
+ await assert.rejects(stageAttachments(incoming([item('fake.png')]),local,scope,opts))
+ await symlink(root,join(root,'handoffs'))
+ await assert.rejects(stageAttachments(incoming(),local,scope,opts))
+})
+
+test('live router handles owner uploads once and follows an original project thread without text',async t=>{
+ const {harness}=await import('./offline-fixture.mjs')
+ const {opts,root}=await fixture(t)
+ const h=harness({projectFile:opts.projectFile})
+ const {guildId,parentChannelId}=h.runtime.config.discord
+ h.runtime.ownerFile=opts.ownerFile
+ h.runtime.attachmentRoot=root
+ let calls=0
+ h.runtime.attachmentFetch=async()=>{calls++;return new Response(data)}
+ await writeFile(opts.ownerFile,JSON.stringify({guild:guildId,parent:parentChannelId,initiator:h.owner,enabled:true}))
+ h.db.prepare('insert into team_models values (?,?,?)').run(h.owner,JSON.stringify({codex:{model:'gpt-6.3-astra',effort:'medium'}}),h.id())
+ const thread=await h.send('本机 app 确认项目')
+ assert.equal(h.row(thread).state,'done')
+ const post=async(channelId,content,owner=h.owner)=>{
+  const messageId=h.id(),tag=h.bots.codex.botUserId,a=item()
+  a.url=a.url.replace(channel,channelId)
+  const message=incoming([a],{content:content?'<@'+tag+'> '+content:'',id:messageId,guild_id:guildId,
+    channel_id:channelId,author:{id:owner},mentions:content?[{id:tag,bot:true}]:[]})
+  await Promise.all(['paperclip','codex'].map(receivedByBot=>h.runtime.coordinator.inboundRouter.handleInboundMessage({receivedByBot,message})))
+  for(let i=0;i<100&&h.row(messageId)?.state==='running';i++)await new Promise(resolve=>setTimeout(resolve,5))
+  return h.row(messageId)
+ }
+ await post(thread,'',h.other)
+ assert.equal(calls,0)
+ for(const [at,body] of [[parentChannelId,'本机 app 检查附件'],[thread,'']]){
+  const row=await post(at,body)
+  assert.equal(row?.thread,thread)
+  assert.equal(row.state,'done')
+  assert.doesNotMatch(row.payload,/cdn\.discordapp|hm=private|private\.log/)
+  const {local}=h.executions.at(-1).input
+  assert.match(local.prompt,/Discord attachments/)
+  assert.match(local.prompt,/\.log/)
+  assert.doesNotMatch(local.prompt,/cdn\.discordapp|hm=private|private\.log/)
+ }
+ assert.equal(calls,2)
+ assert.equal(h.executions.length,3)
+})

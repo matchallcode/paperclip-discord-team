@@ -80,7 +80,62 @@ def _refresh(target,cwd,sessions,tag,role):
     return path,digest,bool(body),invalid
 
 
-def _offer(target,cwd,sid,path,digest):
+def _discord_snapshot(scope,pair,role):
+    """Only verified final peer answers, never raw requests, files or tool events."""
+    from native_writeback import _report
+    thread,cwd,pin,sessions,tag=pair
+    try:
+        cfg=_json(ROOT/'deployment.json')
+    except FileNotFoundError:
+        return
+    bot=cfg['apps'][role]
+    if ((cfg['guild'],cfg['channel'])!=scope[:2] or not re.fullmatch('[0-9]{17,20}',bot)
+            or owner()!=scope):
+        return
+    key='native:'+role
+    records=[]
+    with closing(sqlite3.connect((ROOT/'discord.sqlite').as_uri()+'?mode=ro',uri=True,timeout=.4)) as db:
+        rows=db.execute("""SELECT message,payload FROM team_discussion
+          WHERE state='done' AND thread=? AND json_extract(payload,'$.guild')=?
+          AND json_extract(payload,'$.parent')=? AND json_extract(payload,'$.initiator')=?
+          AND json_extract(payload,'$.local.pin')=? AND json_extract(payload,'$.local.role')=?
+          AND json_extract(payload,'$.development.result.session')=?
+          AND json_extract(payload,'$.development.authorization')='owner-native'
+          AND json_extract(payload,'$.development.status')='completed'
+          AND json_extract(payload,'$.development.approvedBy')=?
+          AND json_type(payload,'$.local.githubReview') IS NULL ORDER BY at,rowid""",
+          (thread,*scope,pin,role,sessions[role],scope[-1]))
+        for msg,payload in rows:
+            d=json.loads(payload)
+            delivered=d['development']['result'].get('delivered') or {}
+            receipts=d.get('receipts') or {}
+            count=sum(k.startswith(key+':') for k in receipts)
+            if (not re.fullmatch('[0-9]{17,20}',msg) or d['local'].get('ownerTools') is not True
+                    or d.get('roles')!=[role] or d.get('sent',{}).get(key) is not True
+                    or not isinstance(d.get('text'),str) or d['local'].get('prompt')!=d['text']
+                    or delivered.get('bot')!=bot or not count
+                    or not all(re.fullmatch('[0-9]{17,20}',receipts.get(key+':'+str(i),''))
+                               for i in range(count))):
+                continue
+            answer,reason=_report(cwd,delivered.get('answer'))
+            if not reason:
+                source=hashlib.sha256((tag+role+msg).encode()).hexdigest()
+                records.append(json.dumps(dict(source=source,role=role,answer=answer),ensure_ascii=False)+'\n')
+    target=_directory(ROOT,thread)
+    path=target/(tag+'-'+role+'-discord.jsonl')
+    body=''.join(records)
+    if path.exists():
+        private(path,stat.S_ISREG)
+        if path.read_bytes()!=body.encode():_save(target,path.name,body)
+    elif body:_save(target,path.name,body)
+    return path if body else None
+
+
+def _offer(target,cwd,sid,path,digest,delivery=None):
+    reference=_reference(path,'Antigravity')
+    if delivery:
+        reference+='\n'+_reference(delivery,'Antigravity Discord')
+        digest=hashlib.sha256(digest.encode()+delivery.read_bytes()).hexdigest()
     from native_writeback import inject
     ack=path.with_suffix('.offer')
     if ack.exists():
@@ -90,7 +145,7 @@ def _offer(target,cwd,sid,path,digest):
     def record(state):
         _save(target,ack.name,json.dumps(dict(digest=digest,state=state,retry=time.time()+60)))
     record('uncertain')
-    state=inject(cwd,sid,'PDT-'+digest,_reference(path,'Antigravity'))
+    state=inject(cwd,sid,'PDT-'+digest,reference)
     record(state)
     return state
 
@@ -107,16 +162,17 @@ def _project(scope,pair,entry,stats):
         try:
             if owner()!=scope:raise PermissionError()
             target=_directory(ROOT,thread)
+            delivery=_discord_snapshot(scope,pair,role)
             path,digest,nonempty,count=_refresh(target,cwd,sessions,tag,role)
             invalid+=count
-            if role=='antigravity' and nonempty:
+            if role=='antigravity' and (nonempty or delivery):
                 with (ROOT/'workspace-locks'/pin).open('a') as lock:
                     try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                     except BlockingIOError:state='busy'
                     else:
                         if owner()!=scope or not any(tag==p[-1] for p in pairs(scope)):
                             raise PermissionError()
-                        state=_offer(target,cwd,sessions['codex'],path,digest)
+                        state=_offer(target,cwd,sessions['codex'],path,digest,delivery)
                     stats[state]=stats.get(state,0)+1
         except Exception:
             entry['errors']+=1
@@ -197,14 +253,19 @@ def pre_invocation(data):
     if len(matches)!=1:return
     thread,cwd,_,_,tag=matches[0]
     path=_directory(ROOT,thread)/(tag+'-codex.jsonl')
-    if not path.exists():return
-    private(path,stat.S_ISREG)
-    if path.stat().st_size==0:return
-    stamp=path.with_suffix('.seen')
-    revision=str(path.stat().st_mtime_ns)
-    if stamp.exists() and _json(stamp)==revision:return
-    _save(path.parent,stamp.name,json.dumps(revision))
-    return {'injectSteps':[{'systemMessage':{'systemMessage':_reference(path,'Codex')}}]}
+    delivery=_discord_snapshot(scope,matches[0],'codex')
+    refs=[]
+    for source,label in ((path,'Codex'),(delivery,'Codex Discord')):
+        if not source or not source.exists():continue
+        private(source,stat.S_ISREG)
+        if source.stat().st_size==0:continue
+        stamp=source.with_suffix('.seen')
+        revision=str(source.stat().st_mtime_ns)
+        if stamp.exists() and _json(stamp)==revision:continue
+        _save(source.parent,stamp.name,json.dumps(revision))
+        refs.append(_reference(source,label))
+    if refs:
+        return {'injectSteps':[{'systemMessage':{'systemMessage':'\n'.join(refs)}}]}
 
 
 if __name__=='__main__':
