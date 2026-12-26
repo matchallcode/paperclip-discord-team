@@ -994,11 +994,12 @@ export class DiscordMultiBotClient implements DiscordApi {
   async listChannelMessages(
     role: BotRole,
     channelId: string,
-    options: { after?: string; limit?: number } = {}
+    options: { after?: string; before?: string; limit?: number } = {}
   ): Promise<DiscordMessage[]> {
     const query = new URLSearchParams();
     query.set("limit", String(Math.min(Math.max(options.limit ?? 50, 1), 100)));
     if (options.after) query.set("after", options.after);
+    if (options.before) query.set("before", options.before);
 
     const rawList = await this.request<Array<Record<string, unknown>>>(
       role,
@@ -1006,7 +1007,8 @@ export class DiscordMultiBotClient implements DiscordApi {
       Routes.channelMessages(channelId),
       { query }
     );
-    return (Array.isArray(rawList) ? rawList : []).map(normalizeWireDiscordMessage);
+    if (!Array.isArray(rawList)) throw new Error("Invalid Discord message history");
+    return rawList.map(normalizeWireDiscordMessage);
   }
 
   async respondToInteraction(

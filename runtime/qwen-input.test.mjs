@@ -66,3 +66,36 @@ test('GitHub requests require the shared pinned review route',async t=>{
   await assert.rejects(qwenInput({...input,prompt,mode:'review'}),/qwen_review_route/)
  }
 })
+test('a request for selected findings or a mixed request always reaches the reviewer',async t=>{
+ const input=await fixture(t),cwd=input.attachmentRoot
+ const git=(...args)=>execFileSync('/usr/bin/git',['-c','user.name=test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false',...args],{cwd})
+ git('init','-q')
+ const file=join(cwd,'pages[slug].ts')
+ await writeFile(file,'const value=1\n')
+ git('add','pages[slug].ts')
+ git('commit','-qm','base')
+ await writeFile(file,'const value=2\n')
+ git('add','pages[slug].ts')
+ const ask=prompt=>qwenInput({...input,prompt,mode:'review'})
+ for(const prompt of ['审查未提交差异，只报告 P1 问题','只报告未提交的风险数量','未提交改了多少个文件，并审查问题','review staged diff, report bug count only']){
+  const result=await ask(prompt)
+  assert.match(result.extra,/\+const value=2/)
+  assert.equal(result.answer,undefined)
+ }
+ await writeFile(file,'const value=1\n')
+ for(const prompt of ['审查已暂存变更','review git diff --cached','review staged changes']){
+  const staged=await ask(prompt)
+  assert.match(staged.extra,/\+const value=2/)
+  assert.match(staged.evidence,/暂存区相对 HEAD/)
+ }
+ for(const prompt of ['审查未暂存变更','review unstaged changes','review git diff']){
+  const unstaged=await ask(prompt)
+  assert.match(unstaged.extra,/\+const value=1/)
+  assert.match(unstaged.evidence,/工作区相对暂存区/)
+ }
+ const both=await ask('审查已暂存和未暂存变更')
+ assert.match(both.extra,/\+const value=1/)
+ assert.match(both.extra,/\+const value=2/)
+ assert.match((await ask('只报告未提交差异的数量')).answer,/已跟踪变更 0 个/)
+ assert.match((await ask('只报告已暂存变更数量')).answer,/已跟踪变更 1 个/)
+})

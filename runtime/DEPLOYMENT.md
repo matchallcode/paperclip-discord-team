@@ -377,12 +377,33 @@ put credentials in messages. No idle probing runs. After a failure the next
 request after cooldown first checks availability twice. Models do not run
 tools. A classification result only applies to its own active task.
 
-Run `python3 -B resource_snapshot.py` to sample local usage. The optional
-`rotate_logs.py --apply` hook belongs before opening server.log in the
-Paperclip launcher. It archives idle large logs after digest verification
-and never prunes existing archives. It does not cap a running log. Backfill
-only recovers recent eligible project requests and follow-ups, not an
-arbitrary backlog or interrupted side effects.
+Run `python3 -B resource_snapshot.py` to sample local usage. The
+`serverLogs` field covers the old server.log, open segments and archives
+in the private runtime directory. Its 128 MiB allocation budget triggers
+`overBudget` in snapshots and rotation receipts. It never prunes history.
+
+On macOS, install `stream-logs` (0700) next to `rotate_logs.py`. In the
+existing Bash Paperclip launcher, keep the current environment, private
+absolute `base` and working directory and replace the log redirection at
+the next planned start. Leave the active file untouched until then.
+
+```bash
+umask 077
+/opt/homebrew/bin/python3 -B "$base/rotate_logs.py" --apply || true
+if [[ -x /usr/sbin/rotatelogs && -x "$base/stream-logs" ]]; then
+  exec node --import tsx src/index.ts > >("$base/stream-logs") 2>&1
+fi
+exec node --import tsx src/index.ts >> "$base/server.log" 2>&1
+```
+
+Node remains the main process. macOS rotatelogs appends stdout and stderr
+to `server.log.<launch UUID>.<epoch>` with a 16 MiB target. Same-second
+bursts may exceed it. Only previously closed, idle files are compressed
+after identity checks and a decompressed digest comparison. Startup retries
+the old server.log and up to four leftover segments. Check the launch log
+for receipts. To roll back, restore the original append redirection on
+the next start. Backfill covers recent eligible project requests and
+follow-ups only. Interrupted side effects require separate verification.
 
 ## 接入 Grok Bot
 
@@ -439,3 +460,11 @@ output for routing, and image_url data URIs for visual hints.
 Only eligible short routing requests can fall back to OpenAI. The coordinator
 does not forward images, history, code or failure evidence to that fallback.
 User-selected native clients and reviewers retain their own provider settings.
+
+### 项目上下文、断点和交付核对
+
+- 在绑定项目串内直接回复旧消息，桥接器按用户、服务器、频道、原串、项目绑定与已交付回执核对来源。普通讨论不会覆盖项目绑定。引用内容只作历史资料。一般助手的桌面权限不随项目引用传递。
+- 「项目状态」查看执行者、已交付内容、最近进展和可用操作。Windows 本地摘要沿用现有优先级队列，在最多 32 个待处理范围内合并同一绑定的排队更新，仅保存任务引用。摘要可能跳过，原交付记录仍在。停止后先检查原生客户端和远程回执，已发出的外部动作不保证回滚。
+- 远端仍运行时继续查原工单。远端结束且缺少可交付回复，在同步宽限后释放讨论串。使用「继续跟踪」核实原单。反重力回执截断时直接核对原会话。Codex 同轮插话按顺序合并。
+- Qwen4 接续写任务时按工具操作参数摘要排除已执行动作，不能识别所有等价命令。旧断点缺少执行凭证时先核对实际结果。明确要求「禁止覆盖」启用独占创建，该轮不提供 shell 和编辑。项目审查可分别指定「已暂存」「未暂存」，以 HEAD 为基准的净差异不含未跟踪内容。
+- 出站核对按 Discord 游标向前最多查 10 页，每页 100 条。查询不完整时保留未知投递状态，人工核对后再决定是否重发。

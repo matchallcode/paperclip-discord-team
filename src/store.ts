@@ -2009,35 +2009,45 @@ export class StateStore {
     return rows.map(mapOutboxRow);
   }
 
-  listOutboxByStatus(status: OutboxStatus, limit = 100): OutboxDeliveryRecord[] {
+  listOutboxByStatus(status: OutboxStatus, limit = 100, roles?: BotRole[]): OutboxDeliveryRecord[] {
     const rows = this.db
-      .prepare("SELECT * FROM outbox_deliveries WHERE status = ? ORDER BY id ASC LIMIT ?")
-      .all(status, limit) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM outbox_deliveries WHERE status = :status
+        AND (:roles IS NULL OR bot_role IN (SELECT value FROM json_each(:roles)))
+        ORDER BY id ASC LIMIT :size`)
+      .all({ status, size: limit, roles: roles ? JSON.stringify(roles) : null }) as Record<string, unknown>[];
     return rows.map(mapOutboxRow);
   }
 
-  /**
-   * Returns (threadId, botRole) lanes that currently have an earlier row blocked
-   * in delivery_unknown, in_flight, or deferred pending retry (next_retry_at > nowIso),
-   * along with the lowest blocked outbox ID so later chunks/messages cannot leapfrog (A05).
-   */
-  listBlockedOutboxLanes(
-    nowIso = new Date().toISOString()
-  ): Array<{ threadId: string; botRole: BotRole; minBlockedId: number }> {
-    const rows = this.db
-      .prepare(
-        `SELECT thread_id, bot_role, MIN(id) AS min_blocked_id
-         FROM outbox_deliveries
-         WHERE status IN ('delivery_unknown', 'in_flight')
-            OR (status = 'pending' AND next_retry_at IS NOT NULL AND next_retry_at > ?)
-         GROUP BY thread_id, bot_role`
+  // Rank only narrow keys. Payloads are fetched for the selected batch, never for
+  // an offline backlog. A lane stops at its first in-flight, unknown or deferred row.
+  selectOutboxBatch(nowIso: string, limit: number, online: BotRole[], onlyRole?: BotRole) {
+    const rows = this.db.prepare(`
+      WITH lanes AS (
+        SELECT id, bot_role, status, next_retry_at,
+          ROW_NUMBER() OVER lane AS position,
+          MAX(status != 'pending' OR COALESCE(next_retry_at > :now, 0)) OVER lane AS blocked
+        FROM outbox_deliveries
+        WHERE status IN ('pending', 'delivery_unknown', 'in_flight')
+          AND (:role IS NULL OR bot_role = :role)
+        WINDOW lane AS (PARTITION BY thread_id, bot_role ORDER BY id ROWS UNBOUNDED PRECEDING)
+      ), due AS (
+        SELECT id, position, blocked, bot_role IN (SELECT value FROM json_each(:online)) AS available
+        FROM lanes WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= :now)
+      ), batch AS (
+        SELECT id FROM due WHERE available AND NOT blocked ORDER BY position, id LIMIT :size
+      ), stats AS (
+        SELECT COUNT(*) FILTER (WHERE blocked) AS backpressure,
+               COUNT(*) FILTER (WHERE NOT available AND position = 1) AS offline
+        FROM due
       )
-      .all(nowIso) as Record<string, unknown>[];
-    return rows.map((r) => ({
-      threadId: String(r.thread_id),
-      botRole: String(r.bot_role) as BotRole,
-      minBlockedId: Number(r.min_blocked_id)
-    }));
+      SELECT stats.*, d.* FROM stats LEFT JOIN batch ON true
+      LEFT JOIN outbox_deliveries d ON d.id = batch.id ORDER BY batch.id
+    `).all({ now: nowIso, role: onlyRole ?? null, online: JSON.stringify(online), size: limit }) as Record<string, unknown>[];
+    return {
+      pending: rows.filter(r => r.id != null).map(mapOutboxRow),
+      skippedOrderedBackpressure: Number(rows[0]!.backpressure),
+      skippedBotOffline: Number(rows[0]!.offline)
+    };
   }
 
   listOutboxForThread(threadId: string): OutboxDeliveryRecord[] {
@@ -2073,14 +2083,29 @@ export class StateStore {
     return Number(res.changes);
   }
 
+  // The sole writer can interleave a retract, reconnect or second poll while
+  // a REST probe awaits a page. A stale probe must never reopen a newer attempt.
+  isCurrentOutboxAttempt(row: OutboxDeliveryRecord): boolean {
+    return Boolean(this.db.prepare(
+      "SELECT 1 FROM outbox_deliveries WHERE id = ? AND status = ? AND attempts = ? AND updated_at = ?"
+    ).get(row.id, row.status, row.attempts, row.updatedAt));
+  }
+
   markOutboxInFlight(id: number, nowIso = new Date().toISOString()): boolean {
     const res = this.db
       .prepare(
         `UPDATE outbox_deliveries
          SET status = 'in_flight', attempts = attempts + 1, updated_at = ?
-         WHERE id = ? AND status = 'pending'`
+         WHERE id = ? AND status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= ?)
+           AND NOT EXISTS (
+             SELECT 1 FROM outbox_deliveries earlier
+             WHERE earlier.status IN ('pending', 'in_flight', 'delivery_unknown')
+               AND earlier.id < outbox_deliveries.id
+               AND earlier.thread_id = outbox_deliveries.thread_id
+               AND earlier.bot_role = outbox_deliveries.bot_role
+           )`
       )
-      .run(nowIso, id);
+      .run(nowIso, id, nowIso);
     return Number(res.changes) === 1;
   }
 

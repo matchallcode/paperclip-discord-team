@@ -149,6 +149,18 @@ def _live_command(receipt):
     return False
 
 
+def planner_reply(row):
+    """Same visible-final gate for live delivery and history. Never chase hidden logs."""
+    if (row.get('type') == 'PLANNER_RESPONSE' and row.get('source') == 'MODEL'
+            and row.get('status') == 'DONE' and not row.get('tool_calls') and not row.get('toolCalls')):
+        if row.get('truncated_fields') or row.get('truncatedFields'):
+            return None, True
+        body = row.get('content')
+        if isinstance(body, str) and body.strip():
+            return body.strip(), False
+    return None, False
+
+
 def wait_reply(sid, cursor, marker, model, event, timeout=None):
     from native_activity import Budget
     bound, offset, anchor = cursor
@@ -156,7 +168,7 @@ def wait_reply(sid, cursor, marker, model, event, timeout=None):
         raise AgyError('desktop_session')
     receipt = _receipt(sid,marker)
     budget = Budget() if timeout is None else Budget(total=timeout)
-    matched = False
+    matched = truncated = False
     answer = None
     while budget.live(lambda:_live_command(receipt)):
         try:
@@ -187,7 +199,6 @@ def wait_reply(sid, cursor, marker, model, event, timeout=None):
                         if row.get('model') != model:
                             raise AgyError('antigravity_model_mismatch',sid)
                         # Never pass through tool requests, hidden reasoning or metadata.
-                        answer = None
                         # Some App builds encode tools on the planner row,
                         # with only an opaque GENERIC result afterwards.
                         calls = row.get('tool_calls') or row.get('toolCalls')
@@ -196,16 +207,16 @@ def wait_reply(sid, cursor, marker, model, event, timeout=None):
                                 name = call.get('name') if isinstance(call,dict) else None
                                 if isinstance(name,str) and re.fullmatch('[a-zA-Z0-9_.-]{1,64}',name):
                                     event('tool:'+name)
-                        body = row.get('content')
-                        if (row.get('source') == 'MODEL' and row.get('status') == 'DONE' and
-                                isinstance(body,str) and body.strip() and not row.get('tool_calls')
-                                and not row.get('toolCalls')):
-                            answer = body.strip()
+                        answer, truncated = planner_reply(row)
                     elif matched and kind in ('RUN_COMMAND','WRITE_TO_FILE','REPLACE_FILE_CONTENT','READ_FILE'):
-                        answer = None
+                        answer, truncated = None, False
                         if event:
                             event('tool:'+kind.lower())
                 anchor = _anchor(f,offset)
+            if stopped and truncated and not raw:
+                # Preserve the Stop receipt. A later complete row can be checked
+                # against the original cursor without starting another turn.
+                raise AgyError('desktop_reply_truncated',sid)
             if stopped and answer and not raw:
                 receipt.unlink()
                 return answer

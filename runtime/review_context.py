@@ -80,24 +80,16 @@ def _excerpt(path,text,lines,limit):
 
 def _build(bare,repo,number,base,head,items):
     common=pr_git._merge_base(bare,repo,base,head)
-    def index(rev):
-        files=ex._files(bare,rev)
-        # Local read-only context can include Astro templates even though
-        # these extensions are not on the writable project scope list.
-        for row in _git(bare,'ls-tree','-rlz',rev).split(b'\0'):
-            if not row:
-                continue
-            info,raw=row.split(b'\t',1)
-            mode,kind,oid,size=info.split()
-            name=raw.decode(errors='replace')
-            if (mode in (b'100644',b'100755') and kind==b'blob'
-                    and re.search(r'[.](?:astro|scss|styl|mdx?|ya?ml|jsonc?|toml|txt|svelte|tsx?|jsx?|mjs|css)$',name,re.I)
-                    and re.fullmatch(r'[\w ./()\[\]-]+',name)
-                    and not re.search(r'(?i)(?:^|/)(?:\.(?!github/workflows/)|id_rsa|vault|auth[.])',name)
-                    and ex._safe(_short_slug(name).replace('.github/workflows/','workflows/')) and len(name)<=220):
-                files[name]=(oid,int(size))
+    # Include templates in local read-only review without widening writable scope.
+    def extra(name):
+        return (len(name)<=220
+                and re.search(r'[.](?:astro|scss|styl|mdx?|ya?ml|jsonc?|toml|txt|svelte|tsx?|jsx?|mjs|css)$',name,re.I)
+                and re.fullmatch(r'[\w ./()\[\]-]+',name)
+                and not re.search(r'(?i)(?:^|/)(?:\.(?!github/workflows/)|id_rsa|vault|auth[.])',name)
+                and ex._safe(_short_slug(name).replace('.github/workflows/','workflows/')))
+    def index(rev,only=None):
+        files=ex._files(bare,rev,extra=extra,only=only)
         return {p:v for p,v in files.items() if v[1]<=400_000 and _path(p)}
-    before,after=index(common),index(head)
     rows=[]
     for item in items:
         new=item['filename']
@@ -106,6 +98,8 @@ def _build(bare,repo,number,base,head,items):
             rows.append((None,None,[]))
         else:
             rows.append((old,new,_HUNK.findall(item.get('patch') or '')[:12]))
+    before=index(common,{r[0] for r in rows if r[0]})
+    after=index(head)
     left=dict(_blobs(bare,before,(r[0] for r in rows),24_000_000))
     right=dict(_blobs(bare,after,(r[1] for r in rows),24_000_000))
     wanted=defaultdict(set)
@@ -151,7 +145,7 @@ def _build(bare,repo,number,base,head,items):
     paths=sorted(after,key=lambda p:(not ex.TEST.search(p),p))
     deps=[p for p in paths if PurePosixPath(p).stem in dependencies]
     terms=set(list(wanted)[:256])
-    hits=ex._hits(bare,head,[p for p in paths if '[' not in p],sorted(terms))
+    hits=ex._hits(bare,head,paths,sorted(terms))
     candidates=[*configs,*deps,*(p for p in paths if p in hits)]
     counts=defaultdict(int)
     for path,text in _blobs(bare,after,candidates,12_000_000):

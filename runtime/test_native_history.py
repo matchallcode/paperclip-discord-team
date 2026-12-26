@@ -42,6 +42,29 @@ class TestNativeHistory(TestCase):
         self.assertEqual(history[0]['request'],'manual')
         self.assertEqual(history[0]['answer'],'final')
 
+    def test_codex_steering_links_but_never_exports_bridge_turn(self):
+        bridge=turn(nh._OWNER+' including private reference')
+        bridge['items'].insert(-1,turn('steer bridge')['items'][0])
+        manual=turn('manual')
+        manual['items'].insert(-1,turn('steer manual')['items'][0])
+        with patch.object(nh,'_thread',return_value=[turn('before'),bridge,manual,turn('next',id='2')]):
+            rows=nh.read(ROOT,'codex',SID)
+            self.assertEqual([r['request'] for r in rows],['manual\nsteer manual','next'])
+            self.assertNotIn('bridge',str(rows))
+            self.assertNotIn('private',str(rows))
+
+    def test_codex_steering_never_leaks_filtered_or_misattributed_inputs(self):
+        spoof=turn('before')
+        spoof['items'].insert(-1,turn(nh._OWNER)['items'][0])
+        rows=[spoof,turn('still before'),turn(nh._OWNER)]
+        for extra in ('api_key=privateexample','PDT linked project reference','late'):
+            manual=turn('manual')
+            manual['items'].insert(len(manual['items']) if extra=='late' else -1,
+                                   turn(extra)['items'][0])
+            rows.append(manual)
+        with patch.object(nh,'_thread',return_value=rows):
+            self.assertEqual(nh.read(ROOT,'codex',SID),[])
+
     def test_codex_scope_checked_before_turns(self):
         server = Mock()
         server.stdout = iter([b'{"id":1,"result":{}}\n',

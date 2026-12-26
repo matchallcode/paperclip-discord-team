@@ -21,6 +21,19 @@ class NativeSync(TestCase):
         (self.path/'workspace-locks').mkdir()
         self.event=dict(conversationId=SID,cwd=str(self.path),transcriptPath=str(sync._path(SID)))
 
+    def test_refresh_large_snapshot_without_rereading_whole_file(self):
+        rows=[dict(answer='测试'*200000)]
+        args=(self.path,self.path,self.pair[3],'tag','antigravity')
+        with patch.object(sync.native_history,'read',return_value=rows):
+            path,digest,_,_=sync._refresh(*args)
+            self.assertEqual(digest,sync.hashlib.sha256(path.read_bytes()).hexdigest())
+            with patch.object(Path,'read_bytes',side_effect=AssertionError),patch.object(sync,'_save') as save:
+                self.assertEqual(sync._refresh(*args)[1],digest)
+                save.assert_not_called()
+            path.chmod(0o644)
+            with self.assertRaises(PermissionError):
+                sync._refresh(*args)
+
     def test_no_model_trigger_and_no_duplicate(self):
         with patch.object(sync.native_history,'read',return_value=[dict(answer='visible')]), \
                 patch('native_writeback.inject',return_value='accepted') as inject:

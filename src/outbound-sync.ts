@@ -1221,6 +1221,43 @@ export class OutboundSync implements OutboundSyncContract {
 
   // ---------- Outbox Drain, A05 Reconciliation & A11 Per-Bot Isolation ----------
 
+  // A full page proves only that older messages may still exist. Walk newest
+  // first with Discord's exclusive before cursor. Never convert an inconclusive
+  // probe into permission to resend. Allow for small differences in clocks.
+  private async findDelivery(row: OutboxDeliveryRecord, authorId: string): Promise<string | null> {
+    const earliest = Date.parse(row.createdAt) - 60_000;
+    const limit = 100;
+    let before: string | undefined;
+    for (let page = 0; page < 10; page++) {
+      const messages = await this.ctx.discord.listChannelMessages("paperclip", row.threadId, { before, limit });
+      // Missing READ_MESSAGE_HISTORY can also look like an empty channel.
+      if (!messages.length) throw new Error("Empty Discord history cannot verify delivery");
+      for (const message of messages) {
+        if (message.channelId !== row.threadId || !/^\d{17,20}$/.test(message.id) ||
+            (before && BigInt(message.id) >= BigInt(before))) {
+          throw new Error("Invalid Discord delivery history or stalled cursor");
+        }
+        if (message.author.id === authorId && !message.webhookId) {
+          if (message.content === row.payloadText || message.content.trimEnd().endsWith(row.originMarker)) {
+            return message.id;
+          }
+          if (!message.content && Date.parse(message.timestamp) >= earliest) {
+            throw new Error("Discord did not expose the expected author's message content");
+          }
+        }
+        before = message.id;
+      }
+      if (messages.length < limit || Date.parse(messages.at(-1)!.timestamp) < earliest) return null;
+    }
+    throw new Error("Discord history did not cover the send window");
+  }
+
+  private onlineRoles(): BotRole[] {
+    return this.ctx.discord.getAllBotStatuses()
+      .filter(bot => bot.enabled && bot.state === "online")
+      .map(bot => bot.role);
+  }
+
   async reconcileDeliveryUnknown(options: OutboxDrainOptions = {}): Promise<ReconcileSummary> {
     const summary: ReconcileSummary = {
       reconciledSent: 0,
@@ -1228,16 +1265,13 @@ export class OutboundSync implements OutboundSyncContract {
       stillUnknownAlerted: 0,
       deadLettered: 0
     };
-    const unknowns = this.ctx.store.listOutboxByStatus("delivery_unknown", 100);
+    const roles = this.onlineRoles().filter(role => !options.onlyBotRole || role === options.onlyBotRole);
+    const unknowns = this.ctx.store.listOutboxByStatus("delivery_unknown", 100, roles);
     const maxAttempts = this.ctx.config.reliability.maxRetryAttempts ?? 5;
 
     for (const row of unknowns) {
-      if (options.onlyBotRole && row.botRole !== options.onlyBotRole) {
-        continue;
-      }
-
       const botStatus = this.ctx.discord.getBotStatus(row.botRole);
-      if (botStatus.state === "disconnected" || botStatus.state === "attention") {
+      if (!botStatus.enabled || botStatus.state !== "online") {
         continue;
       }
 
@@ -1251,15 +1285,10 @@ export class OutboundSync implements OutboundSyncContract {
       }
 
       try {
-        const recentMessages = await this.ctx.discord.listChannelMessages("paperclip", row.threadId, {
-          limit: 50
-        });
-        const matched = recentMessages.find(
-          (m) => m.author.id === owningBot.botUserId && m.content.includes(row.originMarker)
-        );
-
+        const matched = await this.findDelivery(row, owningBot.botUserId);
+        if (!this.ctx.store.isCurrentOutboxAttempt(row)) continue;
         if (matched) {
-          this.ctx.store.markOutboxSent(row.id, matched.id, this.ctx.nowIso());
+          this.ctx.store.markOutboxSent(row.id, matched, this.ctx.nowIso());
           this.alertedUnknownOutboxIds.delete(row.id);
           this.ctx.store.appendAuditLog({
             action: "outbox_reconciled_found",
@@ -1268,7 +1297,7 @@ export class OutboundSync implements OutboundSyncContract {
             issueId: row.issueId,
             threadId: row.threadId,
             outcome: "marked_sent_no_duplicate",
-            detail: { outboxId: row.id, discordMessageId: matched.id, marker: row.originMarker },
+            detail: { outboxId: row.id, discordMessageId: matched, marker: row.originMarker },
             nowIso: this.ctx.nowIso()
           });
           summary.reconciledSent += 1;
@@ -1298,6 +1327,7 @@ export class OutboundSync implements OutboundSyncContract {
           );
         }
       } catch (probeErr) {
+        if (!this.ctx.store.isCurrentOutboxAttempt(row)) continue;
         // Cannot verify thread history -> KEEP quarantined in delivery_unknown and alert!
         summary.stillUnknownAlerted += 1;
         if (!this.alertedUnknownOutboxIds.has(row.id)) {
@@ -1340,42 +1370,25 @@ export class OutboundSync implements OutboundSyncContract {
     const nowIso = this.ctx.nowIso();
     const maxAttempts = this.ctx.config.reliability.maxRetryAttempts ?? 5;
 
-    // Identify (threadId, botRole) lanes with an earlier row in delivery_unknown, in_flight,
-    // or deferred pending retry (next_retry_at > nowIso) so later chunks/messages cannot leapfrog (A05).
-    const blockedLaneMinIds = new Map<string, number>();
-    const blockLane = (laneKey: string, outboxId: number): void => {
-      const prev = blockedLaneMinIds.get(laneKey);
-      if (prev === undefined || outboxId < prev) {
-        blockedLaneMinIds.set(laneKey, outboxId);
-      }
-    };
-    for (const lane of this.ctx.store.listBlockedOutboxLanes(nowIso)) {
-      blockLane(`${lane.threadId}:${lane.botRole}`, lane.minBlockedId);
-    }
+    const online = this.onlineRoles();
+    const batch = this.ctx.store.selectOutboxBatch(nowIso, limit, online, options.onlyBotRole);
+    summary.skippedBotOffline = batch.skippedBotOffline;
+    summary.skippedOrderedBackpressure = batch.skippedOrderedBackpressure;
 
-    const fetchLimit = options.onlyBotRole ? Math.max(limit * 4, 200) : limit;
-    const pending = this.ctx.store.listPendingOutbox(nowIso, fetchLimit);
-    let processedForRole = 0;
-
-    for (const row of pending) {
-      if (options.onlyBotRole) {
-        if (row.botRole !== options.onlyBotRole) continue;
-        if (processedForRole >= limit) break;
-        processedForRole += 1;
-      }
-
+    // A row can block its lane after selection (e.g. a send gets rate limited).
+    const blocked = new Set<string>();
+    for (const row of batch.pending) {
       const laneKey = `${row.threadId}:${row.botRole}`;
-      const blockedMinId = blockedLaneMinIds.get(laneKey);
-      if (blockedMinId !== undefined && row.id >= blockedMinId) {
+      if (blocked.has(laneKey)) {
         summary.skippedOrderedBackpressure += 1;
         continue;
       }
 
       // A11: Single bot disconnect pauses ONLY that bot's own outbox; NEVER impersonate with another bot!
       const botStatus = this.ctx.discord.getBotStatus(row.botRole);
-      if (botStatus.state === "disconnected" || botStatus.state === "attention") {
+      if (!botStatus.enabled || botStatus.state !== "online") {
         summary.skippedBotOffline += 1;
-        blockLane(laneKey, row.id);
+        blocked.add(laneKey);
         continue;
       }
 
@@ -1385,9 +1398,10 @@ export class OutboundSync implements OutboundSyncContract {
         continue;
       }
       if (rowScope.status === "unavailable") {
+        if (!this.ctx.store.isCurrentOutboxAttempt(row)) continue;
         const nowTs = this.ctx.nowIso();
         this.ctx.store.markOutboxRetry(row.id, nowTs, `scope_unavailable:${rowScope.error}`, nowTs);
-        blockLane(laneKey, row.id);
+        blocked.add(laneKey);
         summary.retried += 1;
         continue;
       }
@@ -1407,21 +1421,21 @@ export class OutboundSync implements OutboundSyncContract {
             const retryAfterMs = err.retryAfterMs ?? 1000;
             const nextRetryAt = new Date(this.ctx.nowMs() + retryAfterMs).toISOString();
             this.ctx.store.markOutboxRetry(row.id, nextRetryAt, err.message, this.ctx.nowIso());
-            blockLane(laneKey, row.id);
+            blocked.add(laneKey);
             summary.retried += 1;
             continue;
           }
 
           if (err.kind === "bot_unavailable") {
             this.ctx.store.markOutboxRetry(row.id, this.ctx.nowIso(), err.message, this.ctx.nowIso());
-            blockLane(laneKey, row.id);
+            blocked.add(laneKey);
             summary.skippedBotOffline += 1;
             continue;
           }
 
           if (err.kind === "ambiguous") {
             this.ctx.store.markOutboxDeliveryUnknown(row.id, err.message, this.ctx.nowIso());
-            blockLane(laneKey, row.id);
+            blocked.add(laneKey);
             summary.deliveryUnknown += 1;
             continue;
           }
@@ -1430,7 +1444,7 @@ export class OutboundSync implements OutboundSyncContract {
             const backoffMs = Math.min(60000, 1000 * Math.pow(2, row.attempts));
             const nextRetryAt = new Date(this.ctx.nowMs() + backoffMs).toISOString();
             this.ctx.store.markOutboxRetry(row.id, nextRetryAt, err.message, this.ctx.nowIso());
-            blockLane(laneKey, row.id);
+            blocked.add(laneKey);
             summary.retried += 1;
             continue;
           }
@@ -1450,7 +1464,7 @@ export class OutboundSync implements OutboundSyncContract {
           err instanceof Error ? err.message : String(err),
           this.ctx.nowIso()
         );
-        blockLane(laneKey, row.id);
+        blocked.add(laneKey);
         summary.deliveryUnknown += 1;
       }
     }

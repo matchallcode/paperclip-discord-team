@@ -4,6 +4,7 @@ import {mkdtempSync,writeFileSync,rmSync,realpathSync,mkdirSync,symlinkSync,read
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {compact,execute,runQwen} from './qwen-pi.mjs'
+import {operation,noOverwrite,codingTools} from './qwen-effects.mjs'
 import {bind} from './workspace.mjs'
 import {Readable} from 'node:stream'
 import {setTimeout as wait} from 'node:timers/promises'
@@ -67,6 +68,43 @@ if(process.env.PDT_PI_HARNESS){
    return {status:200,body:Readable.from([Buffer.from(data)])}
   }
  }
+ for(const suffix of ['','; exit 1'])test('resumed Pi skips already attempted append, even after partial failure '+suffix,async t=>{
+  const input=sdk(t),events=[],payloads=[]
+  const command='echo marker >> audit.txt'+suffix
+  const run=(checkpoint,calls)=>execute({...input,checkpoint},m=>events.push(m),{transport:fakeModel(calls,payloads)})
+  await run(undefined,[['bash',{command}]])
+  const {checkpoint}=events.at(-1)
+  assert.equal(checkpoint.effects[events[0].checkpoint.intent],suffix?-1:1)
+  assert.doesNotMatch(JSON.stringify(checkpoint),/marker|audit.txt/)
+  const resumed=await run(checkpoint,[['bash',{command,timeout:2}],['bash',{command:'printf new'}]])
+  assert.match(resumed.answer,/跳过 1 次/)
+  assert.match(payloads.at(-2).messages.at(-1).content,suffix?/曾报错/:/已完成/)
+  assert.equal(payloads.at(-1).messages.at(-1).content,'new')
+  assert.equal(readFileSync(join(input.cwd,'audit.txt'),'utf8'),'marker\n')
+  await run(undefined,[['bash',{command}]])
+  assert.equal(readFileSync(join(input.cwd,'audit.txt'),'utf8'),'marker\nmarker\n')
+ })
+ test('Pi desktop exclusive mode preserves original files and disallows edit and bash',async t=>{
+  const input=sdk(t),events=[],payloads=[]
+  const path=join(input.cwd,'one.txt')
+  const transport=fakeModel([['write',{path,content:'first'}],['write',{path,content:'again'}],
+    ['bash',{command:'printf oops > '+path}]],payloads)
+  const prompt='创建文本，禁止覆盖'
+  const answer=await execute({...input,prompt,alias:null,pin:null,mode:'chat',desktop:true},m=>events.push(m),{transport})
+  assert.match(answer.answer,/原文件未覆盖/)
+  assert.equal(events.at(-1).checkpoint.exclusive,true)
+  assert.deepEqual(payloads[0].tools.map(x=>x.function.name).sort(),['read','screen','write'])
+  assert.match(payloads[2].messages.at(-1).content,/EEXIST/)
+  assert.equal(readFileSync(path,'utf8'),'first')
+ })
+ test('old checkpoints with opaque effects and exhausted receipts never reopen a command',async t=>{
+  const input=sdk(t),checkpoint={phase:'ready',steps:2,history:'1 bash done'}
+  assert.deepEqual(await execute({...input,checkpoint},assert.fail,{transport:assert.fail}),{error:'uncertain'})
+  checkpoint.effects=Object.fromEntries(Array.from({length:512},(_,i)=>[i,i+1]))
+  const transport=fakeModel([['bash',{command:'touch unexpected'}]],[])
+  assert.deepEqual(await execute({...input,checkpoint},assert.fail,{transport}),{error:'qwen_limit'})
+  assert.equal(existsSync(join(input.cwd,'unexpected')),false)
+ })
  test('Pi SDK writes, edits and runs a test, with an acknowledged boundary for each operation',async t=>{
   const input=sdk(t),events=[],payloads=[]
   const transport=fakeModel([['write',{path:'a.txt',content:'one'}],
@@ -141,4 +179,27 @@ test('a new screen does not evict the evidence of a completed write',()=>{
  const msgs=[{role:'user'},{role:'assistant'},{role:'toolResult',content:[{type:'text',text:'written'}]},
   {role:'assistant'},{role:'toolResult',content:[{type:'image',data:'x'.repeat(120000)}]},{role:'assistant'},{role:'toolResult',content:[]}]
  assert.deepEqual(compact(msgs,'write done'),msgs)
+})
+
+test('effect keys are independent of Pi call identity, path spelling and argument ordering',()=>{
+ const edits=[{newText:'y',oldText:'x'}]
+ assert.equal(operation('edit',{path:'x',edits},'/tmp'),operation('edit',{edits:[{oldText:'x',newText:'y'}],path:'./x'},'/tmp'))
+ assert.notEqual(operation('write',{path:'x',content:'1'},'/tmp'),operation('write',{path:'x',content:'2'},'/tmp'))
+ assert.equal(operation('read',{path:'x'},'/tmp'),undefined)
+})
+
+test('requested no-overwrite uses exclusive creation even under races and dangling symlinks',async t=>{
+ for(const p of ['禁止覆盖','请勿覆盖','存在则跳过','never overwrite','no-clobber'])assert.ok(noOverwrite(p))
+ assert.ok(!noOverwrite('写入文件并运行测试'))
+ const {cwd}=fixture(t)
+ const tools=codingTools((_,options)=>[{name:'write',...options.write}],cwd,true)
+ const path=join(cwd,'x')
+ const create=text=>tools[0].operations.writeFile(path,text)
+ const results=await Promise.allSettled(['one','two'].map(create))
+ assert.equal(results.filter(x=>x.status==='fulfilled').length,1)
+ assert.equal(results.find(x=>x.status==='rejected').reason.code,'EEXIST')
+ rmSync(path)
+ symlinkSync('missing',path)
+ await assert.rejects(create('three'),{code:'EEXIST'})
+ assert.equal(existsSync(join(cwd,'missing')),false)
 })

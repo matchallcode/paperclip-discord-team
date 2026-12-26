@@ -159,3 +159,52 @@ class RemoteProgress(TestCase):
                 self.assertEqual(result(b,ISSUE,provider),'Revise')
                 b.comments=[b.comment,dict(current,createdByRunId=None)]
                 self.assertIsNone(result(b,ISSUE,provider))
+
+    @patch('muse.time.sleep')
+    @patch('muse.time.monotonic', side_effect=range(0, 20000, 5))
+    def test_completed_issue_without_verified_output_stops_after_grace(self, clock, sleep):
+        for provider in ('muse', 'dot', 'grok'):
+            for status in ('failed', 'succeeded'):
+                self.board.finish()
+                self.board.run['status'] = status
+                self.board.comments = []
+                start = clock.call_count
+                answer = wait_for_result(self.board, ISSUE, provider, RunProgress(lambda **_:None))
+                self.assertEqual(answer, dict(error=provider + '_result_missing', issueId=ISSUE))
+                self.assertTrue(2 < clock.call_count - start < 20)
+
+    @patch('muse.time.sleep')
+    @patch('muse.time.monotonic', side_effect=range(0, 20000, 5))
+    @patch('muse.safe', side_effect=lambda text, _:text)
+    def test_active_run_then_late_share_is_accepted(self, gate, clock, sleep):
+        b = self.board
+        b.issue['status'] = 'done'
+        b.comments = []
+        def advance(_):
+            if sleep.call_count == 8:
+                b.finish()
+            elif sleep.call_count == 9:
+                b.comments = [b.comment]
+        sleep.side_effect = advance
+        self.assertEqual(wait_for_result(b, ISSUE, 'dot', self.progress)['answer'], 'Approved')
+        self.assertEqual(sleep.call_count, 9)
+
+    @patch('muse.time.sleep')
+    def test_three_windows_resume_seen_stages_and_run_cursor(self, sleep):
+        b = self.board
+        checkpoint = None
+        for i in range(1, 4):
+            b.events.append(b.event(i, 'semantic_tool.input'))
+            out=[]
+            progress=RunProgress(lambda **e:self.events.append(e), checkpoint, lambda **e:out.append(e))
+            progress.once('binding_verified')
+            with patch('muse.time.monotonic', side_effect=[0, 1, 130, 1201]):
+                self.assertEqual(wait_for_result(b, ISSUE, 'muse', progress)['error'],'muse_pending_timeout')
+            checkpoint=out[-1]['progressState']
+            self.assertEqual(checkpoint['cursors'],{RUN:i})
+            self.assertEqual(checkpoint['tools'],i)
+            self.assertTrue(any(p.endswith('afterSeq='+str(i-1)) for p in b.paths))
+            self.assertNotIn('private',json.dumps(checkpoint))
+        for code in ('binding_verified','issue_bound','slow_worker','timeout','share_pending','run_running'):
+            self.assertEqual(self.events.count({'progress':code}),1)
+        self.assertEqual(self.events.count({'progress':'tool_input'}),3)

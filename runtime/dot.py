@@ -80,7 +80,7 @@ def main(role='dot', adapter=Dot):
     text=safe(m['text'])
     d=adapter(role)
     d.verify()
-    progress=RunProgress()
+    progress=RunProgress(state=m.get('progressState'), checkpoint=emit)
     progress.once('binding_verified')
     return d.run(text,session,progress,m.get("recoverOnly") is True,owner_cloud=m.get("ownerCloud") is True,issue_id=m.get("issueId"))
 

@@ -35,27 +35,35 @@ function diagnose(raw) {
   return {infra,defect,hint}
 }
 
-async function inspect(api,base,run) {
+async function inspect(api,base,run,valid) {
   const response=await api(base+'/actions/runs/'+run.id+'/jobs?filter=latest&per_page=100')
   if(!complete(response,'jobs')) return null
   const bad=response.jobs.filter(j=>j.conclusion==='failure')
   if(!bad.length||bad.length>12||bad.some(j=>!id(j.id)||j.run_id!==run.id||j.head_sha!==run.head_sha)) return null
-  return Promise.all(bad.map(async j=>{
+  // A runner log may be 12 MiB. Bound peak memory and stop scheduling
+  // downloads when the project is revoked or the owner stops the job.
+  const reports=[]
+  for(const j of bad){
+    if(!valid()) return null
     const diagnosis=diagnose(await api(base+'/actions/jobs/'+j.id+'/logs'))
-    return {...diagnosis,summary:'job '+j.id+' '+diagnosis.hint}
-  }))
+    reports.push({...diagnosis,summary:'job '+j.id+' '+diagnosis.hint})
+  }
+  return reports
 }
 
-export async function checkCI(repo,pr,sha,state,{api=github,save=async()=>{},now=Date.now}={}) {
+export async function checkCI(repo,pr,sha,state,{api=github,save,valid,now=Date.now}={}) {
   if(!/^[\w-]+\/[\w.-]+$/.test(repo)||repo.includes('..')||!id(pr)||!/^[a-f0-9]{40}$/.test(sha)) return blocked('CI 参数无效')
   const base='repos/'+repo, pull=base+'/pulls/'+pr, commit=base+'/commits/'+sha
   const target=repo+'#'+pr+'@'+sha
   if(state.target!==target) Object.assign(state,{target,started:now(),retries:{}})
-  const wait=msg=>now()-state.started>=90*60_000?blocked('CI 等待超时，'+msg):pending(msg)
-  const valid=p=>p?.state==='open'&&p.number===pr&&p.head?.sha===sha&&p.head.repo?.full_name===repo&&p.base?.repo?.full_name===repo
+  const expired=()=>now()-state.started>=90*60_000
+  const wait=msg=>expired()?blocked('CI 等待超时，'+msg):pending(msg)
+  const samePull=p=>p?.state==='open'&&p.number===pr&&p.head?.sha===sha&&p.head.repo?.full_name===repo&&p.base?.repo?.full_name===repo
+  const stopped=()=>blocked('CI 跟进已停止或项目授权已变更')
+  if(!valid?.()) return stopped()
   try {
     const p=await api(pull)
-    if(!valid(p)) return blocked('PR 已关闭或来源、提交发生变化')
+    if(!samePull(p)) return blocked('PR 已关闭或来源、提交发生变化')
     const [runs,checks,status]=await Promise.all([
       api(base+'/actions/runs?head_sha='+sha+'&per_page=100'),
       api(commit+'/check-runs?per_page=100'),api(commit+'/status?per_page=100')
@@ -75,19 +83,26 @@ export async function checkCI(repo,pr,sha,state,{api=github,save=async()=>{},now
       const previous=state.retries[r.id]
       if(previous&&r.run_attempt===1)
         return now()-previous<5*60_000?wait('等待 GitHub 重跑 '+r.id):blocked('重跑回执未确认 '+r.id)
-      const jobs=await inspect(api,base,r)
+      if(!valid()) return stopped()
+      const jobs=await inspect(api,base,r,valid)
+      if(!valid()) return stopped()
       if(!jobs) return blocked('无法完整核验失败任务 '+r.id)
       const diagnostic='Actions '+r.id+' · '+jobs.map(j=>j.summary).join(' · ')
       if(jobs.some(j=>j.defect)||!jobs.some(j=>j.infra)) return result('failed',diagnostic)
       if(previous||r.run_attempt!==1) return blocked('基础设施重跑后仍失败 '+diagnostic)
       const route=base+'/actions/runs/'+r.id
       const latest=await api(route)
-      if(!valid(await api(pull))||latest.head_sha!==sha||latest.run_attempt!==1||
+      if(!samePull(await api(pull))||latest.head_sha!==sha||latest.run_attempt!==1||
          latest.status!=='completed'||latest.conclusion!=='failure'||latest.id!==r.id)
         return wait('重跑前状态变化，重新核验')
       if(state.retries[r.id]) return wait('等待已请求的重跑')
+      // Persist the one-shot intent only while the row is still running.
+      // A lost POST response must never release this checkpoint for replay.
+      if(!valid()) return stopped()
+      if(expired()) return blocked('CI 等待超时，未重跑 '+r.id)
       state.retries[r.id]=now()
-      await save()
+      const receipt=await save?.()
+      if(receipt?.changes!==1||!valid()) return stopped()
       await api(route+'/rerun-failed-jobs','POST')
       return wait('已请求重跑失败任务 '+r.id)
     }
@@ -95,7 +110,7 @@ export async function checkCI(repo,pr,sha,state,{api=github,save=async()=>{},now
        (status.total_count&&status.state!=='success')) return blocked('外部检查未通过，需核对 GitHub')
     if(!rows.some(r=>r.conclusion==='success'&&['push','pull_request'].includes(r.event)&&
        r.head_repository?.full_name===repo&&r.head_branch===p.head.ref)) return wait('等待本分支有效工作流')
-    if(!valid(await api(pull))) return blocked('CI 完成时 PR 已改变')
+    if(!samePull(await api(pull))) return blocked('CI 完成时 PR 已改变')
     return result('passed','GitHub Actions '+rows.length+' 个工作流，'+checks.total_count+' 项检查，'+status.total_count+' 项状态，未发现失败')
   } catch {
     return wait('GitHub 暂不可用或回执不明，稍后核对')

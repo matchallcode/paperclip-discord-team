@@ -138,3 +138,46 @@ test('a live provider poll does not monopolize the same agent on a different thr
  assert.equal(f.h.row(f.message).state,'done')
  assert.notEqual(f.calls[0].sid,f.calls[1].sid)
 })
+
+test('completed cloud task missing a receipt releases the discussion and permits lookup only',async t=>{
+ const f=fixture(t,async(call,n)=>{
+  call.onIssue(issue)
+  if(n===1)return {error:'dot_result_missing',issueId:issue}
+  return {answer:'verified',issueId:issue}
+ })
+ await f.send()
+ assert.equal(f.calls.length,1)
+ assert.equal(f.h.row(f.message).state,'done')
+ assert.equal(f.data().adaptive.reason,'missing_answer')
+ assert.equal(f.data().remoteCalls[f.calls[0].sid].active,false)
+ assert.ok(f.h.sent.some(x=>x.content.includes('继续跟踪')))
+ await f.send('继续跟踪')
+ assert.equal(f.calls.length,2)
+ assert.equal(f.calls[1].recover,true)
+ assert.equal(f.calls[1].issueId,issue)
+ assert.equal(f.data().answers['1:dot'],'verified')
+})
+
+test('progress metadata survives poll windows and restart but contains no provider text',async t=>{
+ const progressState={seen:['issue_bound','slow_worker'],cursors:{[changed]:4},remaining:79,tools:1}
+ let snapshot
+ const f=fixture(t,async(call,n)=>{
+  if(n===1){
+   call.onIssue(issue)
+   call.onIssue.checkpoint(progressState)
+   snapshot=f.data()
+   return {error:'dot_pending_timeout',issueId:issue}
+  }
+  return {answer:'checked',issueId:issue}
+ })
+ await f.send()
+ const state=snapshot.remoteCalls[f.calls[0].sid]
+ assert.ok(state.lastProgressAt>0)
+ assert.deepEqual(state.progressState,progressState)
+ assert.deepEqual(f.calls[1].onIssue.progressState,progressState)
+ f.put(snapshot)
+ f.runtime.resumeTeam()
+ await f.h.tick()
+ assert.equal(f.calls[2].issueId,issue)
+ assert.deepEqual(f.calls[2].onIssue.progressState,progressState)
+})

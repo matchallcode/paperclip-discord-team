@@ -1,0 +1,16 @@
+#!/bin/bash
+# Use as Bash process substitution in the Paperclip launcher. Keep node as
+# launchd's main process. The post-rotate hook receives current [previous].
+set -eu
+umask 077
+if [[ $# -eq 0 ]]; then
+  base="$(cd "$(dirname "$0")" && pwd -P)"
+  # Never pass the server's credentials to the logger or its hook.
+  exec /usr/bin/env -i PATH=/opt/homebrew/bin:/usr/bin:/bin \
+    /usr/sbin/rotatelogs -p "$base/stream-logs" "$base/server.log.$(/usr/bin/uuidgen)" 16M
+fi
+# If a burst crosses two boundaries in one second rotatelogs appends to
+# the same file. Never touch the current segment, even in that case.
+if [[ $# -eq 2 && "$1" != "$2" ]]; then
+  exec python3 -B "$(dirname "$0")/rotate_logs.py" --apply --closed "$2" </dev/null
+fi

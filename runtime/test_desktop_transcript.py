@@ -59,6 +59,18 @@ class DesktopTranscript(TestCase):
         self.assertEqual(self.wait(),'visible')
         self.assertFalse(receipt.exists())
 
+    def test_truncated_stop_is_not_a_deliverable(self):
+        self.user()
+        self.append('PLANNER_RESPONSE','older draft')
+        self.append('PLANNER_RESPONSE','partial',truncated_fields=['content'])
+        self.stop()
+        with self.assertRaisesRegex(AgyError,'desktop_reply_truncated'):
+            self.wait()
+        self.assertTrue(dt._receipt(SID,MARKER).exists())
+        # Only a complete, visible answer in this turn can redeem the same receipt.
+        self.append('PLANNER_RESPONSE','complete')
+        self.assertEqual(self.wait(),'complete')
+
     def test_ignore_unrelated_hooks(self):
         for extra in [dict(rootConversationId='sub'),dict(transcriptPath='/tmp/no'),
                       dict(fullyIdle=False),dict(lastUserInput='unrelated\n'+MARKER),

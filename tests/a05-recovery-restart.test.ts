@@ -33,6 +33,92 @@ describe("A05: Outage Backfill, 429 Retry-After, Ambiguous Send Reconciliation &
     return join(dir, "state.sqlite");
   }
 
+  async function outboxFixture() {
+    const clock = createVirtualClock("2026-12-25T11:00:00.000Z");
+    const dbPath = makeTempDbPath();
+    const config = createTestConfig({ stateDbPath: dbPath });
+    const paperclip = new FakePaperclipServer({ now: clock.now });
+    const discord = new FakeDiscordPlatform({ config, now: clock.now });
+    const store = new StateStore(dbPath);
+    openStores.push(store);
+    const coordinator = new TeamCoordinator({
+      config, paperclip, discord, store, env: createTestEnv(), now: clock.now
+    });
+    async function enqueue(role: "codex" | "antigravity", count: number) {
+      const created = await coordinator.handleInteraction({
+        kind: "command", interactionId: `ix-a05-${role}`, interactionToken: "tok",
+        receivedByBot: "paperclip", guildId: TEST_IDS.guildId, channelId: TEST_IDS.parentChannelId,
+        userId: TEST_IDS.ownerDiscordUserId, commandName: "task",
+        options: { project: "demo", mode: "discuss", request: `Queue for ${role}` }
+      });
+      for (let n = 0; n < count; n++) {
+        paperclip.addServerComment(created.issueId!, {
+          body: `[share] ${role} queued ${n}`, authorAgentId: TEST_IDS.bots[role].agentId
+        });
+      }
+      await coordinator.syncThread(created.threadId!);
+      return created.threadId!;
+    }
+    return { clock, discord, store, coordinator, enqueue };
+  }
+
+  it.each(["disconnected", "attention", "deferred", "online", "targeted"] as const)(
+    "selects online lane heads before LIMIT even with a %s backlog", async state => {
+      const { discord, store, coordinator, enqueue } = await outboxFixture();
+      await enqueue("codex", 205);
+      expect(store.listOutboxByStatus("pending", 300)).toHaveLength(205);
+      const target = await enqueue("antigravity", 1);
+      if (state === "deferred") {
+        discord.injectPostFault("codex", { type: "rate_limited", retryAfterMs: 10000 });
+        expect((await coordinator.drainOutbox(1)).retried).toBe(1);
+      } else if (state === "disconnected" || state === "attention") {
+        discord.setBotConnectionState("codex", state);
+      }
+      const summary = state === "targeted"
+        ? await coordinator.drainOutbox(1, { onlyBotRole: "antigravity" })
+        : await coordinator.drainOutbox(state === "online" ? 2 : 1);
+      expect(summary.sent).toBe(state === "online" ? 2 : 1);
+      expect(discord.getChannelMessages(target).some(m => m.content.includes("antigravity queued"))).toBe(true);
+    }
+  );
+
+  it("reconciles beyond the latest page and quarantines a stuck history cursor", async () => {
+    const { discord, store, coordinator, enqueue } = await outboxFixture();
+    const target = await enqueue("codex", 1);
+    discord.injectPostFault("codex", { type: "ambiguous_landed", status: 504 });
+    expect((await coordinator.drainOutbox()).deliveryUnknown).toBe(1);
+    for (let n = 0; n < 112; n++) {
+      await discord.postMessage("paperclip", target, { content: `noise ${n}` });
+    }
+    const list = discord.listChannelMessages.bind(discord);
+    discord.listChannelMessages = async () => [];
+    expect((await coordinator.reconcileDeliveryUnknown()).stillUnknownAlerted).toBe(1);
+    discord.listChannelMessages = (role, channel, opts) => list(role, channel, { limit: opts?.limit });
+    expect((await coordinator.reconcileDeliveryUnknown()).stillUnknownAlerted).toBe(1);
+    expect(store.listOutboxByStatus("delivery_unknown")).toHaveLength(1);
+    discord.listChannelMessages = list;
+    expect((await coordinator.reconcileDeliveryUnknown()).reconciledSent).toBe(1);
+    expect((await coordinator.drainOutbox()).sent).toBe(0);
+    expect(discord.getChannelMessages(target).filter(m => m.content.includes("codex queued"))).toHaveLength(1);
+  });
+
+  it("never reopens a row retracted while the history probe is waiting", async () => {
+    const { discord, store, coordinator, enqueue } = await outboxFixture();
+    const target = await enqueue("codex", 1);
+    discord.injectPostFault("codex", { type: "ambiguous_not_landed", status: 504 });
+    expect((await coordinator.drainOutbox()).deliveryUnknown).toBe(1);
+    await discord.postMessage("paperclip", target, { content: "other message" });
+    const row = store.listOutboxByStatus("delivery_unknown")[0]!;
+    const list = discord.listChannelMessages.bind(discord);
+    discord.listChannelMessages = (...args) => {
+      store.cancelPendingOutboxByComment(row.issueId, row.commentId);
+      return list(...args);
+    };
+    expect((await coordinator.reconcileDeliveryUnknown()).rescheduledRetry).toBe(0);
+    expect(store.listOutboxByStatus("retracted")).toHaveLength(1);
+    expect((await coordinator.drainOutbox()).sent).toBe(0);
+  });
+
   it("honors Discord 429 Retry-After delay without premature retry and preserves per-lane ordering", async () => {
     const clock = createVirtualClock("2026-12-25T11:00:00.000Z");
     const dbPath = makeTempDbPath();

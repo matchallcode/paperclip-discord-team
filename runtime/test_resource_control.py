@@ -98,3 +98,46 @@ sys.stdin.read()
         self.assertEqual(stats['bridgeRssBytes'],900*1024)
         self.assertEqual(stats['allocatedBytes']['server.log'],24*1024)
         self.assertNotIn(str(self.root),str(stats))
+
+    @patch('rotate_logs.idle',return_value=True)
+    def test_closed_segment_and_budget(self,idle):
+        segment=self.root/'server.log.01234567-0123-0123-0123-012345678901.123'
+        segment.write_bytes(b'last segment')
+        self.assertEqual(rotate_logs.rotate(self.root,True,self.log),'unsafe')
+        self.assertEqual(rotate_logs.rotate(self.root,True,self.root.parent/segment.name),'unsafe')
+        self.assertEqual(rotate_logs.rotate(self.root,True,segment),'archived')
+        self.assertTrue(self.log.is_file())
+        archive,=self.root.glob('*.gz')
+        self.assertEqual(gzip.decompress(archive.read_bytes()),b'last segment')
+        (self.root/'server.log.alias').symlink_to(self.log)
+        with patch('rotate_logs.LOG_BUDGET',1):
+            budget=rotate_logs.usage(self.root)
+        self.assertEqual(budget['files'],2)
+        self.assertTrue(budget['overBudget'])
+        self.assertEqual(budget['allocatedBytes'],sum(p.stat().st_blocks*512 for p in (self.log,archive)))
+
+    @unittest.skipUnless(sys.platform=='darwin' and Path('/usr/sbin/rotatelogs').exists(),'macOS rotatelogs')
+    def test_running_launcher(self):
+        import shutil
+        import time
+        base=self.root/'private test'
+        base.mkdir(mode=0o700)
+        source=Path(__file__).parent
+        shutil.copy(source/'rotate_logs.py',base)
+        script=base/'stream-logs'
+        script.write_text((source/'stream-logs').read_text().replace('16M','16K'))
+        script.chmod(0o700)
+        with subprocess.Popen(['/bin/bash','-c','exec cat > >("$1/stream-logs") 2>&1','',str(base)],
+                              stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT) as proc:
+            # Cross the threshold with the last byte, then let the clock advance.
+            block=b'a'*(16*1024+1)
+            proc.stdin.write(block)
+            proc.stdin.flush()
+            time.sleep(1.2)
+            receipt,_=proc.communicate(b'next',timeout=20)
+            self.assertEqual(proc.returncode,0)
+            self.assertIn(b'"archived"',receipt)
+        archive,=base.glob('*.gz')
+        current,=[p for p in base.iterdir() if rotate_logs.SEGMENT.fullmatch(p.name)]
+        self.assertEqual(current.stat().st_mode&0o777,0o600)
+        self.assertEqual(gzip.decompress(archive.read_bytes())+current.read_bytes(),block+b'next')

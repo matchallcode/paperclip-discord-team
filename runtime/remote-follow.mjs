@@ -5,7 +5,7 @@ export const remoteRole=r=>['muse','dot','dot2','grok'].includes(r)
 const uuid=s=>typeof s==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(s)
 const pending=/^(?:muse|dot2?|grok)_pending_timeout$/
 const transient=/^(?:(?:muse|dot2?|grok)_)?(?:timeout|http_5\d\d|http_429|unavailable)$/
-export const recoverable=error=>pending.test(error)||transient.test(error)
+export const recoverable=error=>pending.test(error)||transient.test(error)||/^(?:muse|dot2?|grok)_result_missing$/.test(error)
 export function restoreCalls(d,session){
  const a=d.adaptive
  for(const j of a?.jobs||[]){
@@ -24,6 +24,15 @@ export async function followRemote({d,role,sid,recover,call,save,stopped,progres
  const onIssue=value=>{
   if(!uuid(value)||state.issueId&&state.issueId!==value)throw Error('remote_scope')
   if(!state.issueId){state.issueId=value;save()}
+ }
+ onIssue.progressState=state.progressState
+ onIssue.checkpoint=value=>{
+  if(stopped()||!state.issueId)return
+  const before=state.progressState
+  if(value.remaining<(before?.remaining??80)||value.seen.some(k=>
+    !['slow_worker','timeout','retry'].includes(k)&&!before?.seen.includes(k)))state.lastProgressAt=Date.now()
+  state.progressState=onIssue.progressState=value
+  save()
  }
  let lookup=!!prior||recover,failures=0,rapid=0
  for(;;){
@@ -48,7 +57,7 @@ export async function followRemote({d,role,sid,recover,call,save,stopped,progres
   }
   // A normal timeout follows a full 20-minute poll. Network/child errors
   // receive bounded backoff; never place another order to resolve ambiguity.
-  if(!lookup)progress('等待远端结果，继续跟踪原工单，可发送「状态」或「停止」')
+  if(!lookup&&!state.progressState?.seen.includes('timeout'))progress('等待远端结果，继续跟踪原工单，可发送「状态」或「停止」')
   lookup=true
   // Defend against an adapter repeatedly returning an immediate timeout.
   rapid=waiting&&Date.now()-attemptAt<1000?rapid+1:0

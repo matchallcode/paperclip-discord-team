@@ -110,3 +110,27 @@ test('plain channel and thread queries stay read-only even with a direct bot men
   assert.equal(h.calls.length,n)
  }
 })
+
+test('recent list ranks only the latest turn of each thread and keeps the newest eight',t=>{
+ const {show,put}=fixture(t)
+ for(let n=0;n<=8;n++){
+  const id=String(BigInt(thread)+100n+BigInt(n))
+  put({repo:{alias:'group'+n}},'done',id,id)
+ }
+ put({repo:{alias:'newest'}},'done',String(BigInt(thread)+100n),message)
+ const list=show('任务列表',{thread:parent})
+ assert.doesNotMatch(list,/group0|group1/)
+ assert.match(list,/newest[\s\S]+group8[\s\S]+group2/)
+ assert.equal(list.match(/https:\/\/discord.com/g).length,8)
+})
+
+test('completed steps are scoped to current candidate and current head',t=>{
+ const {put,show}=fixture(t)
+ const data={adaptive:{status:'consensus'},development:{status:'passed',result:{head:digest}},
+  ci:{status:'passed',head:digest},moduleReview:{candidate:{digest},suite:{ok:true,digest}}}
+ put(data,'done')
+ assert.match(show('任务面板'),/已完成 · 共识、候选、完整测试、CI/)
+ data.ci.head=data.moduleReview.suite.digest='b'.repeat(64)
+ put(data,'done')
+ assert.doesNotMatch(show('任务面板'),/已完成 · .*完整测试|已完成 · .*CI/)
+})
