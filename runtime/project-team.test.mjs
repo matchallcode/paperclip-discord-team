@@ -322,3 +322,57 @@ test('retry reconciles an already delivered vote and refreshes only the missing 
  assert.equal(f.data(m).receipts[key+':0'],receipt)
  assert.equal(f.row(m).state,'pending')
 })
+
+test('FIX is durable before posting to Discord and cannot be voted away',async t=>{
+ const f=fixture(t,{reject:'dot'})
+ const m=await f.send()
+ const discord=f.runtime.discord,post=discord.postMessage
+ let persisted
+ discord.postMessage=async(role,thread,payload)=>{
+  if(role==='dot'&&payload.content.includes('独立复核 · FIX'))persisted=f.data(m).moduleReview.decisions.dot
+  return post(role,thread,payload)
+ }
+ await f.click(m,0)
+ assert.equal(persisted,'FIX')
+ await f.send('重试发布',m)
+ assert.equal(f.decisions.length,4)
+ assert.equal(f.row(m).state,'attention')
+ assert.equal(f.sequence().at(-1),'suite')
+})
+
+for(const condition of ['delivered','unavailable','pending'])test('a legacy interruption after FIX cannot reopen voting: '+condition,async t=>{
+ const f=fixture(t,{reject:'dot'})
+ const m=await f.send()
+ await f.click(m,0)
+ const d=f.data(m),state=d.moduleReview
+ const key='decision:dot:'+state.attempt
+ assert.equal(state.decisions.dot,'FIX')
+ delete state.decisions.dot
+ if(condition==='unavailable')f.runtime.discord.listChannelMessages=async()=>[]
+ if(condition==='pending'){
+  delete d.receipts[key+':0']
+  delete d.sent[key]
+  d.pendingParts[key+':0']=true
+ }
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ await f.send('重试发布',m)
+ assert.equal(f.data(m).moduleReview.attempt,state.attempt)
+ assert.equal(f.data(m).moduleReview.decisions.dot,condition==='delivered'?'FIX':undefined)
+ assert.equal(f.decisions.length,4)
+ assert.equal(f.row(m).state,'attention')
+ assert.equal(f.sequence().at(-1),'suite')
+})
+
+test('an interrupted PASS receipt can trigger a fresh vote but never supplies the vote itself',async t=>{
+ const f=fixture(t,{explain:'dot'})
+ const m=await f.send()
+ await f.click(m,0)
+ const d=f.data(m)
+ delete d.moduleReview.ambiguous
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ assert.equal(f.decisions.length,5)
+ assert.equal(f.decisions.at(-1).role,'dot')
+ assert.equal(f.sequence().at(-1),'deliver')
+})

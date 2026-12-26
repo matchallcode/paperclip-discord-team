@@ -94,7 +94,16 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
    }
    const result=await ask(role,prompt,session(key),publicReview)
    const answer=result?.answer?.trim()
-   if(!answer||stopped()||answer.length>500)return
+   if(!answer||stopped())return
+   // post() checkpoints Discord receipts. Persist a veto first so a crash
+   // after delivery cannot reopen the same candidate for another vote.
+   if(after&&/^FIX\b/i.test(answer)){
+    output[role]='FIX'
+    save()
+    await post(role,key,'独立复核 · '+(answer.length>500?answer.slice(0,500)+'…（已截断）':answer))
+    return
+   }
+   if(answer.length>500)return
    await post(role,key,(after?'独立复核 · ':'验收标准 · ')+answer)
    if(!after)output[role]=answer
    else if(expected&&answer.startsWith('PASS '+expected+' ')&&validReason(answer.slice(18))){
@@ -102,24 +111,34 @@ export async function modules({d,ops,post,ask,session,message,save,stopped,notif
     ;(state.findings??={})[role]={digest:state.candidate.digest,reason:answer.slice(18).trim(),readDiff:!!publicReview}
    }
    else if(!expected&&/^PASS[。.!！]?$/i.test(answer))output[role]='PASS'
-   else if(/^FIX\b/i.test(answer))output[role]='FIX'
    else (state.ambiguous??=[]).push(key)
    save()
   }))
   return reviewers.every(r=>output[r]&&(!after||output[r]==='PASS'))
  }
- // Previous releases marked any explanatory PASS as a veto. Only an
- // authenticated receipt can qualify it for a fresh vote, never for approval.
- if(resume&&state.suite&&!state.verdictFormat&&receipt){
+ // An older bridge could checkpoint a Discord post before its verdict.
+ // A receipt may restore a veto, never grant approval. Do not advance the
+ // attempt if the previous delivery cannot be verified.
+ if(resume&&state.suite){
   for(const role of reviewers){
-   if(state.decisions[role]!=='FIX')continue
    const key='decision:'+role+':'+state.attempt
-   const body=await receipt(role,d.receipts?.[key+':0'])
-   if(/独立复核 · PASS[。.!！]/i.test(body)&&!/\bFIX\b/i.test(body)){
+   const part=key+':0',id=d.receipts?.[part]
+   const legacy=!state.verdictFormat&&state.decisions[role]==='FIX'
+   const unresolved=!state.decisions[role]&&!state.ambiguous?.includes(key)&&
+    (id||d.pendingParts?.[part]||d.sent?.[key])
+   if(!legacy&&!unresolved)continue
+   let body
+   try{if(id&&receipt)body=await receipt(role,id)}catch{}
+   const answer=body?.match(/^独立复核 · (.+)$/m)?.[1]
+   if(!answer)return pause('原评审回执无法核验')
+   if(/^FIX\b/i.test(answer))state.decisions[role]='FIX'
+   else if((legacy?/^PASS[。.!！]/i:/^PASS\b/i).test(answer)&&!/\bFIX\b/i.test(body)){
     (state.ambiguous??=[]).push(key)
     delete state.decisions[role]
-   }
+   }else return pause('原评审结论无法核验')
+   save()
   }
+  if(Object.values(state.decisions).includes('FIX'))return pause('存在阻塞意见，请调整需求重新提案')
  }
  state.verdictFormat=2
  state.attempt++;save()
