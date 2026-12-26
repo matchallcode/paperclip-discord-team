@@ -93,6 +93,33 @@ describe("A01-A04: Sync isolation, Replay/Tombstone, Anti-Loop & Security", () =
     expect(poll).toHaveBeenCalledTimes(6);
   });
 
+  it("polls auto-stopped legacy discussions immediately when a challenge opens", async () => {
+    const { clock, config, coordinator, store } = makeHarness();
+    storesToClose.push(store);
+    config.reliability.idleDiscussionRescan = true;
+    const created = await coordinator.handleInteraction({
+      kind: "command", interactionId: "legacy-test", interactionToken: "tok",
+      receivedByBot: "paperclip", guildId: TEST_IDS.guildId, channelId: TEST_IDS.parentChannelId,
+      userId: TEST_IDS.ownerDiscordUserId, commandName: "task",
+      options: { project: "demo", mode: "discuss", request: "Idle thread" }
+    });
+    const thread = created.threadId!;
+    const old = clock.nowIso();
+    clock.advanceMs(3600001);
+    await coordinator.syncAllThreads({ forceRescan: true });
+    store.updateThreadBindingState(thread, {
+      status: "awaiting_approval", discussRound: 2, discussLastEvidenceHash: "a".repeat(64),
+      discussParticipants: ["one", "two"], discussRespondedInRound: ["one", "two"]
+    }, old);
+    expect(store.listPollBindings(clock.nowIso())).toHaveLength(0);
+    store.createApprovalChallenge({
+      nonce: "open", discordUserId: TEST_IDS.ownerDiscordUserId, paperclipUserId: "owner",
+      issueId: created.issueId!, threadId: thread, stageId: "stage", stageAttemptId: "attempt",
+      action: "approve", candidateSha: "c".repeat(40), expiresAt: new Date(clock.now().getTime() + 60000).toISOString()
+    });
+    expect(store.listPollBindings(clock.nowIso())).toHaveLength(1);
+  });
+
   it("A01: isolates two interleaved tasks, rolls up valid subtasks, rejects invalid subtasks & unshared/internal comments, and splits long comments without attachments", async () => {
     const { fakePaperclip, discord, store, coordinator } = makeHarness();
     storesToClose.push(store);

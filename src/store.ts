@@ -874,7 +874,17 @@ export class StateStore {
     const cutoff = new Date(now - 30000).toISOString();
     const rows = this.db.prepare(`
       SELECT b.* FROM thread_bindings b
-      WHERE b.mode <> 'discuss' OR b.status <> 'active'
+      WHERE b.mode <> 'discuss'
+        -- Auto-stopped legacy discussions also use awaiting_approval.
+        -- Never slow down open challenges or a development handoff.
+        OR (b.status <> 'active' AND NOT (
+          b.status = 'awaiting_approval' AND b.discuss_round >= 2
+          AND b.discuss_last_evidence_hash IS NOT NULL
+          AND b.developer_agent_id IS NULL AND b.reviewer_agent_id IS NULL
+          AND b.candidate_base_sha IS NULL AND b.handoff_comment_id IS NULL
+          AND json_array_length(b.discuss_participants_json) > 0
+          AND json_array_length(b.discuss_responded_in_round_json) = json_array_length(b.discuss_participants_json)
+        ))
         OR b.active_hold_id IS NOT NULL OR b.candidate_head_sha IS NOT NULL
         OR b.updated_at >= ? OR b.created_at >= ?
         OR b.root_issue_id NOT IN (
