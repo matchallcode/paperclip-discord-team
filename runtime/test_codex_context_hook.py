@@ -56,6 +56,24 @@ class Context(TestCase):
         self.assertIsNone(hook.refresh_index(*args))
         self.assertEqual(path.read_text(),'')
 
+    def test_unpaired_poll_maintains_index_without_a_prompt(self):
+        (self.folder/(self.stem+'.json')).unlink()
+        index=self.folder/('pending-'+fixture.SID+'.jsonl')
+        with patch.object(hook.wb,'inject',side_effect=['busy','accepted']):
+            stats=hook.sync.poll(hook.wb.poll)
+            self.assertEqual(stats['pairs'],0)
+            self.assertEqual(stats['projects'][fixture.THREAD]['writeback'],{'busy':1})
+            self.assertIn(self.stem,index.read_text())
+            with patch.object(hook.wb.time,'time',return_value=9999999999):
+                self.assertEqual(hook.sync.poll(hook.wb.poll)['writeback'],{'accepted':1})
+            self.assertEqual(index.read_text(),'')
+
+    def test_unpaired_prompt_clears_acknowledged_index(self):
+        self.assertIsNotNone(hook.context(self.event))
+        hook._save(self.folder,self.stem+'.json',json.dumps({'status':'accepted'}))
+        self.assertIsNone(hook.context(self.event))
+        self.assertEqual((self.folder/('pending-'+fixture.SID+'.jsonl')).read_text(),'')
+
     def test_new_reply_visible_before_first_writeback_attempt(self):
         receipt=self.folder/(self.stem+'.json')
         receipt.unlink()

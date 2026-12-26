@@ -212,14 +212,25 @@ def poll(writeback=None):
     _checkpoint(stats)
     if writeback and owner()==scope:
         by_thread={}
+        sessions=set()
         try:
-            stats['writeback']=writeback(ROOT,limit=1,by_thread=by_thread)
+            stats['writeback']=writeback(ROOT,limit=1,by_thread=by_thread,sessions=sessions)
             for thread,counts in by_thread.items():
                 projects.setdefault(thread,dict(at=0,state='unpaired',errors=0,
                                                  invalidAttachments=0,lastSuccess=0))['writeback']=counts
         except Exception:
             stats['errors']+=1
             stats['writeback']={'errors':1}
+        # Fork indexes belong to Codex sessions, including older sessions and
+        # projects without an Antigravity GUI pairing. Never serialize paths.
+        for thread,sid,cwd in sessions:
+            try:
+                from codex_context_hook import refresh_index
+                refresh_index(scope,thread,sid,cwd)
+            except Exception:
+                if thread in projects:
+                    projects[thread].setdefault('writeback',{})['errors']=1
+                stats['errors']+=1
     # The last attempted thread, even after a hard timeout, goes to the back.
     for pair in sorted(active,key=lambda p:p[0]<=cursor):
         if time.monotonic()>=deadline or owner()!=scope:break
@@ -229,14 +240,6 @@ def poll(writeback=None):
         entry.update(state='running',errors=0,at=time.time())
         _checkpoint(stats)
         _project(scope,pair,entry,stats)
-        if writeback and entry.get('writeback'):
-            try:
-                from codex_context_hook import refresh_index
-                refresh_index(scope,thread,pair[3]['codex'],pair[1])
-            except Exception:
-                entry['errors']+=1
-                entry['state']='error'
-                stats['errors']+=1
     stats['running']=False
     _checkpoint(stats)
     return stats

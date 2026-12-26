@@ -49,6 +49,8 @@ class Reports(TestCase):
             self.assertEqual(report.stat().st_mode & 0o777,0o600)
 
     def test_retry_order_and_unprocessed_queue(self):
+        # Different sessions stay independent even in the same project.
+        self.data['development']['result']['session']=self.data['local']['session']=fixture.SID[:-1]+'5'
         another=str(int(fixture.MESSAGE)+1)
         self.db.execute("insert into team_discussion values (?,?,'done',1,?)",
                         (another,fixture.THREAD,json.dumps(self.data)))
@@ -61,6 +63,33 @@ class Reports(TestCase):
                 wb.poll(self.root,limit=1,by_thread=stats)
             self.assertEqual(send.call_args.args[2],'fork-'+another)
             self.assertEqual(stats[fixture.THREAD],dict(busy=1,accepted=1))
+
+    def test_same_session_cannot_overtake_a_busy_reply(self):
+        second=str(int(fixture.MESSAGE)+1)
+        stats={}
+        with patch.object(wb,'inject',side_effect=['busy','accepted','accepted']) as send:
+            wb.poll(self.root)
+            self.data['development']['result']['delivered']['answer']='newer correction'
+            self.db.execute("insert into team_discussion values (?,?,'done',1,?)",
+                            (second,fixture.THREAD,json.dumps(self.data)))
+            self.db.commit()
+            self.assertEqual(wb.poll(self.root,by_thread=stats),{})
+            self.assertEqual(stats[fixture.THREAD],dict(busy=1,pending=1))
+            with patch.object(wb.time,'time',return_value=9999999999):
+                wb.poll(self.root,limit=1,by_thread=stats)
+                self.assertEqual(stats[fixture.THREAD],dict(accepted=1,pending=1))
+                wb.poll(self.root,limit=1,by_thread=stats)
+            self.assertEqual([c.args[-1] for c in send.call_args_list],['done','done','newer correction'])
+            self.assertEqual(stats[fixture.THREAD],dict(accepted=2))
+
+    def test_same_poll_does_not_pass_a_newly_busy_reply(self):
+        second=str(int(fixture.MESSAGE)+1)
+        self.db.execute("insert into team_discussion values (?,?,'done',1,?)",
+                        (second,fixture.THREAD,json.dumps(self.data)))
+        self.db.commit()
+        with patch.object(wb,'inject',return_value='busy') as send:
+            self.assertEqual(wb.poll(self.root,limit=2),{'busy':1})
+            send.assert_called_once()
 
     def test_no_false_negative_on_credentials(self):
         for value in ('a'*22+'.'+'b'*10+'.'+'c'*40,'user@example.invalid',
