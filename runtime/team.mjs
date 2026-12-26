@@ -376,7 +376,12 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     if(!valid())throw Error('stale_scope')
     const permission=detail=>commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:d.repo.alias,name:'完整项目测试',
       valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},{kind:'command',detail},AbortSignal.timeout(165000))
-    const r=await modules({d,ops,post,ask,session,message:row.message,save:()=>save(row),stopped,notify,permission,resume})
+    const receipt=async(role,id)=>{
+     if(!id)return ''
+     const msgs=await discord.listChannelMessages(role,t,{limit:100})
+     return msgs.find(x=>x.id===id&&x.author?.bot&&x.author.id===config.bots[role].botUserId)?.content||''
+    }
+    const r=await modules({d,ops,post,ask,receipt,session,message:row.message,save:()=>save(row),stopped,notify,permission,resume})
     if(stopped())return
     if(!r){row.state='attention';save(row);return}
     g.result=r;g.status='passed';save(row)

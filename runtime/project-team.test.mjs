@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,reject,suite,wait}={}){
+function fixture(t,{github=true,native=false,reject,explain,suite,wait}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -41,7 +41,7 @@ function fixture(t,{github=true,native=false,reject,suite,wait}={}){
    answer=role+' 检查空输入'
   }else if(prompt.includes('独立判断')){
    decisions.push({role,prompt})
-   answer=role===reject?'FIX 缺少异常验证':'PASS'
+   answer=role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':'PASS'
   }
   return {answer,confirmed:choice}
  }
@@ -178,4 +178,22 @@ test('retry after a transient suite failure verifies the same candidate without 
  assert.ok(f.operations.slice(2).every(q=>q.candidate===digest))
  assert.deepEqual(f.criteria.sort(),reviewers)
  assert.equal(f.row(m).state,'pending')
+})
+
+for(const legacy of [true,false])test('explanatory pass requires a fresh ballot without repeating tests, legacy='+legacy,async t=>{
+ const f=fixture(t,{explain:'muse'})
+ const m=await f.send()
+ await f.click(m,0)
+ assert.equal(f.row(m).state,'attention')
+ const d=f.data(m)
+ assert.equal(d.moduleReview.decisions.muse,undefined)
+ if(legacy){
+  delete d.moduleReview.verdictFormat
+  d.moduleReview.decisions.muse='FIX'
+  f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ }
+ await f.send('重试发布',m)
+ assert.deepEqual(f.sequence(),['inspect','modules','suite','deliver'])
+ assert.equal(f.decisions.length,5)
+ assert.equal(f.decisions.at(-1).role,'muse')
 })
