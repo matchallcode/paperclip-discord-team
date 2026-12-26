@@ -619,9 +619,12 @@ describe("Config Self-Check, HTTP Client Contracts & Native-vs-Adapter Reuse Con
 
     // --- Contrast A07 & A11: Stock lacks SHA-bound Discord confirmation & Paperclip-Bot disconnect alert vs P4 ---
     await coordinator.handleBotDisconnect("codex", "simulated drop");
+    expect(discord.getChannelMessages(threadId).some(m => m.content.includes("已断线"))).toBe(false);
+    clock.advanceMs(60_000);
+    await coordinator.syncAllThreads();
     expect(
       discord
-        .getChannelMessages(threadId)
+        .getChannelMessages(TEST_IDS.parentChannelId)
         .some(
           (m) =>
             m.author.id === TEST_IDS.bots.paperclip.userId && m.content.includes("Bot `codex` 已断线")

@@ -361,6 +361,64 @@ describe("A09-A11: Multi-Bot Dedupe/Routing, Real Identity Verification & Discon
     }
   });
 
+  it("A11: debounce flaps, group outages, remember successful delivery across coordinator restarts and escalate auth", async () => {
+    const clock = createVirtualClock("2026-12-25T16:00:00.000Z");
+    const config = createTestConfig();
+    const fakePaperclip = new FakePaperclipServer({ now: clock.now });
+    const discord = new FakeDiscordPlatform({ config, now: clock.now });
+    const store = new StateStore(":memory:");
+    storesToClose.push(store);
+    const start = () => new TeamCoordinator({
+      config,
+      paperclip: fakePaperclip,
+      discord,
+      store,
+      env: createTestEnv(),
+      now: clock.now
+    });
+
+    const alerts = () => discord.getChannelMessages(TEST_IDS.parentChannelId).filter(m => m.content.includes("已断线"));
+    let coordinator = start();
+    await coordinator.handleBotDisconnect("codex", "1006");
+    clock.advanceMs(59_999);
+    await coordinator.syncAllThreads();
+    await coordinator.handleBotReconnect("codex");
+    clock.advanceMs(60_000);
+    await coordinator.syncAllThreads();
+    expect(alerts()).toHaveLength(0);
+
+    await coordinator.handleBotDisconnect("codex", "1006");
+    await coordinator.handleBotDisconnect("antigravity", "4200");
+    clock.advanceMs(55_000);
+    await coordinator.handleBotDisconnect("codex", "1006");
+    clock.advanceMs(5_000);
+    discord.injectPostFault("paperclip", { type: "ambiguous_landed", status: 504 });
+    await Promise.all([coordinator.syncAllThreads(), coordinator.syncAllThreads()]);
+    expect(store.listAuditLogs().some(row => row.action === "disconnect_notice" && row.outcome === "delivery_unknown")).toBe(true);
+    expect(alerts()).toHaveLength(1);
+    expect(alerts()[0]!.content).toContain("antigravity");
+    expect(alerts()[0]!.content).toContain("codex");
+    clock.advanceMs(1_800_000);
+    await coordinator.syncAllThreads();
+    expect(alerts()).toHaveLength(1);
+    await coordinator.handleBotReconnect("codex");
+    await coordinator.handleBotDisconnect("codex", "1006");
+    clock.advanceMs(60_000);
+    await coordinator.syncAllThreads();
+    expect(alerts()).toHaveLength(2);
+
+    coordinator = start();
+    await coordinator.handleBotDisconnect("codex", "1006");
+    clock.advanceMs(60_000);
+    await coordinator.syncAllThreads();
+    expect(alerts()).toHaveLength(2);
+    discord.setBotConnectionState("codex", "attention", "401");
+    await coordinator.handleBotDisconnect("codex", "401");
+    await coordinator.handleBotDisconnect("codex", "401");
+    expect(alerts()).toHaveLength(3);
+    expect(alerts()[2]!.content).toContain("attention");
+  });
+
   it("A11: isolates mid-run Codex disconnect (Paperclip alerts, Antigravity keeps working, Codex queues without impersonation and drains under Codex ID on reconnect) & blocks all bad bindings", async () => {
     const clock = createVirtualClock("2026-12-25T16:00:00.000Z");
     const config = createTestConfig();
@@ -393,11 +451,12 @@ describe("A09-A11: Multi-Bot Dedupe/Routing, Real Identity Verification & Discon
 
     // Disconnect Codex mid-run!
     await coordinator.handleBotDisconnect("codex", "Gateway 1006 abnormal closure");
-
-    // 1. Paperclip Bot MUST post disconnect alert into active thread
+    expect(discord.getChannelMessages(threadId).some(m => m.content.includes("已断线"))).toBe(false);
+    clock.advanceMs(60_000);
+    await coordinator.syncAllThreads();
     expect(
       discord
-        .getChannelMessages(threadId)
+        .getChannelMessages(TEST_IDS.parentChannelId)
         .some(
           (m) =>
             m.author.id === TEST_IDS.bots.paperclip.userId &&

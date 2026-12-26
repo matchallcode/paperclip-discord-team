@@ -3073,6 +3073,13 @@ export class StateStore {
 
   // ---------- Audit Log ----------
 
+  lastDisconnectNotice(key: string): number {
+    const row = this.db.prepare(
+      "SELECT created_at FROM audit_log WHERE action = 'disconnect_notice' AND actor_id = ? ORDER BY id DESC LIMIT 1"
+    ).get(key) as { created_at: string } | undefined;
+    return row ? Date.parse(row.created_at) : -Infinity;
+  }
+
   appendAuditLog(input: {
     action: string;
     actorType: "human" | "bot" | "system";
