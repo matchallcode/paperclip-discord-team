@@ -259,7 +259,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
       if(prior.content!==content)throw Error('ambiguous_delivery')
       d.receipts[partKey]=prior.id;delete d.pendingParts[partKey];save(row);continue
      }
-     if(d.pendingParts[partKey]&&old.length>=100)throw Error('reconcile_before_resend')
+     if(d.pendingParts[partKey]&&(old.length>=100||d.adaptive?.phase==='vote'&&d.adaptive.voteRetries))throw Error('reconcile_before_resend')
     }
     if(stopped())return
     d.pendingParts[partKey]=true;save(row)
@@ -539,13 +539,17 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(old&&text==='重试表决'){
    if(e.receivedByBot!=='paperclip'||m.editedTimestamp||m.edited_timestamp||!numeric(m.id))return noop
    const d=JSON.parse(old.payload),a=d.adaptive
-   if(d.initiator!==m.author.id||!d.repo?.multi||!d.build||d.development||old.state!=='done'||
-      a?.status!=='paused'||a.phase!=='vote'||a.reason!=='missing_answer'||
+   const pending=old.state==='attention'&&a?.status==='running'
+   const paused=old.state==='done'&&a?.status==='paused'&&a.reason==='missing_answer'
+   if(d.initiator!==m.author.id||!d.repo?.multi||!d.build||d.development||
+      !(pending||paused)||a.phase!=='vote'||
       !(Date.now()-a.startedAt<45*60*1000)||!(a.proposals?.at(-1)?.version===a.version)||
       !Array.isArray(a.jobs)||superseded(old.message,m.channelId)||!numeric(old.message)||
       BigInt(m.id)<=BigInt(a.retryVoteId||old.message)||(a.voteRetries||0)>=2)return noop
    const missing=a.jobs.filter(j=>d.fail[j.key])
-   if(!missing.length||missing.some(j=>!['codex','antigravity','dot','dot2','muse'].includes(j.role)||
+   const uncertain=a.jobs.filter(j=>!d.sent[j.key]&&!d.fail[j.key])
+   if(uncertain.some(j=>!pending||!d.answers[j.key]||!a.posts[j.key]||!d.pendingParts?.[j.key+':0']))return noop
+   if(!(missing.length+uncertain.length)||missing.some(j=>!['codex','antigravity','dot','dot2','muse'].includes(j.role)||
       d.sent[j.key]||d.answers[j.key]||!a.participants.includes(j.role)||
       !j.text.includes(a.proposals.at(-1).text)))return noop
    // Reuse frozen prompts, deadline, roles and receipts. Remote adapters may only read.
@@ -554,8 +558,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    a.retryVoteId=m.id
    a.voteRetries=(a.voteRetries||0)+1
    a.status='running';delete a.reason;delete a.finishedAt;delete a.notice
-   if(db.prepare("update team_discussion set state='running',payload=? where state='done' and message=? and payload=?")
-      .run(JSON.stringify(d),old.message,old.payload).changes)schedule({...old,state:'running',data:d})
+   if(db.prepare("update team_discussion set state='running',payload=? where state=? and message=? and payload=?")
+      .run(JSON.stringify(d),old.state,old.message,old.payload).changes)schedule({...old,state:'running',data:d})
    return noop
   }
   const steer=old&&text.match(/^(?:!steer|调整|改为)[\s:：]+([\s\S]+)/i)

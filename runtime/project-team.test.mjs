@@ -307,3 +307,18 @@ test('a remote retry can only look up the original response',async t=>{
  assert.deepEqual(recoveries,[false,true])
  assert.equal(f.row(m).state,'pending')
 })
+
+test('retry reconciles an already delivered vote and refreshes only the missing remote receipt',async t=>{
+ const f=fixture(t,{miss:(role,recovery)=>role==='dot2'&&!recovery})
+ const m=await f.send()
+ const d=f.data(m),a=d.adaptive
+ const key=a.jobs.find(j=>j.role==='claw').key
+ const receipt=d.receipts[key+':0']
+ delete d.sent[key];delete d.receipts[key+':0']
+ d.pendingParts={[key+':0']:true}
+ a.status='running';delete a.reason
+ f.db.prepare("update team_discussion set state='attention',payload=? where message=?").run(JSON.stringify(d),m)
+ await f.send('重试表决',m)
+ assert.equal(f.data(m).receipts[key+':0'],receipt)
+ assert.equal(f.row(m).state,'pending')
+})
