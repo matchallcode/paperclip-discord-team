@@ -39,7 +39,7 @@ export async function launch(input,{post,stopped,permission}) {
   if(local)child.stdin.write(JSON.stringify(input)+'\n')
   else child.stdin.end(JSON.stringify(input))
   for await(const line of lines){
-   if(stopped()||result||line.length>64000)throw Error('bad_stream')
+   if(stopped()||result||line.length>(local?1048576:64000))throw Error('bad_stream')
    const event=JSON.parse(line)
    if(typeof event.ok==='boolean'){result=event;continue}
    if(local&&event.permission){
