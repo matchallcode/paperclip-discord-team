@@ -27,6 +27,10 @@ _LINK = re.compile(r'!?\[[^\]\n]{0,160}\]\(([^()\n]{1,1024})\)')
 _MAX_FILES = 4
 
 
+class _Unavailable(ValueError):
+    """A previously allowed path is missing or exceeds our read budget."""
+
+
 def _attachment(cwd, raw, image, budget):
     """Reference a bounded, local project file. No remote fetches or binary exports."""
     if not isinstance(raw,str) or not 0<len(raw)<=1024 or any(ord(c)<32 for c in raw):
@@ -51,6 +55,13 @@ def _attachment(cwd, raw, image, budget):
         if relative.suffix.lower()!='.txt':
             source_path(path)
     limit=min(4*1024*1024 if magic else 256*1024,budget[0])
+    try:
+        return _read_attachment(cwd,relative,path,magic,limit,budget)
+    except (FileNotFoundError,_Unavailable):
+        raise _Unavailable(hashlib.sha256(path.encode()).hexdigest()) from None
+
+
+def _read_attachment(cwd,relative,path,magic,limit,budget):
     # Walk from the verified workspace using directory descriptors so neither
     # symlinks nor a parent-directory replacement can redirect the final open.
     flags=os.O_NOFOLLOW|os.O_RDONLY|os.O_NONBLOCK
@@ -64,8 +75,10 @@ def _attachment(cwd, raw, image, budget):
             raise ValueError()
         with os.fdopen(os.open(relative.name,flags,dir_fd=fd),'rb') as f:
             st=os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not 0<st.st_size<=limit:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1:
                 raise ValueError()
+            if not 0<st.st_size<=limit:
+                raise _Unavailable()
             data=f.read(st.st_size+1)
             budget[0]-=len(data)
             if len(data)!=st.st_size or st.st_mtime_ns!=os.fstat(f.fileno()).st_mtime_ns:
@@ -101,10 +114,15 @@ def _exchange(sid,key,request,answer,cwd,budget,files=()):
         if len(refs)>_MAX_FILES:
             return
     if refs:
-        try:
-            record['attachments']=[_attachment(cwd,path,image,budget) for path,image in refs]
-        except (ValueError,OSError,Refused):
-            return
+        items=[]
+        for path,image in refs:
+            try:
+                items.append(_attachment(cwd,path,image,budget))
+            except _Unavailable as exc:
+                items.append(dict(status='unavailable',pathKey=exc.args[0]))
+            except (ValueError,OSError,Refused):
+                return
+        record['attachments']=items
     yield record
 
 

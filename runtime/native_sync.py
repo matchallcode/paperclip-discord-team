@@ -70,10 +70,14 @@ def _refresh(target,cwd,sessions,tag,role):
     path=target/(tag+'-'+role+'.jsonl')
     records=native_history.read(cwd,role,sessions[role])
     body=''.join(json.dumps(row,ensure_ascii=False,separators=(',',':'))+'\n' for row in records)
+    from native_attachments import merge
+    body=merge(path,body)
+    invalid=sum(1 for line in body.split('\n') if line and '"status"' in line
+                for item in json.loads(line).get('attachments',[]) if item.get('status') in ('unavailable','changed'))
     digest=hashlib.sha256(body.encode()).hexdigest()
     if not path.exists() or path.read_bytes()!=body.encode():
         _save(target,path.name,body)
-    return path,digest,bool(records)
+    return path,digest,bool(body),invalid
 
 
 def _offer(target,cwd,sid,path,digest):
@@ -91,26 +95,94 @@ def _offer(target,cwd,sid,path,digest):
     return state
 
 
-def poll():
+def _checkpoint(stats):
+    _save(ROOT,'native-sync-status.json',json.dumps(dict(at=time.time(),stats=stats)))
+
+
+def _project(scope,pair,entry,stats):
+    thread,cwd,pin,sessions,tag=pair
+    state='ok'
+    invalid=0
+    for role in ROLES:
+        try:
+            if owner()!=scope:raise PermissionError()
+            target=_directory(ROOT,thread)
+            path,digest,nonempty,count=_refresh(target,cwd,sessions,tag,role)
+            invalid+=count
+            if role=='antigravity' and nonempty:
+                with (ROOT/'workspace-locks'/pin).open('a') as lock:
+                    try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    except BlockingIOError:state='busy'
+                    else:
+                        if owner()!=scope or not any(tag==p[-1] for p in pairs(scope)):
+                            raise PermissionError()
+                        state=_offer(target,cwd,sessions['codex'],path,digest)
+                    stats[state]=stats.get(state,0)+1
+        except Exception:
+            entry['errors']+=1
+            stats['errors']+=1
+    entry['at']=time.time()
+    if entry['errors']:
+        entry['state']='error'
+        return
+    entry['invalidAttachments']=invalid
+    if state in ('ok','accepted'):
+        entry['lastSuccess']=entry['at']
+        state='degraded' if invalid else 'ok'
+    entry['state']=state
+
+
+def poll(writeback=None):
+    # One pair may need two 20s RPCs. Leave room before the 90s supervisor deadline.
+    deadline=time.monotonic()+43
     scope=owner()
     if not scope:return {}
-    stats={'pairs':0,'errors':0}
-    for thread,cwd,pin,sessions,tag in pairs(scope):
-        target=_directory(ROOT,thread)
-        stats['pairs']+=1
-        for role in ROLES:
+    try:
+        previous=_json(ROOT/'native-sync-status.json')['stats']
+    except (OSError,ValueError,KeyError,TypeError):
+        previous={}
+    active=sorted(pairs(scope),key=lambda p:p[0])
+    cursor=previous.get('cursor','')
+    projects={}
+    stats=dict(pairs=len(active),errors=0,running=True,projects=projects,cursor=cursor)
+    for thread,_,_,_,tag in active:
+        old=previous.get('projects',{}).get(thread,{})
+        entry=dict(at=0,state='pending',errors=0,lastSuccess=0,invalidAttachments=0,tag=tag)
+        if old.get('tag')==tag:
+            entry.update({k:old[k] for k in entry if k in old})
+            if entry['state']=='running':
+                entry.update(state='error',errors=1)
+        projects[thread]=entry
+    _checkpoint(stats)
+    if writeback and owner()==scope:
+        by_thread={}
+        try:
+            stats['writeback']=writeback(ROOT,limit=1,by_thread=by_thread)
+            for thread,counts in by_thread.items():
+                projects.setdefault(thread,dict(at=0,state='unpaired',errors=0,
+                                                 invalidAttachments=0,lastSuccess=0))['writeback']=counts
+        except Exception:
+            stats['errors']+=1
+            stats['writeback']={'errors':1}
+    # The last attempted thread, even after a hard timeout, goes to the back.
+    for pair in sorted(active,key=lambda p:p[0]<=cursor):
+        if time.monotonic()>=deadline or owner()!=scope:break
+        thread=pair[0]
+        stats['cursor']=thread
+        entry=projects[thread]
+        entry.update(state='running',errors=0,at=time.time())
+        _checkpoint(stats)
+        _project(scope,pair,entry,stats)
+        if writeback and entry.get('writeback'):
             try:
-                if owner()!=scope:return stats
-                path,digest,nonempty=_refresh(target,cwd,sessions,tag,role)
-                if role=='antigravity' and nonempty:
-                    with (ROOT/'workspace-locks'/pin).open('a') as lock:
-                        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                        except BlockingIOError:continue
-                        if owner()!=scope or not any(tag==p[-1] for p in pairs(scope)):continue
-                        state=_offer(target,cwd,sessions['codex'],path,digest)
-                        stats[state]=stats.get(state,0)+1
+                from codex_context_hook import refresh_index
+                refresh_index(scope,thread,pair[3]['codex'],pair[1])
             except Exception:
+                entry['errors']+=1
+                entry['state']='error'
                 stats['errors']+=1
+    stats['running']=False
+    _checkpoint(stats)
     return stats
 
 
@@ -139,6 +211,4 @@ if __name__=='__main__':
     os.umask(0o077)
     if (ROOT/'owner-tools.json').exists() and owner():
         from native_writeback import poll as writeback
-        stats=poll()
-        if owner():stats['writeback']=writeback(ROOT)
-        _save(ROOT,'native-sync-status.json',json.dumps(dict(at=time.time(),stats=stats)))
+        poll(writeback)

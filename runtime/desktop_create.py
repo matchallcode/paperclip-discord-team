@@ -87,13 +87,24 @@ def _recover(folder,marker):
     return matches[0] if len(matches)==1 else None
 
 
+def _folder(pin,replacing):
+    # A distinct one-shot request per deleted binding. Never recycle started
+    # receipts or resend when the native result is ambiguous.
+    name='pdt-'+pin[:24]
+    if replacing is not None:
+        if not _valid_id(replacing):
+            raise AgyError('desktop_creation_conflict')
+        name+='-'+hashlib.sha256(replacing.encode()).hexdigest()[:16]
+    return DIRECTORY.parent/name
+
+
 def _bootstrap(folder):
     private(folder,stat.S_ISDIR)
     request = _read(folder/'request.json')
     cwd = Path(request['cwd'])
     pin,marker,model = request['pin'],request['marker'],request['model']
     _check(cwd,pin)
-    if (folder != DIRECTORY.parent/('pdt-'+pin[:24]) or not _MARKER.fullmatch(marker)
+    if (folder != _folder(pin,request.get('replacing')) or not _MARKER.fullmatch(marker)
             or not _MODEL.fullmatch(model) or time.time() >= request['expires']
             or _read(folder/'sidecar.json') != _manifest(cwd)):
         return
@@ -113,21 +124,21 @@ def _bootstrap(folder):
     _save(folder,'result.json',json.dumps({'sid':sid}))
 
 
-def create(cwd,pin,model,*,timeout=120):
+def create(cwd,pin,model,*,timeout=120,replacing=None):
     """Run under the workspace lock, only for an authorized, unbound owner turn."""
     _check(cwd,pin)
     if not _MODEL.fullmatch(model):
         raise AgyError('desktop_model')
-    folder = DIRECTORY.parent/('pdt-'+pin[:24])
+    folder = _folder(pin,replacing)
     _private_dir(folder)
     request,manifest = folder/'request.json',folder/'sidecar.json'
     if not request.exists():
         if any(folder.iterdir()):
             raise AgyError('desktop_creation_conflict')
         _save(folder,request.name,json.dumps({'cwd':str(cwd),'pin':pin,'model':model,
-              'marker':'PDT24-'+uuid.uuid4().hex,'expires':time.time()+timeout}))
+              'replacing':replacing,'marker':'PDT24-'+uuid.uuid4().hex,'expires':time.time()+timeout}))
     data = _read(request)
-    if data['pin'] != pin or data['cwd'] != str(cwd) or not _MARKER.fullmatch(data['marker']):
+    if data.get('replacing')!=replacing or data['pin'] != pin or data['cwd'] != str(cwd) or not _MARKER.fullmatch(data['marker']):
         raise AgyError('desktop_creation_conflict')
     if not manifest.exists():
         _save(folder,manifest.name,json.dumps(_manifest(cwd)))

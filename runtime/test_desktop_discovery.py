@@ -98,3 +98,54 @@ class DesktopDiscovery(TestCase):
             self.assertIsNone(dd.discover(self.cwd))
             self.assertFalse(missing.exists())
         self.verify.assert_not_called()
+
+    def setup_binding(self):
+        import sync_legacy as sl
+        self.root=self.cwd.parent
+        self.thread='1000000000000000002'
+        self.old=str(uuid4())
+        self.pin=sl._identity(self.cwd,self.thread,self.old)['pin']
+        sl.bind_created(self.root,self.cwd,self.thread,self.old,self.pin)
+        (self.root/'conversations').mkdir()
+        self.args=(self.root,self.cwd,self.thread,self.pin,self.old,'model')
+        def project(sid,cwd):
+            if sid==self.old:raise AgyError('desktop_conversation_missing')
+        self.verify.side_effect=project
+
+    def test_only_confirmed_missing_rebinds(self):
+        import sync_legacy as sl
+        self.setup_binding()
+        new=self.add()
+        self.assertEqual(dd.recover(*self.args),new)
+        self.assertEqual(sl.binding(self.root,self.cwd,self.thread,new),(new,True))
+        file=sl._directory(self.root,self.thread)/('antigravity-binding-'+self.old+'.json')
+        self.assertEqual(json.loads(file.read_bytes())['selected'],self.old)
+
+    def test_missing_creates_new_scoped_session(self):
+        self.setup_binding()
+        sid=str(uuid4())
+        with patch('desktop_create.create',return_value=sid) as create:
+            self.assertEqual(dd.recover(*self.args),sid)
+            create.assert_called_once_with(self.cwd,self.pin,'model',replacing=self.old)
+
+    def test_keep_binding_if_not_confirmed_deleted(self):
+        import sync_legacy as sl
+        self.setup_binding()
+        self.add()
+        dbfile=self.root/'conversations'/(self.old+'.db')
+        dbfile.touch()
+        with self.assertRaisesRegex(AgyError,'missing'):dd.recover(*self.args)
+        dbfile.unlink()
+        self.add(conversation_id=self.old,flags=(1,))
+        with self.assertRaisesRegex(AgyError,'missing'):dd.recover(*self.args)
+        self.db.execute('DELETE FROM conversation_summaries WHERE conversation_id=?',(self.old,))
+        for exc in (AgyError('desktop_metadata_unavailable'),AgyError('desktop_project_mismatch'),TimeoutError()):
+            self.verify.side_effect=exc
+            with self.assertRaises(type(exc)):dd.recover(*self.args)
+        self.assertEqual(sl.binding(self.root,self.cwd,self.thread,self.old),(self.old,True))
+
+    def test_missing_with_two_choices_stays_bound(self):
+        self.setup_binding()
+        self.add()
+        self.add()
+        with self.assertRaisesRegex(AgyError,'ambiguous'):dd.recover(*self.args)

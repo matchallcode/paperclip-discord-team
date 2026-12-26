@@ -112,7 +112,50 @@ def _finished(sid,marker):
         return False
 
 
+def _group_live(pid):
+    # The unreaped leader pins the PGID but is itself a zombie.
+    try:
+        rows = subprocess.check_output(['/bin/ps','-axo','pgid=,state='],timeout=2)
+    except (OSError,subprocess.SubprocessError):
+        # A transient inspection failure must not terminate a service. Keep
+        # ownership and retry until the turn concludes or a stop is requested.
+        return True
+    group = str(pid).encode()
+    for line in rows.splitlines():
+        fields = line.split()
+        if len(fields)>=2 and fields[0]==group and not fields[1].startswith(b'Z'):
+            return True
+    return False
+
+
 def run(sid,marker,pin,cmd):
+    # Only the supervisor owns/reaps zsh. A shell that launches "cmd &" can
+    # return immediately without losing the ability to cancel its group.
+    r,w = os.pipe()
+    try:
+        try:
+            watcher = subprocess.Popen([sys.executable,'-I','-B',str(Path(__file__).resolve()),
+                                        sid,marker,pin,cmd,str(w)],pass_fds=(w,),start_new_session=True)
+        finally:
+            os.close(w)
+        def forward(sig,*_):
+            watcher.send_signal(sig)
+        previous = {s:signal.signal(s,forward) for s in (signal.SIGTERM,signal.SIGHUP,signal.SIGINT)}
+        try:
+            status = os.read(r,1)
+            if status:
+                return status[0]
+            code = watcher.wait()
+            return code if code>=0 else 128-code
+        finally:
+            for sig,handler in previous.items():
+                signal.signal(sig,handler)
+    finally:
+        os.close(r)
+
+
+def _supervise(sid,marker,pin,cmd,report):
+    os.set_inheritable(report,False)
     cwd = Path.cwd()
     registration = _registration(sid,marker)
     if (not registration or not _running(sid,marker,cwd,registration)
@@ -132,7 +175,25 @@ def run(sid,marker,pin,cmd):
             _save(active.parent,active.name,json.dumps(dict(pid=child.pid,startedAt=started)))
             managed = True
             recheck = time.monotonic()+2
-            while child.poll() is None:
+            detached = False
+            probe = 0
+            while True:
+                if time.monotonic()>=probe:
+                    exited = os.waitid(os.P_PID,child.pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                    if exited:
+                        if not managed or not _group_live(child.pid):
+                            child.wait()
+                            break
+                        if not detached:
+                            # Do not hold the GUI's pipes open while monitoring.
+                            with open(os.devnull,'r+b') as null:
+                                for fd in (0,1,2):
+                                    os.dup2(null.fileno(),fd)
+                            status = exited.si_status if exited.si_code==os.CLD_EXITED else 128+exited.si_status
+                            os.write(report,bytes([status]))
+                            os.close(report)
+                            detached = True
+                        probe = time.monotonic()+2
                 if interrupted or (managed and dt._requested(sid,marker)):
                     code = _terminate(child)
                     path = dt._receipt(sid,marker).with_suffix('.interrupted')
@@ -143,6 +204,8 @@ def run(sid,marker,pin,cmd):
                 if managed and time.monotonic()>=recheck:
                     recheck = time.monotonic()+2
                     if _finished(sid,marker):
+                        if detached:
+                            return child.wait()
                         managed = False
                         active.unlink(missing_ok=True)
                 time.sleep(.2 if managed else 1)
@@ -157,4 +220,6 @@ def run(sid,marker,pin,cmd):
 
 
 if __name__ == '__main__':
+    if len(sys.argv)==6:
+        sys.exit(_supervise(*sys.argv[1:5],int(sys.argv[5])))
     sys.exit(run(*sys.argv[1:]) if len(sys.argv)==5 else 125)

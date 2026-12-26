@@ -47,6 +47,19 @@ class LongContext(TestCase):
         self.assertIn('last Discord',prompt)
         self.assertIn('last native',prompt)
 
+    def test_oversize_latest_has_tail_and_skips_large_intermediate_turn(self):
+        turns=[dict(answer='prior'),dict(answer='x'*35000),
+               dict(request='fix',answer='中'*33000+'pass'),
+               dict(origin='native',answer='\n'*40000+'native-end')]
+        prompt=workspace.reference(self.thread,json.dumps(turns))
+        rows=json.loads(prompt.split('Recent exchanges follow.\n')[1].split('\nEnd of reference.')[0])
+        self.assertEqual(rows[0],turns[0])
+        self.assertEqual([row['line'] for row in rows[1:]],[4,5])
+        self.assertTrue(rows[1]['answerEnd'].endswith('pass'))
+        self.assertTrue(rows[2]['answerEnd'].endswith('native-end'))
+        self.assertLess(len(prompt.encode()),32000)
+        self.assertEqual(json.loads((self.folder/'project-context.json').read_bytes()),turns)
+
     def test_no_scope_change_tamper_or_link(self):
         local=self.descriptor([dict(answer='x')])
         for change in [dict(pin='wrong'),dict(sharedContext='other'),dict(ownerTools=False)]:

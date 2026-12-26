@@ -138,10 +138,14 @@ class NativeApproval(unittest.TestCase):
             proc=SimpleNamespace(stdin=io.BytesIO(),stdout=io.BytesIO(b''.join(
                 (json.dumps(m)+'\n').encode() for m in messages)))
             def run():
-                return _server(proc,self.root,'question','model','medium',SID,lambda _:None,
+                def event(_):pass
+                event.pending_reference=lambda sid:'pending-'+sid+'.jsonl'
+                return _server(proc,self.root,'Use your native Mac tools directly\nquestion','model','medium',SID,event,
                                self.approve,network=True,owner_tools=True)
             if ephemeral:
                 self.assertEqual(run(),(SID,'OK'))
+                self.assertIn(('pending-'+SID+'.jsonl').encode(),proc.stdin.getvalue())
+                self.assertNotIn(('pending-'+fork+'.jsonl').encode(),proc.stdin.getvalue())
             else:
                 with self.assertRaisesRegex(RuntimeError,'persistence_mismatch'):
                     run()
