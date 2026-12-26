@@ -322,6 +322,10 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False,changed=()):
         pnpm=any(cmd[0]=='pnpm' for cmd in commands)
         if not offset:
             tools={cmd[0] for cmd in commands}
+            site_scope=(commands == [['team-scope', 'ci_select']] and isinstance(changed,(list,tuple))
+                        and any(isinstance(n,str) and n.startswith('apps/') for n in changed))
+            if site_scope:
+                tools.add('npm')
             cache=bool(tools & {'cargo','npm'} or any(cmd[0]=='pnpm' and
                        len(cmd)>1 and cmd[1] in ('install','i','fetch') for cmd in commands))
             env=_environment(wd.parent,pnpm,cache=cache,tools=tools)
@@ -330,7 +334,10 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False,changed=()):
                     check(len(argv)==2 and argv[1] in ('ci_select','pr_scope')
                           and isinstance(changed,(list,tuple)) and changed,'invalid_scope')
                     from gitops import source_path
-                    changed=[source_path(n) for n in changed]
+                    # Lockfiles are selector evidence only, never new author targets.
+                    changed=[n if argv[1]=='ci_select' and isinstance(n,str) and
+                             re.fullmatch(r'apps/[a-zA-Z0-9_-]+/package-lock[.]json',n)
+                             else source_path(n) for n in changed]
                     selector = ('scripts/ci_select.py' if argv[1]=='ci_select'
                                 else '.github/scripts/pr_scope.py')
                     check(all(n.casefold()!=selector.casefold() for n in changed),'selector_changed')
@@ -344,6 +351,8 @@ def _phase(tree,commands,counts,timeout,*,offset=0,repeat=False,changed=()):
                     argv=['python3','-I','-B','-c',source,argv[1],json.dumps(list(changed))]
                 result=_run(wd,argv,env,index,files=files,timeout=timeout)
                 if commands[0][0]=='team-scope' and not all(result.get('unittest') or [0]):
+                    raise SuiteFailure('missing_scope_tests')
+                if site_scope and not (any(result.get('node', ())) or any(result.get('vitest', ()))):
                     raise SuiteFailure('missing_scope_tests')
                 counts.append(result)
             return

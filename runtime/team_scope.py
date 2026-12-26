@@ -19,9 +19,25 @@ def tests(folder, pattern='test*.py'):
         raise SystemExit(1)
 
 
+def astro_site(name):
+    root = Path('apps') / name
+    if not (root/'package-lock.json').is_file():
+        raise SystemExit(2)
+    config = json.loads((root/'package.json').read_text())
+    scripts = config.get('scripts', {})
+    if ('astro' not in {**config.get('dependencies', {}), **config.get('devDependencies', {})}
+            or not all(scripts.get(k) for k in ('check', 'test', 'build'))):
+        raise SystemExit(2)
+    # Only the offline, frozen npm workflow. Do not run deployment scripts.
+    env = dict(os.environ, ASTRO_TELEMETRY_DISABLED='1')
+    for args in (['ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'],
+                 ['run', 'check'], ['test'], ['run', 'build']):
+        subprocess.run(['npm', *args], cwd=root, env=env, check=True)
+
+
 def monorepo(paths):
     ci = runpy.run_path('scripts/ci_select.py')
-    services = set()
+    services, sites, flags = set(), set(), set()
     selectors = [key for key in ci if re.fullmatch(r'select_(?:\w+_)?checks', key)]
     if 'select_checks' not in selectors:
         raise SystemExit(2)
@@ -32,14 +48,31 @@ def monorepo(paths):
         for key, selected in checks.items():
             if key == 'python_services' and isinstance(selected, list):
                 services.update(selected)
+            elif key == 'astro_apps' and isinstance(selected, list):
+                sites.update(selected)
+            elif selected is True:
+                flags.add(key)
             elif selected is not False and selected != []:
                 # Never reduce an unsupported matrix to the selector's own tests.
                 raise SystemExit(2)
     if any(not isinstance(s, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', s)
            or s not in ci.get('PYTHON_SERVICES', ()) for s in services):
         raise SystemExit(2)
+    # Some upstream jobs expose the same selected site as a separate flag.
+    if sites:
+        if len(sites) != 1 or services:
+            raise SystemExit(2)
+        site = next(iter(sites))
+        if (not isinstance(site, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', site)
+                or site not in ci.get('ASTRO_APPS', ())
+                or flags - {site.replace('-', '_')}
+                or not all(path.startswith('apps/'+site+'/') for path in paths)):
+            raise SystemExit(2)
+        astro_site(site)
+    elif flags:
+        raise SystemExit(2)
     for path in paths:
-        if not (path.startswith('docs/') or path in ci['CI_ONLY_FILES'] or
+        if not (path.startswith('docs/') or any(path.startswith('apps/'+app+'/') for app in sites) or path in ci['CI_ONLY_FILES'] or
                 path in ci['METADATA_FILES'] or any(path.startswith('services/'+s+'/') for s in services)):
             raise SystemExit(2)
     for service in sorted(services):

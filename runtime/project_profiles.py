@@ -206,7 +206,7 @@ def _scan(cwd, sha):
     if {'scripts/ci_select.py', 'scripts/test_ci_select.py'} <= names and any(
             n.startswith('services/') and n.endswith('/requirements.txt') for n in names):
         return dict(stack='Monorepo',commands=[['team-scope','ci_select']],
-                    reason='上游 CI 路由和测试，限离线可验证的 Python 服务、CI 工具及文档')
+                    reason='上游 CI 路由和测试，限离线可验证的单个 Astro 站点、Python 服务、CI 工具及文档')
     if {'.github/scripts/pr_scope.py','scripts/check_architecture.py',
         'scripts/tests/test_architecture.py','gradle/wrapper/gradle-wrapper.properties',
         '.github/workflows/pr-checks.yml','gradlew'} <= names:

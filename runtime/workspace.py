@@ -118,13 +118,21 @@ def main(q):
             from pr_review import analyze
             check(not sid and not local.get('network'),'review_scope')
             snap=snapshot(cwd,local['githubReview']['number'])
-            def review_turn(question):
+            review_sid=None
+            def review_turn(question,*,temporary=False):
+                nonlocal review_sid
                 check(directory(local)==cwd,'changed')
-                session,body=run(cwd,question,choice,None,event,read_only=True)
+                if temporary:
+                    session,body=run(cwd,question,choice,None,event,read_only=True,ephemeral=True)
+                else:
+                    # Only the single batch path can retry a persistent turn.
+                    session,body=run(cwd,question,choice,review_sid,event,read_only=True)
+                    if role=='codex':review_sid=session
                 check(shareable(body,cwd)==body.strip(),'github_unsafe_response')
                 return session,body
             new,answer=analyze(snap,review_turn,lambda msg:emit(role=role,text=msg),
-                               workers=3 if role=='codex' else 1)
+                               workers=3 if role=='codex' else 1,
+                               scratch=(lambda msg:review_turn(msg,temporary=True)) if role=='codex' else None)
         else:
             if local.get('network') is True:
                 options['network']=True

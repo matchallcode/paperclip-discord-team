@@ -31,10 +31,15 @@ def _uuid(value):
         raise ValueError('codex_bad_session')
     return value
 
-def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False):
-    """Caller binds UUID and workspace to one initiator and serializes turns."""
+def _check_scope(session,read_only,network,ephemeral,permission):
+    if type(ephemeral) is not bool or (ephemeral and (read_only is not True or session is not None)):
+        raise ValueError('codex_ephemeral_scope')
     if type(network) is not bool or (network and (read_only or not callable(permission))):
         raise ValueError('codex_network_scope')
+
+def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, permission=None, read_only=False, network=False, ephemeral=False):
+    """Caller binds UUID and workspace to one initiator and serializes turns."""
+    _check_scope(session,read_only,network,ephemeral,permission)
     root=cwd.resolve(strict=True)
     if not root.is_dir() or not prompt.strip():
         raise ValueError('codex_invalid_request')
@@ -70,7 +75,7 @@ def run(cwd: Path, prompt: str, choice: dict, session: str | None, event, *, per
         timer.start()
         try:
             if permission is not None:
-                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network)
+                return _server(proc,root,prompt,model,effort,session,event,permission,read_only=read_only,network=network,ephemeral=ephemeral)
             proc.stdin.write(prompt.encode('utf-8'))
             proc.stdin.close()
             for line in proc.stdout:
@@ -150,9 +155,8 @@ def _review(root, method, params, changes, permission):
             and '/Users/' not in detail and permission({'kind':kind,'detail':detail}) is True)
 
 
-def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False):
-    if type(network) is not bool or (network and (read_only or not callable(permission))):
-        raise ValueError('codex_network_scope')
+def _server(proc, root, prompt, model, effort, session, event, permission, *, read_only=False, network=False, ephemeral=False):
+    _check_scope(session,read_only,network,ephemeral,permission)
     # One official stdio connection per turn. Never grant a persistent policy amendment.
     def send(**msg):
         proc.stdin.write((json.dumps(dict(jsonrpc='2.0',**msg))+'\n').encode())
@@ -179,11 +183,16 @@ def _server(proc, root, prompt, model, effort, session, event, permission, *, re
         options.update(approvalPolicy='never',sandbox='read-only',
                        config={'web_search':'disabled','mcp_servers':{}},
                        developerInstructions='Use only the supplied text. No tools, files, network or commands.')
+    if ephemeral:
+        options['ephemeral']=True
     if session:
         options.update(threadId=session,excludeTurns=True)
     info = call(2,'thread/resume' if session else 'thread/start',options)
     sid = _uuid(info['thread']['id'])
     sandbox = info['sandbox']
+    # Refuse to send a private diff if the installed server ignored ephemeral.
+    if info['thread'].get('ephemeral',False) is not ephemeral:
+        raise RuntimeError('codex_persistence_mismatch')
     if ((session and session != sid) or info['cwd'] != str(root)
             or info['approvalPolicy'] != options['approvalPolicy'] or info['approvalsReviewer'] != 'user'
             or (read_only and info.get('model') != model)
