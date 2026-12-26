@@ -4,11 +4,11 @@ import assert from 'node:assert/strict'
 import {DatabaseSync} from 'node:sqlite'
 import {install} from './team.mjs'
 
-export function harness({task='开发一个 Python 加法函数 add', expected,projectFile,advisor,parallelInfo}={}){
+export function harness({task='开发一个 Python 加法函数 add', expected,projectFile,advisor,parallelInfo,extraRoles=[]}={}){
   let seq=121123456789012345n
   const id=()=>String(++seq)
   const guildId=id(),parentChannelId=id(),owner=id(),other=id()
-  const bots=Object.fromEntries(['paperclip','codex','antigravity','muse','claw','dot'].map(role=>[role,{role,botUserId:id(),enabled:true}]))
+  const bots=Object.fromEntries(['paperclip','codex','antigravity','muse','claw','dot',...extraRoles].map(role=>[role,{role,botUserId:id(),enabled:true}]))
   const config={discord:{guildId,parentChannelId,allowedHumanDiscordUserIds:[owner,other]},bots}
   const db=new DatabaseSync(':memory:')
   const sent=[],calls=[],executions=[],acks=[],fallback=[],edits=[]

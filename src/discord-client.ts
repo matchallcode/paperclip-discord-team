@@ -20,6 +20,8 @@ import {
   InteractionResponseType,
   InteractionType,
   MessageFlags,
+  MessageReferenceType,
+  MessageType,
   Routes
 } from "discord-api-types/v10";
 import { getConfiguredBots, getEnabledBots, isBotEnabled } from "./config.js";
@@ -1088,10 +1090,38 @@ export function sanitizeDiscordErrorText(text: string, secrets: readonly string[
   return out;
 }
 
+// Discord reply pings can be disabled. Bind the recipient to the original
+// wire reference, without adding mentions or copying quoted text into content.
+function verifiedBotReply(
+  raw: Record<string, unknown>,
+  target: Record<string, unknown> | null | undefined,
+  author: Record<string, unknown> | undefined
+): string | undefined {
+  if (raw.type !== MessageType.Reply || !target || author?.bot !== true || author.system) return;
+  const ref = raw.message_reference as Record<string, unknown> | undefined;
+  const sender = raw.author as Record<string, unknown> | undefined;
+  if (!ref || !sender || sender.bot || sender.system || raw.webhook_id || target.webhook_id) return;
+  if (target.type != null && target.type !== MessageType.Default && target.type !== MessageType.Reply) return;
+  const snowflake = (id: unknown): id is string => typeof id === "string" && /^\d{17,20}$/.test(id);
+  if (!snowflake(raw.id) || !snowflake(raw.channel_id) || !snowflake(target.id) || !snowflake(author.id) ||
+      ref.message_id !== target.id || BigInt(target.id) >= BigInt(raw.id) ||
+      ref.channel_id !== raw.channel_id || target.channel_id !== raw.channel_id) return;
+  const guild = raw.guild_id ?? raw.guildId;
+  if ([ref, target].some(item => item.guild_id != null && item.guild_id !== guild)) return;
+  for (const message of [raw, target]) {
+    const reference = message.message_reference as Record<string, unknown> | undefined;
+    if ((reference?.type ?? MessageReferenceType.Default) !== MessageReferenceType.Default ||
+        (message.message_snapshots as unknown[] | undefined)?.length ||
+        (typeof message.flags === "number" && (message.flags & MessageFlags.HasSnapshot))) return;
+  }
+  return author.id;
+}
+
 export function normalizeWireDiscordMessage(raw: Record<string, unknown>): DiscordMessage {
   const authorRaw = (raw.author ?? {}) as Record<string, unknown>;
   const refRaw = raw.referenced_message as Record<string, unknown> | null | undefined;
   const refAuthorRaw = refRaw?.author as Record<string, unknown> | undefined;
+  const verifiedReplyAuthorId = verifiedBotReply(raw, refRaw, refAuthorRaw);
   const mentionsRaw = Array.isArray(raw.mentions)
     ? (raw.mentions as Array<Record<string, unknown>>)
     : [];
@@ -1132,6 +1162,7 @@ export function normalizeWireDiscordMessage(raw: Record<string, unknown>): Disco
     })),
     mentionRoles: Array.isArray(raw.mention_roles) ? raw.mention_roles.map(String) : [],
     mentionEveryone: Boolean(raw.mention_everyone),
+    ...(verifiedReplyAuthorId ? { verifiedReplyAuthorId } : {}),
     referencedMessage: refRaw
       ? {
           id: String(refRaw.id ?? ""),
