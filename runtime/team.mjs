@@ -1,3 +1,4 @@
+import {prLookup,projectMention} from './pr-lookup.mjs'
 import {dashboard} from './dashboard.mjs'
 import {projectTarget,modules,request as moduleRequest} from './project-team.mjs'
 import {accept} from './acceptance.mjs'
@@ -22,7 +23,7 @@ import {validateAndSanitizeMuseBrief} from './build/muse-gate.js'
 const names={codex:'Codex',antigravity:'Antigravity',muse:'Muse',claw:'OpenClaw',dot:'OpenAI Dot',dot2:'OpenAI Dot 2'}
 const id=s=>createHash('sha256').update(s).digest('hex')
 const noop={action:'ignored',outcome:'ignored'}
-function run(role,text,session,choice,progress,publicReview,recoverOnly=false){
+function run(role,text,session,choice,progress,publicReview,recoverOnly=false,ownerCloud=false){
  const path=fileURLToPath(new URL('./'+(choice?'selected':({claw:'claw',dot:'dot',dot2:'dot2',muse:'muse'}[role]||'local'))+'.py',import.meta.url))
  if(!existsSync(path))return Promise.resolve({error:'not_connected'})
  return new Promise(resolve=>{
@@ -42,7 +43,7 @@ function run(role,text,session,choice,progress,publicReview,recoverOnly=false){
    if(invalid||stream&&code!==0)return resolve({error:'unavailable'})
    if(stream)return resolve(await stream.finish())
    resolve(JSON.parse(out.trim().split('\n').at(-1)))}catch{resolve({error:'unavailable'})}})
-  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,...(role==='claw'&&publicReview?{publicReview}:{})}))
+  p.stdin.end(JSON.stringify({role,text,session,choice,recoverOnly,ownerCloud,...(role==='claw'&&publicReview?{publicReview}:{})}))
  })
 }
 import {parse} from './intent.mjs'
@@ -226,7 +227,8 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
        ['collecting','passed'].includes(d.development?.status)&&Date.now()<d.development.expires
      if(!discuss&&!review)return {error:'stopped'}
     }
-    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true)
+    return invoke(r,text,sid,d.models?.[r],label=>stopped()?undefined:feeds.get(r)?.(label),publicReview,d.adaptive?.recoverOnly?.includes(sid)===true,
+      !!(d.cloudRoles?.includes(r)&&!d.build&&d.adaptive?.phase==='open'&&sid===session('1:'+r)))
    })
    if(stopped())return {error:'stopped'}
    await feeds.get(r)?.(res?.answer?'已收到回复':'未收到有效回复',true)
@@ -279,6 +281,24 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
   if(d.local){
    const l=d.local,g=d.development
+   if(!g&&l.githubReview){
+    if(row.recovering||!approvedScope(d)||!owners.includes(d.initiator)||!enabled(l.role)||l.session||
+       bind(l.alias,runtime.projectFile)!==l.pin){row.state='attention';save(row);return}
+    d.development={status:'reading'};save(row)
+    await notify('只读审查 · '+l.alias+' · '+(l.githubReview.number?'PR #'+l.githubReview.number:'最新 PR')+' · 正在核对 GitHub 差异与 CI，不执行仓库代码。')
+    const result=await execute({op:'workspace',thread:t,models:d.models,local:l,developer:l.role},
+      {post:async()=>{},stopped,permission:async()=>false})
+    if(stopped())return
+    if(!result.ok||!result.session||!result.answer){
+     d.development.status='attention';row.state='attention';save(row)
+     await notify('只读审查未完成 · '+String(result.error||'unknown').replace(/[^a-z0-9_]/gi,'').slice(0,48)+'。未进入开发。')
+     return
+    }
+    await post(l.role,'native:'+l.role,safeBody(result.answer))
+    d.development={status:'completed',result:{session:result.session,events:result.events,handoff:result.handoff}}
+    row.state='done';save(row)
+    return
+   }
    if(!g){
     if(row.recovering){await notify('开工卡状态需核对，未执行。');row.state='attention';save(row);return}
     return requestApproval()
@@ -302,7 +322,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     }catch{return false}
    }
    const permission=async(request,signal)=>{
-    if((g.permissions?.length||0)>=20)return false
+    if(!valid())return false
     await progress(request.kind==='edit'?'等待文件审批':'等待命令审批')
     const allowed=await commands.ask({thread:t,guild:guildId,owner:d.initiator,alias:l.alias,name:active[l.role],
      valid,record:item=>{(g.permissions??=[]).push(item);save(row)}},request,signal)
@@ -611,6 +631,14 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    return noop
   }
   const priorLocal=old&&JSON.parse(old.payload)
+  let lookup
+  if(root&&roles.length===1&&['codex','antigravity'].includes(roles[0])&&!m.editedTimestamp&&!m.edited_timestamp&&!fixedRoles){
+   let aliases=[]
+   try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
+   lookup=prLookup(text,aliases)
+   const alias=lookup?.alias||projectMention(text,aliases)
+   if(alias)text='本机 '+alias+' '+text
+  }
   if(/^(?:本机项目|项目列表)$/.test(text)){
    if(e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'projects:'+m.author.id,'list',Date.now()).changes){
     let keys=[]
@@ -654,9 +682,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      l=workspaceRequest(text,roles,{...previous,session},runtime.projectFile)
     }else l=workspaceRequest(text,roles,null,runtime.projectFile)
     if(!l||!models[l.role])throw Error()
+    if(lookup)l.githubReview={number:lookup.number}
+    else l.network=true
    }catch{return warn('未执行。请核对本机项目名、模型和原会话角色。用法：@Codex 本机 项目名 需求。')}
    const proposal='本机项目 · '+l.alias+' · '+active[l.role]+(l.session?' · 原会话续聊'+(l.role==='antigravity'?'（如已在 Mac 确认导入，沿用该 CLI 副本）':''):' · 新会话')+'\n'+l.prompt+
-    '\n工作区沙箱。原生工具请求文件或命令权限时单独确认，不自动提权。'
+    '\n允许项目内读写、联网、运行本机工具。原生边界权限按需确认，不自动提权或合并。'
    const data={local:l,roles:[l.role],text:l.prompt,initiator:m.author.id,guild:guildId,parent,models:{[l.role]:models[l.role]},plan:{version:1,proposal},answers:{},sent:{},receipts:{},fail:{},issues:{}}
    const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
    if(db.prepare('insert or ignore into team_discussion values(?,?,?,?,?)').run(row.message,row.thread,JSON.stringify(data),row.state,row.at).changes)schedule(row)
@@ -683,7 +713,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return noop
    }
   }
-  const data={...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
+  const cloudRoles=root&&!build&&!m.editedTimestamp&&!m.edited_timestamp?
+   roles.filter(r=>['muse','dot','dot2','claw'].includes(r)):[]
+  const data={...(cloudRoles.length?{cloudRoles}:{}),...(fixedRoles?{fixedRoles}:{}),...(replace?{replaces:replace.message}:{}),
    ...(gitTarget&&target?{target}:gitTarget&&h.repo?{repo:h.repo}:{}),...(Object.keys(models).length?{models}:{}),...(rawText!==text?{rawText}:{}),gitTarget,initiator:m.author.id,guild:guildId,parent,build,text,roles,answers:{},issues:{},sent:{},fail:{},receipts:{}}
   const row={message:m.id,thread:root?null:m.channelId,at:Date.now(),state:'running',data}
   db.exec('BEGIN IMMEDIATE')

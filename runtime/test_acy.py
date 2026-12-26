@@ -35,7 +35,7 @@ def stub(sid, events, ask, *turn):
         *([update('agent_message_chunk', content=dict(type='text', text='private replay')),
            update('tool_call', status='completed', locations=[dict(path='code.py', secret='raw')],
                   rawOutput='private output', **RUN)] if sid else []),
-        dict(id=2, result=dict(sessionId=SID, models={'availableModels': [dict(modelId=MODEL)]})),
+        dict(id=2, result=dict(sessionId=SID, modes={'availableModes':[{'id':'plan'},{'id':'auto'}]}, models={'availableModels': [dict(modelId=MODEL)]})),
         dict(id=3, result={}), dict(id=4, result={}), *turn,
         dict(id=5, result=dict(stopReason='end_turn'))]
     data = b''.join(json.dumps(dict(row, jsonrpc='2.0')).encode() + b'\n' for row in rows)
@@ -107,3 +107,27 @@ class TestAgy(unittest.TestCase):
         self.assertIn('check.py', calls[0]['detail'])
         self.assertNotIn('secret', calls[0]['detail'])
         self.assertNotIn(str(CWD), calls[0]['detail'])
+
+    def test_approved_local_auto_mode_still_refuses_sandbox_escape(self):
+        calls=[]
+        cmd=dict(RUN,rawInput=dict(RUN['rawInput'],BypassSandbox=False))
+        def approve(q):
+            calls.append(q)
+            return True
+        client=stub(None, [], approve, permission(cmd),
+                    update('agent_message_chunk',messageId='m',content=dict(type='text',text='ok')))
+        self.assertEqual(client.turn(MODEL,'hello',network=True),(SID,'ok'))
+        self.assertEqual(sent(client)[2]['params']['modeId'],'auto')
+        self.assertEqual(len(calls),1)
+        for forbidden in (True, 0, None, 'false'):
+            bypass=dict(RUN,rawInput=dict(RUN['rawInput'],BypassSandbox=forbidden))
+            with self.assertRaisesRegex(AgyError,'permission_required'):
+                stub(None,[],approve,permission(bypass)).turn(MODEL,'hello',network=True)
+        self.assertEqual(len(calls),1)
+
+    def test_never_auto_escalate_read_only_or_noninteractive_approval(self):
+        from agy_native import run
+        for options in (dict(network=True,read_only=True,permission=lambda _:True),
+                        dict(network=True),dict(network=1,permission=lambda _:True)):
+            with self.assertRaisesRegex(AgyError,'agy_network_scope'):
+                run(CWD,'hi',{},None,None,**options)
