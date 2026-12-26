@@ -58,6 +58,9 @@ def stop_hook(data):
     marker = _first_line(data.get('lastUserInput'))
     sid = data.get('conversationId')
     event = data.get('hookEventName')
+    if event=='PreInvocation' and not _MARKER.fullmatch(marker) and _valid_id(sid):
+        from native_sync import pre_invocation
+        return pre_invocation(data)
     if (not _MARKER.fullmatch(marker) or not _valid_id(sid) or
             event not in ('Stop','PreInvocation','PostInvocation','PreToolUse') or data.get('rootConversationId',sid) != sid or
             Path(data.get('transcriptPath','')).expanduser() not in (_path(sid),_path(sid).with_name('transcript_full.jsonl'))):

@@ -47,7 +47,7 @@ class DesktopCommand(TestCase):
             return dc.hook(event,SID,MARKER)
 
     def test_scope(self):
-        self.assertIsNone(self.wrap('true',IsDaemon=True))
+        self.assertIsNone(self.wrap('true',IsDaemon='false'))
         self.assertIsNone(self.wrap(''))
         self.assertIsNone(self.wrap('true',Cwd='/elsewhere'))
         self.assertFalse(dc._running(SID,MARKER,self.base))
@@ -100,3 +100,75 @@ class DesktopCommand(TestCase):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=4)
+
+    def test_real_subdirectories_and_approval_race(self):
+        target = self.cwd/'sub dir'
+        target.mkdir()
+        (self.cwd/'escape').symlink_to(self.base)
+        self.assertFalse(self.wrap('true',Cwd='escape'))
+        self.assertFalse(self.wrap('true',Cwd='..'))
+        for path in ['sub dir',str(target)]:
+            wrapper = self.wrap('pwd',Cwd=path)['overwrite']['CommandLine']
+            self.assertEqual(subprocess.check_output(shlex.split(wrapper),cwd=target,timeout=4).decode().strip(),str(target))
+        target.rename(self.cwd/'original')
+        target.mkdir()
+        self.assertEqual(subprocess.run(shlex.split(wrapper),cwd=target,timeout=4).returncode,125)
+
+    def start(self,command,**args):
+        target = self.cwd / args.get('Cwd','.')
+        wrapped = self.wrap(command,**args)['overwrite']
+        self.assertEqual(list(wrapped),['CommandLine'])
+        proc = subprocess.Popen(shlex.split(wrapped['CommandLine']),cwd=target)
+        def cleanup():
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=4)
+        self.addCleanup(cleanup)
+        until = time.monotonic()+4
+        while not (target/'ready').exists() and time.monotonic()<until:
+            time.sleep(.025)
+        self.assertTrue((target/'ready').exists())
+        return proc
+
+    def stop_registered(self,proc):
+        self.db.execute("update team_discussion set state='stopped',payload=json_set(payload,'$.stopMessage','123')")
+        self.db.commit()
+        self.assertEqual(proc.wait(timeout=4),130)
+        self.assertEqual(list(self.receipt.parent.glob('*.active')),[])
+        return json.loads(self.receipt.read_bytes())
+
+    def test_daemon_subdir_handles_normal_term_and_keeps_unrelated_service(self):
+        other = subprocess.Popen(['/bin/sleep','10'],start_new_session=True)
+        self.addCleanup(other.wait,timeout=4)
+        self.addCleanup(other.terminate)
+        (self.cwd/'src').mkdir()
+        proc = self.start('touch ready; exec /bin/sleep 10',IsDaemon=True,Cwd='src')
+        receipt = self.stop_registered(proc)
+        self.assertEqual(receipt['exitCode'],-signal.SIGTERM)
+        self.assertIsNone(other.poll())
+
+    def test_term_ignoring_grandchild_dies_even_after_shell_exits(self):
+        inner = "trap '' TERM; echo $$ > ready; exec /bin/sleep 10"
+        proc = self.start('/bin/zsh -c '+shlex.quote(inner)+' & wait',IsDaemon=True)
+        pid = int((self.cwd/'ready').read_text())
+        group = os.getpgid(pid)
+        self.assertNotEqual(group,pid)
+        self.assertEqual(self.stop_registered(proc)['pid'],group)
+        until = time.monotonic()+1
+        while time.monotonic()<until:
+            try:
+                os.getpgid(pid)
+            except ProcessLookupError:
+                return
+            time.sleep(.02)
+        self.fail('orphaned background command')
+
+    def test_successful_turn_does_not_stop_service(self):
+        proc = self.start('touch ready; sleep 3; echo ok > done',IsDaemon=True)
+        self.db.execute("update team_discussion set state='done'")
+        self.db.commit()
+        self.assertTrue(dc._finished(SID,MARKER))
+        self.assertFalse(dc._finished(SID,MARKER[:-1]+'c'))
+        self.assertEqual(proc.wait(timeout=6),0)
+        self.assertTrue((self.cwd/'done').exists())
+        self.assertFalse(self.receipt.exists())

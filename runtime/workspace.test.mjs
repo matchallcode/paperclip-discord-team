@@ -294,3 +294,16 @@ test('GUI cancellation requires a matching idle receipt and distinguishes late r
  assert.match(seen[1],/确认停止/)
  assert.match(seen[2],/尚未收到/)
 })
+
+test('a command interruption is reported once while GUI idle is pending',async()=>{
+ const {confirmStop}=await import('./team.mjs')
+ const seen=[]
+ let polls=0
+ await confirmStop({sid:'one',marker:'unique'},text=>seen.push(text),file=>{
+  if(file.pathname.endsWith('.interrupted'))return JSON.stringify({pid:1,startedAt:2,endedAt:3})
+  return JSON.stringify({cancelled:++polls===4})
+ },4)
+ assert.equal(seen.length,2)
+ assert.match(seen[0],/中断回执/)
+ assert.match(seen[1],/确认停止/)
+})

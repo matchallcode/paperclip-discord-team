@@ -1,5 +1,7 @@
 // Use the existing discussion ledger. A project identity includes its directory
 // binding and initiating owner. Never recycle a task ID, vote or approval.
+import {createHash,randomUUID} from 'node:crypto'
+import {mkdir,lstat,writeFile,rename,rm} from 'node:fs/promises'
 import {RequestMethod} from '@discordjs/rest'
 import {Routes} from 'discord-api-types/v10'
 import {redactText,computeOriginMarker} from './build/redaction.js'
@@ -43,7 +45,7 @@ export function locate(db,{guild,parent,initiator},target){
 }
 
 // Keep a snapshot of delivered owner turns in the existing discussion ledger.
-// Never persist the assembled history, ACP events or tool arguments.
+// Keep ACP events, tool arguments and assembled history out of SQLite.
 const snowflake=s=>typeof s==='string'&&/^\d{17,20}$/.test(s)
 const clean=text=>redactText(text).text.replace(/[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/gu,' ')
 
@@ -114,4 +116,30 @@ export async function peerContext({db,discord,config,names,id,thread,d,stopped=(
   turns.push({message,role,request:clean(h.text),answer:clean(answer)})
  }
  if(turns.length||missing)return {...(peerSession?{peerSession}:{}),through:turns.at(-1)?.message,text:turns.length?JSON.stringify(turns):undefined,count:turns.length,missing}
+}
+
+// Only the checked owner ledger can provide a handoff. The worker derives the
+// location from the thread, never from a message or a caller-supplied path.
+export async function withSharedContext(input,run,root=new URL('./',import.meta.url)){
+ const {thread,local}=input
+ const text=local.sharedContext
+ if(!text||Buffer.byteLength(text)<=32000)return run(input)
+ if(!snowflake(thread)||local.ownerTools!==true||!/^[a-f0-9]{64}$/.test(local.pin))throw Error('project_scope')
+ const top=new URL('handoffs/',root),dir=new URL(thread+'/',top)
+ // A trailing slash causes lstat to follow a final directory symlink.
+ for(const path of [new URL('handoffs',root),new URL(thread,top)]){
+  try{await mkdir(path,{mode:0o700})}catch(e){if(e.code!=='EEXIST')throw e}
+  const st=await lstat(path)
+  if(!st.isDirectory()||st.uid!==process.getuid()||(st.mode&0o077))throw Error('private_handoff')
+ }
+ const id=randomUUID(),file=new URL('exchange-'+id+'.json',dir),tmp=new URL(id+'.tmp',dir)
+ const digest=createHash('sha256').update(thread+'\0'+local.pin+'\0').update(text).digest('hex')
+ const {sharedContext,...rest}=local
+ try{
+  await writeFile(tmp,text,{flag:'wx',mode:0o600})
+  await rename(tmp,file)
+  return await run({...input,local:{...rest,historyFile:{id,digest,bytes:Buffer.byteLength(text)}}})
+ }finally{
+  await Promise.all([tmp,file].map(path=>rm(path,{force:true})))
+ }
 }
