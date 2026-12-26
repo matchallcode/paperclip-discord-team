@@ -35,3 +35,5 @@ export function discussionOnly(text){
   /怎么样|是否合理|为什么|如何(?:实现|开发|修复)|[?]$|等.{0,8}(?:同意|批准|确认).{0,6}(?:动手|做|开始|写|执行|改|开发)|\bwait for (?:my )?(?:approval|confirmation) before (?:implement|edit|chang|writ|cod|start)/u.test(s)||
   veto(s,/^(?:\s*(?:再|直接|擅自|自行|自动|实际|先|去|先行))*\s*(?:动手|执行|实现|开发|修复|(?:修改|改|写|动)(?:(?:任何|项目|本地|现有|源|实际)*(?:文件|代码|工程|项目)|$)|(?:change|changes|modify|edit|edits|write|writes|fix|build|implement)\b(?! (?:the )?(?:database|schema|backend|frontend|api|dependencies)\b))/u)
 }
+
+export const skipWired=text=>/仅(?:限)?本机|只在本机|不要联网|禁止联网|不外传|不外发|不发送|no network|mac only/i.test(clean(text))

@@ -99,3 +99,22 @@ class TeamReview(TestCase):
             self.q.pop('choice')
             self.assertEqual(self.read(role='antigravity')['withheld'], 2)
             selected.assert_called_with('antigravity',dict(model='gemini-4-neon',effort='xhigh'))
+
+    def test_preflight_requires_pinned_complete_context_and_never_invokes_a_reviewer(self):
+        q = dict(self.q, preflight=True, number=7)
+        with patch('codex_native.run') as run:
+            out = multiproject.project(q, None)
+            self.assertEqual(out['preview'], self.snap.header+'\n'+''.join(self.snap.parts))
+            self.assertEqual(out['withheld'], 0)
+            self.assertEqual(out['base'], self.pin['base'])
+            run.assert_not_called()
+        with self.assertRaisesRegex(Stop, 'github_pr_changed'):
+            multiproject.project(dict(q, expected=dict(self.pin, head='4'*40)), None)
+        self.snap.parts.pop()
+        with self.assertRaisesRegex(Stop, 'github_incomplete_diff'):
+            multiproject.project(q, None)
+
+    def test_preflight_does_not_sample_oversized_snapshots(self):
+        self.snap.parts[-1] += 'x'*34000
+        result = multiproject.project(dict(self.q, preflight=True), None)
+        self.assertEqual(result, dict(self.pin, oversized=True))

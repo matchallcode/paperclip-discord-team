@@ -1,3 +1,4 @@
+import {skipWired} from './task-policy.mjs'
 import {lstatSync} from 'node:fs'
 import {request as httpRequest} from 'node:http'
 import {execFile} from 'node:child_process'
@@ -49,8 +50,8 @@ export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta
   try{used=db.prepare('SELECT attempts FROM coordinator_usage WHERE month=?').get(new Date(now()).toISOString().slice(0,7))?.attempts||0}catch{}
   return mode+' · 云备用本月 '+used+'/'+config.cloud.monthlyLimit+' 次'
  }
- async function classify(alias,text){
-  if(typeof text!=='string')return null
+ async function advise(alias,text,{kind,image,dispatch}={}){
+  if(typeof text!=='string'||!kind&&skipWired(text))return null
   const entry=current(),{local,cloud}=entry.config
   const allowCloud=cloud?.enabled===true&&cloud.keychain===true&&Array.isArray(cloud.projects)&&cloud.projects.includes(alias)&&
    !/云|外传|外发|外部|联网|上传|发送|本地|本机|私密|保密|隐私|敏感|机密|cloud|network|upload|external|online|local|offline|private|confidential|sensitive|openai|api|secret|[{}<>]|=>/iu.test(text.normalize('NFKC').replace(/[\s\u200b-\u200f]/gu,''))
@@ -68,10 +69,12 @@ export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta
    }
    entry.provider=createProvider({db,config,fetchImpl,now,isCurrent:()=>current()===entry})
   }
-  const result=await entry.provider.classify(text,{allowCloud})
+  const result=kind?await entry.provider.analyze(kind,text,{image}):await entry.provider.classify(text,{allowCloud,dispatch})
   return current()===entry?result:null
  }
- return {status,classify}
+ const localEnabled=()=>!!current().config.local&&wiredEndpoint(current().config.local)
+ return {status,localEnabled,readChecks:true,classify:(alias,text,{dispatch=false}={})=>advise(alias,text,{dispatch}),
+  analyze:(kind,alias,text,{image}={})=>kind&&localEnabled()?advise(alias,text,{kind,image}):Promise.resolve(null)}
 }
 
 export function mergeControl(runtime,latest){

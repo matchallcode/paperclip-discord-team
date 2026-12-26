@@ -400,3 +400,42 @@ arbitrary backlog or interrupted side effects.
 - For a joint review, mention Codex and Antigravity, optionally Grok, and send `审查 project-name PR #42` or `审查 PR #42` in a bound thread. The bridge pins both revisions, checks them again before announcing receipt, and never interprets receipt as merge approval. Each local reviewer uses the existing repository snapshot and batch reader. Reports disclose unavailable material. Grok receives only an approved, complete small patch. Other cloud roles have no implied repository grant.
 - A 20-minute provider poll now continues on the same issue. Use `状态` or `停止` in the thread. For a paused legacy timeout use `继续跟踪` to look up the original issue. Never recreate a missing receipt as a new task. An upstream cancellation may still require operator inspection.
 - Restart recovery waits for Discord REST reconciliation. A fresh READY triggers another scan. RESUMED uses Discord replay. If reconciliation stalls, check channel access before restarting workers. Deploy the rebuilt discord-client.js together with gap.mjs and the new runtime modules. Keep the existing database, project files and Keychain records.
+
+### Wired project assistance
+
+Use the existing coordinator configuration and the existing Discord thread.
+No new daemon, vector database, model files, inbound ports or recurring jobs
+are needed. The wired model must support llama.cpp chat completions, structured
+output for routing, and image_url data URIs for visual hints.
+
+* Send `协调 讨论后端解析测试` for automatic selection. Simple read-only
+  questions can use one local author. Explicit pairs and independent reviews
+  retain both. For coordinated development the selected chair plans with
+  both authors and the existing reviewer policy. Model output cannot add
+  permissions or expand the roster.
+* Send `协调 审查 PR 42` to preflight a pinned PR and request two independent
+  native reviews. The preview covers a complete bounded snapshot (up to
+  100 files and 33,000 UTF-16 units, up to three calls). Large snapshots
+  defer to the existing full batch reviews. Redacted and non-text content
+  is counted. A digest identifies the snapshot. No advisory vote is counted.
+* Failed checks on the pinned head can receive an explanation of filtered
+  evidence from the first 100 check runs and up to two job summaries.
+  A failed GitHub revision read can be retried once per stage. The existing
+  author, CI and suite budgets still govern repairs. Unknown publication
+  outcomes are never replayed by the adviser.
+* Attach a PNG, JPEG or WebP to a native owner request. Up to two distinct
+  images of at most 4 MiB each are verified and interpreted sequentially.
+  Native tools receive verified originals even on model failure. Do not send
+  screenshots containing credentials. Use `仅本机` to skip wired hints and
+  summaries. This does not change native client network settings.
+* `项目上下文` displays a rolling note for a verified owner. A completed
+  eligible turn updates one SQLite row per project binding, owner and thread
+  (600 UTF-16 units, last 256 scopes). This is best effort. Busy or offline
+  inference skips enrichment. Previous receipts and native history remain.
+  Disable wired calls via `python3 -B coordinator-setup.py disable-windows`.
+  This preserves existing data. After stopping the bridge, a private backup
+  of discord.sqlite can be used to restore notes before deleting them.
+
+Only eligible short routing requests can fall back to OpenAI. The coordinator
+does not forward images, history, code or failure evidence to that fallback.
+User-selected native clients and reviewers retain their own provider settings.

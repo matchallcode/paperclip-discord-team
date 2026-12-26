@@ -9,7 +9,7 @@ import {watchRemote} from './remote-stop.mjs'
 import {coordinatorFor,mergeControl} from './coordinator.mjs'
 import {holdMerge,localOnly,discussionOnly} from './task-policy.mjs'
 import {projectCards} from './project-card.mjs'
-import {locate,peerContext,withSharedContext} from './project-context.mjs'
+import {rememberProject,locate,peerContext,withSharedContext} from './project-context.mjs'
 import {agentApproval,policyFor,authorized,supervise,report} from './autonomy.mjs'
 import {updateCard} from './progress-card.mjs'
 import {prLookup,projectMention,contextualPR} from './pr-lookup.mjs'
@@ -85,7 +85,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
  runtime.coordinatorStatus??=advisor.status
  mergeControl(runtime,byThread)
  const isRunning=m=>db.prepare("select 1 from team_discussion where message=? and state='running'").get(m)
- const save=row=>db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
+ const save=row=>{
+  const result=db.prepare("update team_discussion set thread=?,payload=?,state=? where message=? and state='running'").run(row.thread,JSON.stringify(row.data),row.state,row.message)
+  if(result.changes&&row.state==='done')void rememberProject({db,advisor,row,config,id}).catch(()=>{})
+  return result
+ }
  function approvalSummary(d,t){
     let summary=safeBody(d.plan.proposal)
     if(d.repo?.multi&&d.plan.proposal.length>1200){
@@ -233,14 +237,22 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(d.routing && !d.routing.finished && !d.development && !d.repo){
    const {alias,pin}=d.target
    if(!nativeOwner(d,'codex',runtime.ownerFile)||bind(alias,runtime.projectFile)!==pin)throw Error('route_scope')
-   const advice=row.recovering?null:await advisor.classify(alias,d.routing.task).catch(()=>null)
+   const advice=row.recovering?null:await advisor.classify(alias,d.routing.task,{dispatch:d.routing.requireAdvice}).catch(()=>null)
    if(stopped())return
    if(!nativeOwner(d,'codex',runtime.ownerFile)||bind(alias,runtime.projectFile)!==pin)throw Error('route_changed')
    if(advice?.merge==='hold'||row.recovering)d.mergeHeld=true
    if(advice&&advice.intent!=='develop'||row.recovering||!advice&&d.routing.requireAdvice){
     d.parallelRead=true;d.build=false;d.gitTarget=false;delete d.autonomy
    }
-   d.routing={finished:true,source:advice?.source||'native',intent:advice?.intent||'unavailable'}
+   const selection=d.routing.requireAdvice&&['codex','antigravity'].includes(advice?.team)&&
+    d.roles.includes(advice.team)&&enabled(advice.team)
+   // The planner takes its chair from the first role. Keep both authors,
+   // fixed responsibilities, tests and the independent review quorum intact.
+   if(selection&&d.build&&!d.fixedRoles&&advice.intent==='develop'&&advice.team!==d.roles[0])
+    d.roles=[advice.team,...d.roles.filter(role=>role!==advice.team)]
+   const solo=selection&&d.parallelRead&&advice.intent==='discuss'&&
+    !/一起|并行|共同|分别|独立|两位|交叉|双人|多人|both|审查|复核|review/i.test(d.routing.task)
+   d.routing={finished:true,...(solo&&{solo:advice.team}),source:advice?.source||'native',intent:advice?.intent||'unavailable'}
    save(row)
   }
   const auto=d.autonomy?.enabled===true
@@ -372,7 +384,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    let ok=false
    try{
-    ok=await jointReview({...opts,ops,valid,enqueue,progress})
+    ok=await jointReview({...opts,advisor,ops,valid,enqueue,progress})
    }catch{
     if(!stopped())await notify('审查未完成 · 无法核实同一 PR 版本或项目授权。请重新指定 PR，已有报告不可作为当前版本的审批。')
    }finally{
@@ -495,8 +507,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    if(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile)))return fail('本人授权或项目已变更')
    const local=peer?.text?{...l,sharedContext:peer.text,...(peer.peerSession?{peerSession:peer.peerSession}:{})}:l
    let suffix=''
-   try{suffix=await attachmentPrompt(row.message,l,{root:runtime.attachmentRoot})}
+   try{suffix=await attachmentPrompt(row.message,l,{root:runtime.attachmentRoot,advisor:direct?advisor:null,valid:()=>!stopped()&&valid()&&nativeOwner(d,l.role,runtime.ownerFile),progress})}
    catch{return fail('本地附件校验失败，未执行。请重新上传。')}
+   if(stopped())return
    const input={op:'workspace',thread:t,models:d.models,local:suffix?{...local,prompt:local.prompt+suffix}:local,developer:l.role,
     ...(direct&&l.role==='codex'?{steerMessage:row.message}:{})}
    const result=await withSharedContext(input,async request=>{
@@ -614,9 +627,9 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
      const msgs=await discord.listChannelMessages(role,t,{limit:100})
      return msgs.find(x=>x.id===id&&x.author?.bot&&x.author.id===config.bots[role].botUserId)?.content||''
     }
-    const run=ciFailure=>modules({d,ops,post,ask,receipt,session,message:row.message,save:()=>save(row),
+    const run=ciFailure=>modules({d,advisor,ops,post,ask,receipt,session,message:row.message,save:()=>save(row),
       stopped:auto?()=>!valid():stopped,notify,permission,resume:!!ciFailure||!!g.repairCI||resume,ciFailure})
-    const r=auto?await supervise({d,message:row.message,run,check:runtime.checkCI,save:()=>save(row),valid,card:refresh,notify}):await run()
+    const r=auto?await supervise({d,advisor,message:row.message,run,check:runtime.checkCI,save:()=>save(row),valid,card:refresh,notify}):await run()
     if(stopped())return
     if(!r){
      if(auto){await refresh('暂停 · 请核对证据');await report(d,row.message,notify)}
@@ -934,13 +947,13 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   if(current&&text==='项目上下文'){
    const home=locate(db,scope,current)
    if(home?.thread===m.channelId&&e.receivedByBot==='paperclip'&&db.prepare('insert or ignore into team_control values(?,?,?,?)').run(m.id,'context:'+m.author.id,'view',Date.now()).changes)
-    await send('paperclip',m.channelId,safeBody('**项目上下文 · '+current.alias+'**\n'+home.context))
+    await send('paperclip',m.channelId,safeBody('**项目上下文 · '+current.alias+'**\n'+home.context+(home.memory&&nativeOwner(scope,'codex',runtime.ownerFile)&&bind(current.alias,runtime.projectFile)===current.pin?'\n'+home.memory:'')))
    return noop
   }
   if(current&&/^继续开发[ ：:]+./.test(text))text='本机团队 '+current.alias+' '+text.replace(/^继续开发[ ：:]+/,'')
   if(text==='项目上下文')return noop
   let joint
-  if(roles.length>1&&(root||current)&&!coordinate&&!again&&!steer&&!fixedRoles&&!m.editedTimestamp&&!m.edited_timestamp){
+  if(roles.length>1&&(root||current)&&!again&&!steer&&!fixedRoles&&!m.editedTimestamp&&!m.edited_timestamp){
    let aliases=[]
    try{aliases=Object.keys(projects(runtime.projectFile))}catch{}
    joint=reviewRef(text,aliases,current?.alias)
@@ -950,7 +963,7 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
   }
   let duo=!joint&&!m.editedTimestamp&&!m.edited_timestamp&&!again&&!steer&&parallelRequest({text,roles,current,scope,root,projectFile:runtime.projectFile,ownerFile:runtime.ownerFile})
-  if(coordinate&&!duo)return noop
+  if(coordinate&&!duo&&!joint)return noop
   const explicitTeam=/^本机团队\s+(\S+)\s+([\s\S]+)$/u.exec(text)
   if(explicitTeam&&discussionOnly(explicitTeam[2])){
    if(!nativeOwner(scope,'codex',runtime.ownerFile)||fixedRoles||again||steer||m.editedTimestamp||m.edited_timestamp||

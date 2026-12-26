@@ -359,3 +359,16 @@ test('a new READY recovers a thread created after boot without rescheduling live
  assert.equal(h.row(h.thread).state,'stopped')
  assert.equal(resumes,1)
 })
+
+test('fresh READY can recover a numbered owner PR read but never automatic development',async t=>{
+ const h=project(t)
+ h.runtime.coordinator.handleInboundMessage=async ({message})=>{
+  h.routed.push(message.id)
+  h.db.prepare('update team_discussion set message=? where thread=?').run(message.id,h.thread)
+ }
+ h.add('协调 开发一个功能')
+ assert.equal(await h.scan(),0)
+ const id=h.add('协调：审查 PR 10')
+ assert.equal(await h.scan(),1)
+ assert.deepEqual(h.routed,[id.id])
+})

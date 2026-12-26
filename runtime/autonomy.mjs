@@ -1,3 +1,4 @@
+import {diagnoseFailure} from './recovery-advice.mjs'
 import {holdMerge} from './task-policy.mjs'
 import {projects} from './workspace.mjs'
 import {checkCI} from './ci-watch.mjs'
@@ -29,7 +30,7 @@ export async function report(d,message,notify){
  if(page)pages.push(page)
  for(const [i,p] of pages.entries())await notify('**交付报告 '+(i+1)+'/'+pages.length+'**\n'+p)
 }
-export async function supervise({d,message,run,save,valid,card,notify,check=checkCI,sleep=ms=>new Promise(r=>setTimeout(r,ms))}){
+export async function supervise({advisor,d,message,run,save,valid,card,notify,check=checkCI,sleep=ms=>new Promise(r=>setTimeout(r,ms))}){
  const g=d.development
  let result=g.result
  for(;;){
@@ -54,6 +55,11 @@ export async function supervise({d,message,run,save,valid,card,notify,check=chec
    await report(d,message,notify)
    await card(d.autonomy?.agentMerge?'已交付 · 复核合并条件':'已交付 · 等待本人合并')
    return valid()?result:undefined
+  }
+  if(['failed','blocked'].includes(status.status)||status.summary?.startsWith('已请求重跑失败任务')){
+   const action=status.status==='pending'?'等待 GitHub 既有重跑回执':status.status==='failed'&&(g.ciRepairs||0)<2?'在原预算内返修并重新互审、测试':'暂停，核对原提交与 CI'
+   await diagnoseFailure({d,advisor,save,stopped:()=>!valid(),notify},'ci:'+status.status+':'+result.head.slice(0,12),status.summary,action)
+   if(!valid())return
   }
   if(status.status==='failed'&&(g.ciRepairs||0)<2){
    g.ciRepairs=(g.ciRepairs||0)+1
