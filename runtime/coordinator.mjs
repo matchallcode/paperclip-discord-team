@@ -1,3 +1,4 @@
+import {withWired} from './wired-queue.mjs'
 import {skipWired} from './task-policy.mjs'
 import {lstatSync} from 'node:fs'
 import {request as httpRequest} from 'node:http'
@@ -28,7 +29,7 @@ export function wiredFetch(url,opts){
 }
 
 // Private per-installation settings. Read on demand so key changes need no service restart.
-export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta.url),load=secret,fetchImpl=wiredFetch,now=Date.now}={}){
+export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta.url),load=secret,fetchImpl=wiredFetch,now=Date.now,schedule=withWired}={}){
  let cached
  function current(){
   let config,version='off'
@@ -67,7 +68,7 @@ export function coordinatorFor(db,{file=new URL('./coordinator.json',import.meta
     config.cloud={enabled:true,model:cloud.model,monthlyLimit:cloud.monthlyLimit,timeoutMs:cloud.timeoutMs,
      getKey:()=>load('openai')}
    }
-   entry.provider=createProvider({db,config,fetchImpl,now,isCurrent:()=>current()===entry})
+   entry.provider=createProvider({db,config,fetchImpl,now,schedule,isCurrent:()=>current()===entry})
   }
   const result=kind?await entry.provider.analyze(kind,text,{image}):await entry.provider.classify(text,{allowCloud,dispatch})
   return current()===entry?result:null

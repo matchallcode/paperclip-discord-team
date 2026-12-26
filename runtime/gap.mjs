@@ -76,6 +76,16 @@ export async function recoverParent(runtime,afterMs,readyMs,closed=()=>false,rou
 // messages as component clicks or invent a new authenticated event source.
 const snowflake=value=>typeof value==='string'&&/^\d{17,20}$/.test(value)
 const threadStop=/^(?:!?stop|停止|叫停|停止讨论|停止本串)[！!。]?$/i
+// A structured Qwen stop is the same owner control as a plain thread stop.
+// Keep Paperclip as the real REST receiver, even if the model bot is offline.
+function ownerStop(raw,config){
+  if(!raw.mentions.length)return threadStop.test(raw.content.trim())?raw:null
+  const bot=config.bots.qwen
+  if(!bot||bot.enabled===false||raw.mentions.length!==1||raw.mentions[0]?.id!==bot.botUserId)return
+  const {roles,text}=parse(raw,config.bots)
+  if(roles.length===1&&roles[0]==='qwen'&&threadStop.test(text))return {...raw,mentions:[],content:text}
+}
+
 function recoverable(row,d,now){
   if(row.state==='running')return true
   if(row.state==='done')return d.adaptive?.status==='paused'&&now-row.at<86400000||!!(d.local?.pin||d.target?.pin)
@@ -126,6 +136,12 @@ function projectRequest(raw,config,d,start,end){
   if(!raw.mentions.length&&!raw.attachments.length&&alias&&raw.type===0&&
      /^协调[ ：:]+(?:一起)?审查\s*PR\s*#?[1-9]\d*$/iu.test(text)&&
      contextualPR(text.replace(/^协调[ ：:]+(?:一起)?/u,''),alias))return {message,queue:false}
+  if(roles[0]==='qwen'){
+    if(roles.length!==1||raw.mentions.length!==1||raw.attachments.length||queue||fixedRoles||raw.type!==0||!alias)return
+    const ref=prLookup(text,[alias])??contextualPR(text,alias)
+    if(ref?.alias===alias&&Number.isSafeInteger(ref.number))return {message,queue:false,qwen:true}
+    return
+  }
   if(roles[0]==='grok'&&(queue||raw.attachments.length||!alias||
      !(prLookup(text,[alias])??contextualPR(text,alias))))return
   if(fixedRoles||roles.length!==raw.mentions.length||roles.length>1||
@@ -197,8 +213,10 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
          BigInt(raw.id)<=BigInt(row.message))continue
       if(project)ownerPage.push(raw)
       if(!latest||BigInt(raw.id)>BigInt(latest.id))latest=raw
-      if(plainStop(raw,stopAfter,readyMs)&&raw.mentions.length===0&&threadStop.test(raw.content.trim())&&
-         (!stop||BigInt(raw.id)>BigInt(stop.id)))stop=raw
+      if(plainStop(raw,stopAfter,readyMs)&&(!stop||BigInt(raw.id)>BigInt(stop.id))){
+        const control=ownerStop(raw,config)
+        if(control)stop=control
+      }
     }
     // Only an explicit queue suffix may accompany a fresh owner request.
     // A later edit, unsupported message or stop suppresses any older request.
@@ -214,13 +232,28 @@ export async function recoverThreads(runtime,afterMs,readyMs,closed=()=>false,ro
       if(pending.length){
         const queued=db.prepare('select 1 from team_steer where message=?')
         let expected=row.message
-        for(const {message} of pending){
+        for(const {message,qwen} of pending){
+          // Single-Qwen turns belong to its dedicated receiver. Authenticate the
+          // same message through that bot and recheck the ledger after the GET.
+          if(qwen){
+            if(pending.length!==1||closed()||seen.get(message.id,message.id))break
+            let raw
+            try{raw=await discord.request('qwen',RequestMethod.Get,Routes.channelMessage(t,message.id))}
+            catch(e){
+              if(![403,404].includes(e?.status))failures++
+              break
+            }
+            if(raw?.id!==message.id||raw.channel_id!==t||raw.guild_id!=null&&raw.guild_id!==guildId||
+               raw.author?.id!==d.initiator||raw.author.bot||raw.author.system||raw.webhook_id||
+               raw.content!==message.content||!projectRequest(raw,config,d,start,readyMs)?.qwen)break
+          }
           const live=current.get(t)
           if(closed()||live?.message!==expected||!projectHome(runtime,t,d)||
              expected===row.message&&(live.state!==row.state||live.payload!==row.payload)||
              !['running','done'].includes(live.state)||Date.parse(message.timestamp)<=Date.now()-300000||
              seen.get(message.id,message.id)||queued.get(message.id))break
-          await coordinator.handleInboundMessage({receivedByBot:role,receiverHasMessageContentIntent:true,message})
+          await coordinator.handleInboundMessage({receivedByBot:qwen?'qwen':role,
+            receiverHasMessageContentIntent:qwen?!!config.bots.qwen.hasMessageContentIntent:true,message})
           if(current.get(t)?.message===message.id)expected=message.id
           else if(!queued.get(message.id))break
           count++

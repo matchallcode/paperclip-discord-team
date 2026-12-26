@@ -4,7 +4,7 @@ from hashlib import sha256
 from execute import check
 
 
-def analyze(snap,ask,progress,workers=1,*,scratch=None):
+def analyze(snap,ask,progress,workers=1,*,scratch=None,summary_budget=65535):
     total=len(snap.parts)
     check(total>0,'github_empty')
     # Only the root synthesis (or a single batch) needs a resumable thread.
@@ -36,8 +36,9 @@ def analyze(snap,ask,progress,workers=1,*,scratch=None):
         groups=[]
         for note in notes:
             check(len(note)<=32000,'github_summary_size')
-            if not groups or len(groups[-1])+len(note)>65535:groups.append(note)
+            if not groups or len(groups[-1])+len(note)>summary_budget:groups.append(note)
             else:groups[-1]+='\n'+note
+        check(len(groups)<len(notes),'github_summary_size')
         notes=[]
         merge=ask if len(groups)==1 else intermediate
         for group in groups:

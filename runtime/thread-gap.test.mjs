@@ -372,3 +372,60 @@ test('fresh READY can recover a numbered owner PR read but never automatic devel
  assert.equal(await h.scan(),1)
  assert.deepEqual(h.routed,[id.id])
 })
+
+test('a structured Qwen stop wins before startup resumes ready tools, even if its model is offline',async t=>{
+ const h=project(t)
+ h.bots.qwen={role:'qwen',enabled:true,botUserId:h.id()}
+ h.db.prepare("update team_discussion set state='running',payload=json_set(payload,'$.qwen.checkpoint.phase','ready')").run()
+ for(const extra of [{author:{id:h.other}},{edited_timestamp:'changed'},{mentions:[]},{webhook_id:h.id()},{author:{id:h.owner,bot:true}}]){
+  h.mention('停止',extra,'qwen')
+  assert.equal(await h.scan(),0)
+ }
+ const stop=h.mention('停止',{},'qwen')
+ h.mention('修复脚本',{},'qwen')
+ const calls=[]
+ h.runtime.resumeTeam=()=>calls.push(h.row(h.thread).state)
+ const gap=startupGap(h.runtime,h.now-5000)
+ const session={waitForReady:async()=>({ok:true})}
+ try{await gap.start({getSession:()=>session,getManagementHealth:()=>({status:'online'})})}
+ finally{gap.stop()}
+ assert.deepEqual(calls,['stopped'])
+ assert.deepEqual(h.routed,[stop.id])
+ assert.equal(await h.scan(),0)
+ assert.equal(h.executions.length,0)
+})
+
+test('Qwen gap authenticates a numbered PR through its own receiver and never replays writes',async t=>{
+ const h=project(t)
+ h.bots.qwen={role:'qwen',enabled:true,botUserId:h.id()}
+ const request=h.runtime.discord.request
+ const botReads=[]
+ let edited=false
+ h.runtime.discord.request=async(role,method,path,...args)=>{
+  if(role!=='qwen')return request(role,method,path,...args)
+  const raw=h.page[0]
+  assert.equal(method,'GET')
+  assert.equal(path,'/channels/'+h.thread+'/messages/'+raw.id)
+  botReads.push(raw.id)
+  return edited?{...raw,edited_timestamp:'edited'}:raw
+ }
+ h.runtime.coordinator.handleInboundMessage=async({receivedByBot,message})=>{
+  assert.equal(receivedByBot,'qwen')
+  h.routed.push(message.id)
+  h.db.prepare('update team_discussion set message=? where thread=?').run(message.id,h.thread)
+ }
+ for(const text of ['修复脚本','运行测试','审查最新 PR','审查 PR #610 并修改代码','恢复','排队 审查 PR 610']){
+  h.mention(text,{},'qwen')
+  assert.equal(await h.scan(),0)
+ }
+ assert.deepEqual(botReads,[])
+ edited=true
+ const stale=h.mention('审查 PR #610',{},'qwen')
+ assert.equal(await h.scan(),0)
+ edited=false
+ const read=h.mention('审查 PR #611',{},'qwen')
+ assert.equal(await h.scan(),1)
+ assert.equal(await h.scan(),0)
+ assert.deepEqual(botReads,[stale.id,read.id])
+ assert.deepEqual(h.routed,[read.id])
+})

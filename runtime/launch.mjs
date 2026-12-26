@@ -12,16 +12,18 @@ async function decide(permission,request,lifetime){
   return value===true&&!signal.aborted
  }catch{return false}
 }
-export async function launch(input,{post,stopped,permission,desktop,question}) {
+export async function launch(input,{post,stopped,permission,desktop,question,reviewBatch}) {
  const local=input.op==='workspace'
+ const piReview=input.op==='review-local'&&input.multi===true&&input.role==='qwen'&&input.developer==='qwen'
+ if(piReview&&typeof reviewBatch!=='function')throw Error('missing_reviewer')
  // Multi-project jobs use the one-shot JSON protocol, but like native turns
  // they can start test runners and Git children that outlive the supervisor.
  const managed=local||input.multi===true
  const path=fileURLToPath(new URL(local?'./workspace.py':input.op?'./repoexec.py':'./execute.py',import.meta.url))
  if(stopped())throw Error('stopped')
  // The owner client enforces idle + total limits. Leave room for handoff.
- const timeout=input.op==='review-local'?6*3600000:local&&input.local?.ownerTools===true?6*3600000+180000:input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):local&&input.local?.githubReview?6*3600000:input.models?2700000:1500000
- const child=spawn('/opt/homebrew/bin/python3',['-B',path],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:managed?0:timeout})
+ const timeout=['review-local','qwen-finish'].includes(input.op)?6*3600000:local&&input.local?.ownerTools===true?6*3600000+180000:input.multi&&input.op==='suite'?Math.min(6*3600000,60000+1800000*((input.commands?.length||1)+(input.native?.length||0)+1)):local&&input.local?.githubReview?6*3600000:input.models?2700000:1500000
+ const child=spawn('/opt/homebrew/bin/python3',['-B',path,...(piReview?['--review-stream']:[])],{detached:true,env:{PATH:'/opt/homebrew/opt/node@24/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin',HOME:process.env.HOME,PDT_CODEX_BIN:process.env.PDT_CODEX_BIN,PDT_AGY_BIN:process.env.PDT_AGY_BIN,LANG:'en_US.UTF-8'},stdio:['pipe','pipe','ignore'],timeout:managed?0:timeout})
  const lifetime=new AbortController()
  const exit=new Promise(resolve=>{child.on('error',()=>resolve(-1));child.on('close',resolve)})
  child.stdin.on('error',()=>{})
@@ -37,12 +39,23 @@ export async function launch(input,{post,stopped,permission,desktop,question}) {
  const seen=new Set()
  try{
   const lines=createInterface({input:child.stdout})
-  if(local)child.stdin.write(JSON.stringify(input)+'\n')
+  if(local||piReview)child.stdin.write(JSON.stringify(input)+'\n')
   else child.stdin.end(JSON.stringify(input))
   for await(const line of lines){
    if(stopped()||result||line.length>(local||input.op==='review-local'?1048576:64000))throw Error('bad_stream')
    const event=JSON.parse(line)
    if(typeof event.ok==='boolean'){result=event;continue}
+   if(piReview&&event.review){
+    const {id,prompt}=event.review
+    if(event.role!=='qwen'||typeof id!=='string'||!/^[a-f0-9]{32}$/.test(id)||seen.has(id)||
+       typeof prompt!=='string'||!prompt.trim()||prompt.length>48000)throw Error('bad_batch')
+    seen.add(id)
+    const answer=await reviewBatch(prompt,lifetime.signal)
+    if(stopped()||lifetime.signal.aborted||!child.stdin.writable||typeof answer!=='string'||
+       !answer.trim()||answer.length>16000)throw Error('incomplete')
+    child.stdin.write(JSON.stringify({id,answer})+'\n')
+    continue
+   }
    if(local&&event.desktop){
     const {sid,marker}=event.desktop
     if(input.local.ownerTools!==true||input.local.role!=='antigravity'||event.role!==input.local.role||

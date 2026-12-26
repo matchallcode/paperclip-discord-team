@@ -116,12 +116,13 @@ function credentials(settings,now,pause){
  }
 }
 
-export function createProvider({db,config={},fetchImpl=fetch,now=Date.now,isCurrent=()=>true}={}){
+export function createProvider({db,config={},fetchImpl=fetch,now=Date.now,isCurrent=()=>true,schedule=(_priority,fn)=>fn()}={}){
  const local=config?.local,cloud=config?.cloud,base=localURL(local)
  const enabled=cloud?.enabled===true&&(validKey(cloud.apiKey)||typeof cloud.getKey==='function')&&validModel(cloud.model)&&
   Number.isSafeInteger(cloud.monthlyLimit)&&cloud.monthlyLimit>0&&!!db
  const pause=Number.isSafeInteger(config?.cooldownMs)&&config.cooldownMs>0?config.cooldownMs:60000
- let analyzing=false,retry=0,busy=false,cloudRetry=0
+ const analyzing=new Set()
+ let retry=0,busy=false,cloudRetry=0
  const wired=credentials(local,now,pause),backup=credentials(cloud,now,pause)
  let state=base?'本地待命':local?'本地配置无效':'本地未配置'
  async function ready(){
@@ -137,51 +138,74 @@ export function createProvider({db,config={},fetchImpl=fetch,now=Date.now,isCurr
   return auth
  }
 
- // Keep large inputs off the paid fallback. Never retain a queue of screenshots.
+ // Wait before starting inference timeouts. Queue contention must never be
+ // mistaken for a Windows outage or trigger an extra paid request.
+ async function scheduled(priority,fn){
+  let started=false
+  try{
+   return await schedule(priority,async()=>{
+    if(!isCurrent()||now()<retry)return null
+    started=true
+    return fn()
+   },AbortSignal.timeout(90000))
+  }catch(e){
+   if(started)throw e
+   return null
+  }
+ }
+
+ // Admit at most one request per kind, in particular one screenshot.
  async function analyze(kind,text,{image}={}){
-  if(!base||analyzing||busy||now()<retry||!Object.hasOwn(guidance,kind)||
+  if(!base||analyzing.has(kind)||now()<retry||!Object.hasOwn(guidance,kind)||
      typeof text!=='string'||!text.trim()||text.length>12000||unsafe(text)||redactText(text).redacted)return null
   if(kind==='vision'?(typeof image!=='string'||image.length>5592500||!/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(image)):image!==undefined)return null
-  analyzing=true
-  try{
-   const auth=await ready()
-   if(!auth){state='本地钥匙串不可用';return null}
-   if(!isCurrent())return null
-   const answer=await request(fetchImpl,base,{...auth,timeoutMs:30000},text,{kind,image})
-   if(!isCurrent())return null
-   state='本地推理'
-   return answer
-  }catch(err){
-   wired.rejected(err)
-   const reason=['network','timeout','credential_rejected','invalid','incomplete','large_response'].includes(err.message)?
-    err.message:['EHOSTUNREACH','EACCES','ECONNREFUSED','EPERM','ENETUNREACH','ECONNRESET'].includes(err.code)?err.code:'unknown'
-   state='本地分析未完成 · '+reason
-   if(['network','timeout','credential_rejected'].includes(reason))retry=now()+pause
-   return null
-  }finally{analyzing=false}
+  analyzing.add(kind)
+  try{return await scheduled(({vision:1,recovery:1,preflight:2,memory:3})[kind],async()=>{
+   try{
+    const auth=await ready()
+    if(!auth){state='本地钥匙串不可用';return null}
+    if(!isCurrent())return null
+    const answer=await request(fetchImpl,base,{...auth,timeoutMs:30000},text,{kind,image})
+    if(!isCurrent())return null
+    state='本地推理'
+    return answer
+   }catch(err){
+    wired.rejected(err)
+    const reason=['network','timeout','credential_rejected','invalid','incomplete','large_response'].includes(err.message)?
+     err.message:['EHOSTUNREACH','EACCES','ECONNREFUSED','EPERM','ENETUNREACH','ECONNRESET'].includes(err.code)?err.code:'unknown'
+    state='本地分析未完成 · '+reason
+    if(['network','timeout','credential_rejected'].includes(reason))retry=now()+pause
+    return null
+   }
+  })}finally{analyzing.delete(kind)}
  }
  async function classify(raw,{allowCloud=false,dispatch=false}={}){
-  if(typeof raw!=='string'||!raw.trim()||raw.length>2000||busy||analyzing)return null
+  if(typeof raw!=='string'||!raw.trim()||raw.length>2000||busy)return null
   const clean=redactText(raw.trim())
   if(clean.redacted||unsafe(raw))return null
   busy=true
   try{
    let warning=''
    if(base&&now()>=retry){
-    try{
-     const auth=await ready()
-     if(!isCurrent())return null
-     if(auth){
-      const answer=await request(fetchImpl,base,auth,clean.text,{dispatch})
-      state='本地推理'
-      return answer
+    const result=await scheduled(4,async()=>{
+     try{
+      const auth=await ready()
+      if(!isCurrent())return null
+      if(auth){
+       const answer=await request(fetchImpl,base,auth,clean.text,{dispatch})
+       state='本地推理'
+       return answer
+      }
+      state=warning='本地钥匙串不可用'
+     }catch(err){
+      wired.rejected(err)
+      retry=now()+pause
+      state='本地暂不可用'
      }
-     state=warning='本地钥匙串不可用'
-    }catch(err){
-     wired.rejected(err)
-     retry=now()+pause
-     state='本地暂不可用'
-    }
+     // Only an actual local failure allows the existing backup policy.
+     return undefined
+    })
+    if(result!==undefined)return result
    }
    if(!enabled||allowCloud!==true||now()<cloudRetry||raw.length>600||
       /[\r\n`@]|https?:\/\/|\/Users\/|[a-z]:\\|<#[0-9]+>/i.test(raw))return null

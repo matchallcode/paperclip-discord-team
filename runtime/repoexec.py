@@ -202,7 +202,7 @@ def publish(state,required,workflow):
 if __name__=='__main__':
     os.umask(0o077)
     try:
-        request=json.load(sys.stdin)
+        request=json.loads(sys.stdin.readline()) if sys.argv[1:] == ['--review-stream'] else json.load(sys.stdin)
         if request.get('multi'):
             from workspace import watch_parent
             watch_parent()
