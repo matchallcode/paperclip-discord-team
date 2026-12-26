@@ -161,3 +161,16 @@ class TestProjectProfiles(TestCase):
             ['python3','-B','-m','unittest','discover','-s','coursework/tests']])
         with patch('full_suite.flutter_sdk',return_value=self.repo),patch('project_profiles.shutil.which',return_value=None):
             self.assertIn('套接字',profiles._missing_tools([['flutter','test']])[0])
+
+    def test_flutter_plan_needs_two_approvals_and_no_inferred_arbitrary_native(self):
+        from execute import Stop
+        self.commit({'pubspec.yaml':'sdk: flutter','test/widget_test.dart':'void main() {}'})
+        proposal=profiles.discover(self.repo)
+        self.assertEqual(proposal['native'],[['flutter','test','--no-pub']])
+        self.assertEqual(proposal['commands'],[['flutter','pub','get','--offline'],['flutter','analyze','--no-pub']])
+        self.assertEqual(multiproject.config('demo',self.repo)['native'],proposal['native'])
+        for bad in (dict(native=[['flutter','test']]),dict(native=[['flutter','test','--no-pub'],['node','test']]),
+                    dict(stack='Node'),dict(commands=[['flutter','pub','get']])):
+            with patch('project_profiles.discover',return_value=dict(proposal,**bad)):
+                with self.assertRaisesRegex(Stop,'missing_suite'):
+                    multiproject.config('demo',self.repo)

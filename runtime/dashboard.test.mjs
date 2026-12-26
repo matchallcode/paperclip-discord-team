@@ -80,6 +80,7 @@ test('handoff uses the correct Mac directory without disclosing the session ID',
  const body=show('会话接手')
  assert.ok(body.includes(message))
  assert.match(body,/codex-desktop.command/)
+ assert.match(body,/antigravity-hub.command/)
  assert.match(body,/antigravity-resume.command/)
  assert.ok(!body.includes(sid))
  assert.doesNotMatch(show('会话接手',{thread:parent}),/\.command/)

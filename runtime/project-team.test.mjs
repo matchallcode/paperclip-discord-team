@@ -14,7 +14,7 @@ const task='本机团队 demo Codex[src/a.ts, tests/a.test.ts] Antigravity[runti
 const digest='c'.repeat(64),head='b'.repeat(40)
 const hashes=Object.fromEntries(Object.values(paths).flat().map(file=>[file,'f'.repeat(64)]))
 
-function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain,suite,wait}={}){
+function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain,suite,wait,refresh}={}){
  const dir=realpathSync(mkdtempSync(join(tmpdir(),'team-fixture-')))
  const projectFile=join(dir,'projects.json')
  const register=name=>{
@@ -41,7 +41,9 @@ function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain
    answer=role+' 检查空输入'
   }else if(prompt.includes('独立判断')){
    decisions.push({role,prompt,proof})
-   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':'PASS')
+   const expected=prompt.match(/一行 PASS ([a-f0-9]{12}) /)?.[1]
+   const pass=expected?'PASS '+expected+' 已确认空输入验证':'PASS'
+   answer=verdict??(role===explain&&decisions.filter(x=>x.role===role).length===1?'PASS。附注':role===reject?'FIX 缺少异常验证':pass)
   }
   return {answer,confirmed:choice}
  }
@@ -55,7 +57,8 @@ function fixture(t,{github=true,native=false,repair=false,verdict,reject,explain
    case 'suite':
     if(repair&&q.candidate===digest)return {ok:false,digest,repairable:true,error:'suite_1_failed'}
     if(wait)await wait
-    return {ok:true,digest:q.candidate,suites:native?2:1,...suite}
+    return {ok:true,digest:q.candidate,suites:native?2:1,evidence:{digest:q.candidate,mode:'metadata',byRole},...suite}
+   case 'evidence':return {ok:true,digest:q.candidate,suites:native?2:1,evidence,...refresh}
    case 'deliver':return {ok:true,head,branch:'team/'+q.session,...(github?{url:'https://github.com/owner/demo/pull/9',number:9,tests:native?2:1,hashes,digest:q.candidate}:{})}
    case 'integrate':return {ok:true,mergeSha:'d'.repeat(40)}
    default:assert.fail(q.op)
@@ -235,7 +238,10 @@ test('scoped public review binds read receipt and role-specific reasons to the c
 for(const [title,options] of [
  ['private target',{github:false}],
  ['wrong evidence digest',{suite:{evidence:{...evidence,digest:'0'.repeat(64)}}}],
- ['bare approval',{}],
+ ['bare approval',{verdict:'PASS'}],
+ ['missing evidence',{suite:{evidence:null},verdict:'PASS'}],
+ ['negative reason',{verdict:'PASS '+digest.slice(0,12)+' 证据不足，请不要合并'}],
+ ['excessive reason',{verdict:'PASS '+digest.slice(0,12)+' 核对'.repeat(60)}],
  ['mixed veto',{verdict:'PASS '+digest.slice(0,12)+' FIX 请检查边界'}]
 ])test('review blocks '+title,async t=>{
  const f=fixture(t,{suite:{evidence},...options})
@@ -243,4 +249,33 @@ for(const [title,options] of [
  await f.click(m,0)
  assert.equal(f.sequence().at(-1),'suite')
  if(options.github===false||options.suite)assert.equal(f.decisions.length,0)
+})
+
+for(const revoked of [true,false])test('public diff retry refreshes scope and preserves existing votes, revoked='+revoked,async t=>{
+ const fresh='freshly verified diff'
+ const f=fixture(t,{suite:{evidence},native:true,explain:'claw',
+   refresh:revoked?{ok:false,error:'visibility_changed'}:{evidence:{...evidence,byRole:{...byRole,claw:fresh}}}})
+ const m=await f.send()
+ await f.click(m,0)
+ await f.click(m,1)
+ assert.equal(f.row(m).state,'attention')
+ const d=f.data(m)
+ assert.equal(d.moduleReview.suite.evidence.byRole.claw,undefined)
+ // A checkpoint from the previous bridge persisted the entire packet.
+ d.moduleReview.suite.evidence=evidence
+ f.db.prepare('update team_discussion set payload=? where message=?').run(JSON.stringify(d),m)
+ await f.send('重试发布',m)
+ assert.equal(f.operations[3].op,'evidence')
+ assert.equal(f.operations[3].nativeApproved,undefined)
+ assert.equal(f.operations.filter(q=>q.op==='suite').length,1)
+ assert.equal(f.data(m).moduleReview.suite.evidence.byRole.claw,undefined)
+ assert.deepEqual(f.data(m).moduleReview.findings.dot2,d.moduleReview.findings.dot2)
+ if(revoked){
+  assert.equal(f.decisions.length,4)
+  assert.equal(f.sequence().at(-1),'evidence')
+ }else{
+  assert.equal(f.decisions.length,5)
+  assert.equal(f.decisions.at(-1).proof,fresh)
+  assert.equal(f.sequence().at(-1),'deliver')
+ }
 })

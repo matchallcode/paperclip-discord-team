@@ -121,3 +121,25 @@ fs.writeFileSync('input','test')
         self.assertEqual(result.exception.diagnostic,'suite_1_failed exit 1: AssertionError; case.py:1')
         case.write_text("assert 1+1==2")
         self.assertTrue(suite.verify(self.source,[['python3','-B','case.py']])['ok'])
+
+    @patch('full_suite._run',return_value={})
+    @patch('full_suite._environment',side_effect=lambda root,*a,**kw: {'FLUTTER_ROOT':str(root/'flutter')})
+    def test_flutter_replays_offline_in_clean_copy_and_uses_fresh_native_sdk(self,env,run):
+        result=suite.verify(self.source,[suite.FLUTTER_INSTALL,suite.FLUTTER_ANALYZE],native=[suite.FLUTTER_TEST])
+        self.assertEqual(result,dict(ok=True,suites=3))
+        steps=run.call_args_list
+        self.assertEqual([a.args[1] for a in steps],
+                         [suite.FLUTTER_INSTALL,suite.FLUTTER_ANALYZE,suite.FLUTTER_INSTALL,suite.FLUTTER_TEST])
+        self.assertEqual([a.kwargs.get('sealed',True) for a in steps],[True,True,True,False])
+        self.assertNotEqual(steps[1].args[0],steps[2].args[0])
+        self.assertEqual(steps[2].args[0],steps[3].args[0])
+        self.assertNotEqual(steps[2].args[2],steps[3].args[2])
+        self.assertEqual(suite._counts(b'00:01 +8: All tests passed!'),{'flutter_pass':8})
+
+    @patch('full_suite._run',side_effect=[{},{},suite.SuiteFailure('offline_failed')])
+    @patch('full_suite._environment',return_value={'FLUTTER_ROOT':'temporary'})
+    def test_flutter_failure_on_replay_never_launches_native(self,env,run):
+        with self.assertRaisesRegex(Stop,'offline_failed'):
+            suite.verify(self.source,[suite.FLUTTER_INSTALL,suite.FLUTTER_ANALYZE],native=[suite.FLUTTER_TEST])
+        self.assertEqual(run.call_count,3)
+        self.assertTrue(all(step.kwargs.get('sealed',True) for step in run.call_args_list))

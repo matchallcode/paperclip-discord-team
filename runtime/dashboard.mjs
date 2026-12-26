@@ -47,6 +47,7 @@ function progress(d){
   const fix=reviewers.filter(t=>r.decisions?.[t]==='FIX')
   if(reviewers.length)lines.push('标准 '+reviewers.filter(t=>r.criteria?.[t]).length+'/'+reviewers.length+
     ' · 独立通过 '+pass.length+'/'+reviewers.length)
+  if(r.findings?.claw?.readDiff&&r.findings.claw.digest===r.candidate?.digest)lines.push('OpenClaw 已校验候选差异读取回执')
   if(fix.length)lines.push('需修订 · '+fix.map(t=>names[t]).join('、'))
   else if(d.development?.status==='resumable')lines.push('核对暂停原因后可发「重试发布」')
  }
@@ -96,7 +97,7 @@ function handoff(row,d){
  if(!roles.length||!snowflake(key))return ['暂无原生会话交接记录']
  const lines=['在 Mac 交接目录查找 `'+key+'`']
  if(roles.includes('codex'))lines.push('Codex · codex-desktop.command 打开会话')
- if(roles.includes('antigravity'))lines.push('Antigravity · antigravity-resume.command 续接 CLI，桌面端仅交接摘要')
+ if(roles.includes('antigravity'))lines.push('Antigravity · 原会话图形接手用 antigravity-hub.command，终端用 antigravity-resume.command。单人桌面原会话可用 antigravity-bind.command 绑定。')
  if(!d.local)lines.push('团队会话独立于原项目，客户端改动不会自动并入候选。')
  return lines
 }

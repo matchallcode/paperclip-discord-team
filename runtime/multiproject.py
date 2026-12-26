@@ -27,7 +27,9 @@ def config(alias,cwd=None):
     if p is None:
         from project_profiles import discover
         p=discover(cwd)
-        check(p.get('commands') and not p.get('repo') and not p.get('native'),'missing_suite')
+        from full_suite import flutter_plan
+        check(p.get('commands') and not p.get('repo') and (not p.get('native') or (
+              p.get('stack')=='Flutter' and flutter_plan(p['commands'],p['native']))),'missing_suite')
     commands,native=p['commands'],p.get('native',[])
     check(isinstance(commands,list) and commands and isinstance(native,list),'missing_suite')
     for cmd in commands+native:
@@ -162,9 +164,13 @@ def project(q,root):
         return dict(ok=True,digest=digest,hashes=state['hashes'],reviews=state['reviews'],
                     sessions=state.get('sessions',{}))
     check(q['candidate']==digest,'wrong_candidate')
-    if q['op']=='suite':
+    if op in ('suite','evidence'):
         from full_suite import verify,SuiteFailure
-        check(not conf['native'] or q.get('nativeApproved') is True,'native_denied')
+        if op=='evidence':
+            # An evidence refresh can never start (or repeat) a test command.
+            check(state.get('suites'),'suite_required')
+        else:
+            check(not conf['native'] or q.get('nativeApproved') is True,'native_denied')
         def receipt():
             from review_evidence import build
             # The original approval binds the sharing setting. Recheck remote

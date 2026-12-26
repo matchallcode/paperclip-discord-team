@@ -189,11 +189,15 @@ def _scan(cwd, sha):
     except (Refused, ValueError, RecursionError) as exc:
         commands = []
         reason = _REASONS.get(str(exc), '请检查项目清单')
+    if stacks==['Flutter'] and commands:
+        from full_suite import FLUTTER_INSTALL,FLUTTER_ANALYZE,FLUTTER_TEST
+        return dict(stack='Flutter',commands=[FLUTTER_INSTALL.copy(),FLUTTER_ANALYZE.copy()],
+                    native=[FLUTTER_TEST.copy()],reason='离线依赖和分析，Flutter 测试另需单次命令许可')
     return dict(stack='+'.join(stacks) or 'Git', commands=commands, reason=reason)
 
 
 def discover(cwd):
-    """Return a sandbox-only proposal for an alias without an explicit profile."""
+    """Only standalone Flutter may propose a separately approved native command."""
     if not cwd:
         return dict(stack='—', commands=[], reason='需绑定 Git 项目')
     try:
