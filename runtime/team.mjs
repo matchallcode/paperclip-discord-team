@@ -388,15 +388,24 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
     return allowed&&valid()
    }
    await progress(l.session?'正在恢复原会话':'正在启动本机会话')
-   const peer=direct?await peerContext({db,discord,config,names:active,id,thread:t,d}):undefined
+   const peer=direct?await peerContext({db,discord,config,names:active,id,thread:t,d,stopped}):undefined
+   if(peer)await progress('项目共享记录 · '+peer.count+' 轮'+(peer.missing?' · '+peer.missing+' 轮无法核验，未载入':''))
    if(stopped())return
    if(direct&&(!valid()||!nativeOwner(d,l.role,runtime.ownerFile)))return fail('本人授权或项目已变更')
-   const local=peer?{...l,sharedContext:peer.text}:l
-   const result=await execute({op:'workspace',thread:t,models:d.models,local,developer:l.role},
-    {post:(_role,_key,text)=>progress(text),stopped,permission})
+   const local=peer?.text?{...l,sharedContext:peer.text}:l
+   const input={op:'workspace',thread:t,models:d.models,local,developer:l.role}
+   if(Buffer.byteLength(JSON.stringify(input))+1>16*1024*1024)return fail('项目历史超出 16 MiB 传输上限，未截断或执行')
+   const result=await execute(input,
+    {post:(_role,_key,text)=>progress(text),stopped,permission,desktop:turn=>{
+     if(!direct||!valid()||g.desktop)return false
+     g.desktop=turn
+     return save(row).changes===1
+    }})
    await progress(stopped()?'已停止':result.ok?'已收到客户端结果':'客户端中断',true)
    if(stopped())return
    if(!result.ok&&l.role==='antigravity'){
+    if(result.error==='desktop_project_ambiguous')return fail('项目有多个桌面对话，请在反重力里只置顶目标对话后重试')
+    if(result.error==='desktop_discovery_unavailable')return fail('无法读取桌面项目索引，请检查反重力版本')
     if(result.error==='close_antigravity_desktop')return fail('请先保存并完全退出 Antigravity 桌面应用，再从本串续聊')
     if(result.error==='desktop_binding_required')return fail('原串属于 CLI，请先绑定桌面对话，或在主频道新建桌面原会话')
     if(result.error==='desktop_busy')return fail('桌面会话正在交接，待交接结束后再继续')
@@ -408,9 +417,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    }
    if(!result.ok||!result.session||!result.answer)return fail(result.error==='busy'?'该项目正在执行其他任务':'原生工具未完整返回 '+String(result.error||'').replace(/[^a-zA-Z0-9_]/g,'').slice(0,48))
    g.status='completed';g.result={session:result.session,events:result.events,handoff:result.handoff}
-   if(peer)g.result.peerThrough=peer.through
+   if(peer?.through)g.result.peerThrough=peer.through
    save(row)
-   await post(l.role,'native:'+l.role,safeBody(result.answer))
+   const answer=safeBody(result.answer)
+   await post(l.role,'native:'+l.role,answer)
+   if(direct&&d.sent['native:'+l.role])g.result.delivered={bot:config.bots[l.role].botUserId,answer}
    if(!direct)await notify('本轮结束 · '+l.alias+' · '+active[l.role]+'。在本串发送「继续 新要求」沿用原会话。'+(result.handoff?' 在 Mac 的交接目录打开 '+t+'。':''))
    row.state='done';save(row);return
   }
@@ -635,7 +646,11 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
    let n
    try{n=cancel(m.id,all?'*':m.channelId,'stop');db.exec('COMMIT')}catch(err){db.exec('ROLLBACK');throw err}
    for(const x of open)if(get(x.message).state==='stopped')retire(x,'审批已停止')
-   if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
+   const turns=n?db.prepare("select json_extract(payload,'$.development.desktop') as turn,thread from team_discussion where state='stopped' and json_extract(payload,'$.stopMessage')=? and json_type(payload,'$.development.desktop')='object'").all(m.id):[]
+   if(turns.length){
+    await send('paperclip',m.channelId,'已请求停止反重力 GUI，等待客户端确认。正在执行的命令可能需要先结束。共停止跟进 '+n+' 项。')
+    for(const {turn,thread} of turns)void confirmStop(JSON.parse(turn),text=>send('paperclip',thread,text)).catch(()=>{})
+   }else if(n!==null)await send('paperclip',m.channelId,n?'已停止'+(all?'全部讨论':'本串讨论')+'，共 '+n+' 项。已提交的外部任务可能继续完成，后续结果不会发布。':'当前没有运行中的讨论。')
    return noop
   }
   if(old&&text==='重试表决'){
@@ -894,4 +909,17 @@ export function install(runtime,invoke=run,execute=launch,ops=repository){
   }
  }
  return runtime
+}
+
+export async function confirmStop({sid,marker},notify,read=readFileSync,attempts=120){
+ const key=createHash('sha256').update(sid+marker).digest('hex')
+ const file=new URL('./desktop-stops/'+key+'.json',import.meta.url)
+ for(let i=0;i<attempts;i++){
+  let receipt
+  try{receipt=JSON.parse(read(file,'utf8'))}catch{}
+  if(receipt?.cancelled===true)return notify('反重力 GUI 已确认停止，本轮已空闲。')
+  if(receipt?.ok===true)return notify('反重力 GUI 已正常结束，叫停未抢先生效。')
+  await new Promise(resolve=>setTimeout(resolve,1000))
+ }
+ return notify('尚未收到反重力 GUI 空闲确认，请在原会话核对。')
 }

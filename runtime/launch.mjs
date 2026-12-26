@@ -12,7 +12,7 @@ async function decide(permission,request,lifetime){
   return value===true&&!signal.aborted
  }catch{return false}
 }
-export async function launch(input,{post,stopped,permission}) {
+export async function launch(input,{post,stopped,permission,desktop}) {
  const local=input.op==='workspace'
  // Multi-project jobs use the one-shot JSON protocol, but like native turns
  // they can start test runners and Git children that outlive the supervisor.
@@ -42,6 +42,14 @@ export async function launch(input,{post,stopped,permission}) {
    if(stopped()||result||line.length>(local?1048576:64000))throw Error('bad_stream')
    const event=JSON.parse(line)
    if(typeof event.ok==='boolean'){result=event;continue}
+   if(local&&event.desktop){
+    const {sid,marker}=event.desktop
+    if(input.local.ownerTools!==true||input.local.role!=='antigravity'||event.role!==input.local.role||
+       !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(sid)||!/^PDT24-[a-f0-9]{32}$/.test(marker)||
+       !desktop?.({sid,marker})||stopped())throw Error('desktop_registration')
+    child.stdin.write(JSON.stringify({registered:marker})+'\n')
+    continue
+   }
    if(local&&event.permission){
     const {id,kind,detail}=event.permission
     if(event.role!==input.local.role||event.role!==input.developer||

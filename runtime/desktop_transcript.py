@@ -1,9 +1,11 @@
-"""Correlate one App turn with a native Stop event. Never export a transcript."""
+"""Gate one App turn on Discord cancellation and record native Stop evidence."""
+from contextlib import closing
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -14,6 +16,7 @@ from agy_native import AgyError, _valid_id
 
 _BRAIN = Path.home()/'.gemini/antigravity/brain'
 _STOPS = Path(__file__).resolve().parent/'desktop-stops'
+_DB = Path(__file__).resolve().parent/'discord.sqlite'
 _MARKER = re.compile(r'PDT24-[0-9a-f]{32}')
 _LIMIT = 8 * 1024 * 1024
 
@@ -36,24 +39,46 @@ def _first_line(text):
     return text.removeprefix('<USER_REQUEST>').lstrip().partition('\n')[0].strip()
 
 
+def _requested(sid, marker):
+    # Read the same durable stop as the Gateway, never create a second database.
+    try:
+        with closing(sqlite3.connect(_DB.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            return db.execute("""
+                SELECT 1 FROM team_discussion WHERE state='stopped' AND json_valid(payload)
+                AND json_extract(payload,'$.development.desktop.sid')=?
+                AND json_extract(payload,'$.development.desktop.marker')=?
+                AND length(json_extract(payload,'$.stopMessage'))>0 LIMIT 1
+            """, (sid, marker)).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def stop_hook(data):
     # A global hook must do nothing on other conversations, nested agents or CLI.
     marker = _first_line(data.get('lastUserInput'))
     sid = data.get('conversationId')
+    event = data.get('hookEventName')
     if (not _MARKER.fullmatch(marker) or not _valid_id(sid) or
-            data.get('hookEventName') != 'Stop' or data.get('rootConversationId',sid) != sid or
+            event not in ('Stop','PreInvocation','PostInvocation','PreToolUse') or data.get('rootConversationId',sid) != sid or
             Path(data.get('transcriptPath','')).expanduser() not in (_path(sid),_path(sid).with_name('transcript_full.jsonl'))):
         return
+    if event != 'Stop':
+        if not _requested(sid, marker):
+            return
+        if event == 'PreToolUse':
+            return {'decision':'deny', 'reason':'Stopped from Discord'}
+        return {'terminationBehavior':'terminate'}
     reason = data.get('terminationReason')
+    cancelled = reason in ('TERMINAL_CUSTOM_HOOK', 'USER_CANCELED')
     ok = reason in ('NO_TOOL_CALL', 'TERMINAL_STEP_TYPE') and not data.get('error')
-    if ok and data.get('fullyIdle') is not True:
+    if (ok or cancelled) and data.get('fullyIdle') is not True:
         return
     _STOPS.mkdir(mode=0o700, exist_ok=True)
     st = _STOPS.lstat()
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
         return
     with tempfile.NamedTemporaryFile('w', dir=_STOPS, delete=False) as f:
-        json.dump({'ok':ok}, f)
+        json.dump({'ok':False,'cancelled':True} if cancelled else {'ok':ok}, f)
     os.replace(f.name, _receipt(sid,marker))
 
 
@@ -126,6 +151,14 @@ def wait_reply(sid, cursor, marker, model, event, timeout=1200):
                             raise AgyError('antigravity_model_mismatch',sid)
                         # Never pass through tool requests, hidden reasoning or metadata.
                         answer = None
+                        # Some App builds encode tools on the planner row,
+                        # with only an opaque GENERIC result afterwards.
+                        calls = row.get('tool_calls') or row.get('toolCalls')
+                        if event and isinstance(calls,list):
+                            for call in calls:
+                                name = call.get('name') if isinstance(call,dict) else None
+                                if isinstance(name,str) and re.fullmatch('[a-zA-Z0-9_.-]{1,64}',name):
+                                    event('tool:'+name)
                         body = row.get('content')
                         if (row.get('source') == 'MODEL' and row.get('status') == 'DONE' and
                                 isinstance(body,str) and body.strip() and not row.get('tool_calls')
@@ -149,9 +182,12 @@ def wait_reply(sid, cursor, marker, model, event, timeout=1200):
 
 
 if __name__ == '__main__' and sys.argv[1:] == ['stop']:
-    # A monitoring failure must never block or continue the App's execution.
+    # An empty response leaves App defaults intact, including normal permissions.
     try:
-        stop_hook(json.loads(sys.stdin.buffer.read(_LIMIT)))
+        data = json.loads(sys.stdin.buffer.read(_LIMIT))
+        result = stop_hook(data)
+        if data.get('hookEventName') == 'Stop':
+            result = {'decision':'stop'}
     except Exception:
-        pass
-    print('{"decision":"stop"}')
+        result = None
+    print(json.dumps(result or {}))

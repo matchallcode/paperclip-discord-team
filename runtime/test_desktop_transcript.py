@@ -115,3 +115,13 @@ class DesktopTranscript(TestCase):
                 f.write(b'\n')
         with patch.object(dt.time,'sleep',side_effect=finish):
             self.assertEqual(self.wait(),'final')
+
+    def test_planner_tool_names_without_arguments(self):
+        self.user()
+        self.append('PLANNER_RESPONSE','',tool_calls=[{'name':'run_command','args':'private'}])
+        self.append('GENERIC','private output')
+        self.append('PLANNER_RESPONSE','visible')
+        self.stop()
+        events=[]
+        self.assertEqual(dt.wait_reply(SID,self.cursor,MARKER,MODEL,events.append,timeout=.2),'visible')
+        self.assertEqual(events,['tool:run_command'])
